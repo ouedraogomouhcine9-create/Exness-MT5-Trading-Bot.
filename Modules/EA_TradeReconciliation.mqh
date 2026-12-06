@@ -21,6 +21,10 @@ struct V28_ExecutionSnapshot
    ulong order_ticket;
    ulong first_deal_ticket;
    ulong position_identifier;
+   ulong live_position_ticket;
+   ENUM_POSITION_TYPE live_position_type;
+   double live_position_volume;
+   double live_position_sl;
    string symbol;
    long magic;
    ENUM_ORDER_TYPE order_type;
@@ -60,6 +64,48 @@ bool V28_FindPositionByIdentifier(const ulong identifier,
       }
    }
    return false;
+}
+
+//+------------------------------------------------------------------+
+//| Read and validate a live position found by POSITION_IDENTIFIER.  |
+//| A matching identifier alone is not enough: symbol and Magic must |
+//| also match the request before the position is trusted.           |
+//+------------------------------------------------------------------+
+bool V28_ReadLivePosition(const ulong identifier,
+                          const string expected_symbol,
+                          const ulong expected_magic,
+                          ulong &ticket_out,
+                          ENUM_POSITION_TYPE &type_out,
+                          double &volume_out,
+                          double &sl_out)
+{
+   ticket_out=0;
+   volume_out=0.0;
+   sl_out=0.0;
+   type_out=(ENUM_POSITION_TYPE)-1;
+   if(identifier==0 || expected_symbol=="" || expected_magic==0)
+      return false;
+
+   ulong ticket=0;
+   if(!V28_FindPositionByIdentifier(identifier,ticket))
+      return false;
+   if(!PositionSelectByTicket(ticket))
+      return false;
+
+   if((ulong)PositionGetInteger(POSITION_IDENTIFIER)!=identifier ||
+      PositionGetString(POSITION_SYMBOL)!=expected_symbol ||
+      (ulong)PositionGetInteger(POSITION_MAGIC)!=expected_magic)
+      return false;
+
+   type_out=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   volume_out=PositionGetDouble(POSITION_VOLUME);
+   sl_out=PositionGetDouble(POSITION_SL);
+   if(volume_out<=0.0 ||
+      (type_out!=POSITION_TYPE_BUY && type_out!=POSITION_TYPE_SELL))
+      return false;
+
+   ticket_out=ticket;
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -196,6 +242,21 @@ bool V28_ReconcileOrder(const ulong order_ticket,
       if(deal_entry!=DEAL_ENTRY_IN && deal_entry!=DEAL_ENTRY_INOUT)
          continue;
 
+      const ENUM_DEAL_TYPE deal_type=(ENUM_DEAL_TYPE)
+         HistoryDealGetInteger(deal_ticket,DEAL_TYPE);
+      if(deal_type!=DEAL_TYPE_BUY && deal_type!=DEAL_TYPE_SELL)
+      {
+         snapshot.reason="Entry deal has an unsupported deal direction";
+         return false;
+      }
+      if(snapshot.order_found &&
+         ((snapshot.order_type==ORDER_TYPE_BUY && deal_type!=DEAL_TYPE_BUY) ||
+          (snapshot.order_type==ORDER_TYPE_SELL && deal_type!=DEAL_TYPE_SELL)))
+      {
+         snapshot.reason="Entry deal direction conflicts with the server order";
+         return false;
+      }
+
       const double deal_volume=HistoryDealGetDouble(
          deal_ticket,DEAL_VOLUME);
       const double deal_price=HistoryDealGetDouble(
@@ -209,8 +270,15 @@ bool V28_ReconcileOrder(const ulong order_ticket,
       filled+=deal_volume;
       weighted_price+=deal_volume*deal_price;
       if(first_deal==0) first_deal=deal_ticket;
-      position_id=(ulong)HistoryDealGetInteger(
+      const ulong deal_position_id=(ulong)HistoryDealGetInteger(
          deal_ticket,DEAL_POSITION_ID);
+      if(deal_position_id==0 ||
+         (position_id>0 && position_id!=deal_position_id))
+      {
+         snapshot.reason="Entry deals refer to missing or conflicting position identifiers";
+         return false;
+      }
+      position_id=deal_position_id;
    }
 
    snapshot.filled_volume=filled;
@@ -223,9 +291,17 @@ bool V28_ReconcileOrder(const ulong order_ticket,
 
    if(position_id>0)
    {
-      ulong live_ticket=0;
-      snapshot.position_found=V28_FindPositionByIdentifier(
-         position_id,live_ticket);
+      snapshot.position_found=V28_ReadLivePosition(
+         position_id,
+         expected_symbol,
+         expected_magic,
+         snapshot.live_position_ticket,
+         snapshot.live_position_type,
+         snapshot.live_position_volume,
+         snapshot.live_position_sl
+      );
+      // A filled deal can belong to a position that has already been
+      // closed. Absence is recorded, not mistaken for proof of failure.
    }
 
    if(!snapshot.order_found && !snapshot.deal_found)
