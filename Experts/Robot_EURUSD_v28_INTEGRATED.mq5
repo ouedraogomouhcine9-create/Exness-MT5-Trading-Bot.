@@ -4179,7 +4179,10 @@ bool V28_SaveCurrentM30Setup()
    else if(g_m30.phase==V28_M30_EXPIRED) p.state=V28_STATE_EXPIRED;
    else return false;
 
-   return V28_SaveSetup(p);
+   const bool saved=V28_SaveSetup(p);
+   if(!saved)
+      V28_BlockNewEntries("M30 setup persistence failed");
+   return saved;
 }
 
 bool V28_RestoreM30Setup()
@@ -4669,6 +4672,26 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(!V28_TryAcquireEntryLock(30))
    {
       Print("V28 entry blocked: global entry lock unavailable.");
+      return false;
+   }
+
+   // Re-read the durable setup record only after acquiring the shared lock.
+   // This prevents a second EA instance with stale RAM state from submitting
+   // the same setup after a lease takeover or terminal scheduling delay.
+   V28_PersistedSetup persisted_setup;
+   if(!V28_LoadSetup(InpSymbol,persisted_setup) ||
+      persisted_setup.setup_id!=g_m30.setup_id)
+   {
+      V28_BlockNewEntries("Persisted M30 setup missing or inconsistent under entry lock");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   if(persisted_setup.entry_status!=V28_ENTRY_UNPROCESSED)
+   {
+      g_setup_entry_status=persisted_setup.entry_status;
+      if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+         V28_BlockNewEntries("Another instance has an unresolved IN_PROGRESS setup");
+      V28_ReleaseEntryLock();
       return false;
    }
 
