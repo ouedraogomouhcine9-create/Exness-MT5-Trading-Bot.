@@ -4192,8 +4192,14 @@ void V28_ProcessNewH1Bar()
       return;
    }
 
+   // Convert the MqlRates bar-open timestamp to its actual close time.
+   // Pivot confirmation timestamps are measured at the close of the
+   // final right-side candle, so this avoids a one-hour late H1 decision.
+   MqlRates h1_closed=h1bar;
+   h1_closed.time+=PeriodSeconds(PERIOD_H1);
+
    if(!V28_ProcessH1Correction(
-      InpSymbol,g_h4_bias,h1bar,InpH1PivotSize,InpStructureLookback,
+      InpSymbol,g_h4_bias,h1_closed,InpH1PivotSize,InpStructureLookback,
       InpH1CorrectionEndMethod,InpH1EndBufferATR,atr_h1,g_h1))
    {
       PrintFormat("V28 H1 | bias=%d | phase=%d | %s",
