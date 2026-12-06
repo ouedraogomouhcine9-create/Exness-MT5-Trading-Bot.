@@ -96,9 +96,20 @@ bool V28_ReconcileOrder(const ulong order_ticket,
    ulong effective_order=order_ticket;
    if(effective_order==0 && fallback_deal_ticket>0)
    {
-      if(HistoryDealSelect(fallback_deal_ticket))
-         effective_order=(ulong)HistoryDealGetInteger(
-            fallback_deal_ticket,DEAL_ORDER);
+      // Resolve the fallback deal from the already selected history list.
+      // Do not call HistoryDealSelect here: it replaces the selected deal
+      // list and could hide sibling deals from a partial execution.
+      const int initial_deals=HistoryDealsTotal();
+      for(int i=0;i<initial_deals;i++)
+      {
+         const ulong candidate=HistoryDealGetTicket(i);
+         if(candidate==fallback_deal_ticket)
+         {
+            effective_order=(ulong)HistoryDealGetInteger(
+               candidate,DEAL_ORDER);
+            break;
+         }
+      }
    }
 
    // Read the authoritative order record if it is available.
