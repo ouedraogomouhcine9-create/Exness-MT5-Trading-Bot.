@@ -13,38 +13,36 @@ The active v28 development work is on branch `development/v28-eurusd`.
 
 ## Development modules created
 
-The following source modules have been added under `Modules/`:
+The following **14 source modules** are stored under `Modules/`:
 
-- `EA_AccountCoordination.mqh`: terminal-wide atomic entry lease and persistent M30 setup records.
-- `EA_TradeReconciliation.mqh`: server order/deal reconciliation, partial-fill accounting and live-position lookup.
+- `EA_AccountCoordination.mqh`: terminal-wide atomic entry lease and persistent M30 setup records, including post-wick and confirmation timestamps.
+- `EA_TradeReconciliation.mqh`: server order/deal reconciliation, partial-fill accounting and live-position identity checks.
 - `EA_StructureAnalysis.mqh`: confirmed strict pivots, H4 HH/HL or LH/LL bias, close-only break helpers.
-- `EA_H1CorrectionEngine.mqh`: H1 correction detection and correction-end methods A/B.
+- `EA_H1CorrectionEngine.mqh`: H1 correction detection and correction-end methods A/B, including HL/LH validation.
 - `EA_M30SetupEngine.mqh`: direct M30 BOS, post-wick confirmation, retest timing and protected-swing invalidation.
-- `EA_M5TriggerEngine.mqh`: M5 direct and post-wick trigger states, plus structural SL calculation.
-- `EA_RiskManagement.mqh`: risk-based volume sizing, aggregate risk and broker/quote guards.
+- `EA_M5TriggerEngine.mqh`: M5 direct and post-wick trigger states, HL/LH confirmation and structural SL calculation.
+- `EA_RiskManagement.mqh`: risk-based volume sizing, aggregate risk and broker stop/freeze guards.
 - `EA_AccountGuard.mqh`: account identity, initial Magic Number collision check and netting safeguards.
-- `EA_NewsFilter.mqh`: EUR/USD MT5 economic-calendar filter; blocks entries but does not close existing positions.
+- `EA_NewsFilter.mqh`: EUR/USD MT5 economic-calendar filter with lead/post windows; blocks entries but does not close existing positions.
 - `EA_OptionalFVG.mqh`: optional FVG confluence; structure-only remains possible.
-- `EA_SignalQueue.mqh`: deterministic sequential candidate priority.
+- `EA_SignalQueue.mqh`: deterministic sequential candidate priority (included for future multi-symbol scope).
 - `EA_TradeExecution.mqh`: guarded market-order submission, reconciliation and emergency handling of unprotected positions.
 - `EA_PositionManagement.mqh`: TP calculation, persistent initial R, break-even and optional ATR trailing.
-- `EA_LossStreakControl.mqh`: pause after three consecutive net losing closed positions.
+- `EA_LossStreakControl.mqh`: pause after three consecutive net losing closed positions, including entry costs.
 
-These are development components, not separate trading robots. They are intended to be assembled into one final `.mq5` Expert Advisor. Their presence in GitHub does not mean they have compiled or passed MT5 tests.
+These are development components, not separate trading robots. They are assembled into one self-contained source file for the first EURUSD deployment.
 
-## Current main EA scaffold
+## Integrated EA candidate
 
-### `Experts/Robot_EURUSD_v28.mq5`
+`Experts/Robot_EURUSD_v28_INTEGRATED.mq5` contains the 14 modules plus the first orchestration layer:
+- EURUSD-only chart operation; demo-account guard.
+- Entries disabled by default (`InpEnableNewEntries=false`) until the user explicitly enables them after compilation/review.
+- H4/H1 correction gate, M30 BOS/post-wick/retest sequence, M5 trigger, structural SL, risk sizing, news/FVG filters and trade management.
+- One-position baseline, 0.5% initial trade risk and 1% aggregate EA risk cap.
+- Persistent setup status written before an order request; uncertain execution blocks further entries.
+- Final spread, quote, account, news and risk checks repeated under the shared entry lock.
 
-The current file is still the Stage 1 inventory scaffold:
-- Fixed EA Magic Number shared by all instances and symbols.
-- Account-wide inventory of positions belonging to this EA.
-- Position ticket, identifier, symbol, direction, volume, entry, SL, TP and open time.
-- Estimate of remaining monetary risk to the current SL using `OrderCalcProfit`.
-- Rebuild of the inventory from actual MT5 account state on ticks and trade transactions.
-- **No order placement is implemented in this main file yet.**
-
-The Magic Number is a proposed permanent identifier. Its initial collision check must be completed on the target account before trading is enabled.
+The integrated file is a **build candidate**, not a compiled release. Static source checks have been performed (balanced braces, no duplicate V28 function definitions, no unresolved V28 function calls, no external include directives). This does not replace MetaEditor compilation or Strategy Tester/demo validation.
 
 ## Legacy prototype
 
@@ -52,11 +50,8 @@ The Magic Number is a proposed permanent identifier. Its initial collision check
 
 ## Validation status
 
-The 13 source modules have been authored and committed to GitHub. The first static review pass has begun:
+The 14 modules and the integrated single-file candidate have been committed to `development/v28-eurusd`. Static review has corrected issues in the news event time window, M30 retest confirmation mode 2, H1/M5 HL-LH validation, M30 setup persistence, broker stop/freeze checks, loss-history cost accounting, and order-lock/reconciliation handling.
 
-- `EA_TradeReconciliation.mqh`: hardened to check deal direction consistency, reject conflicting position identifiers, and validate the live position's identifier, symbol and Magic Number.
-- `EA_AccountCoordination.mqh`: added lease renewal for the terminal-wide entry lock. The caller must renew before expiry; loss of ownership blocks entry.
+**No MetaEditor compilation, Strategy Tester run, or MT5 demo forward test has yet been performed.** The integrated file must first compile cleanly, then pass visual/log review and demo tests. New entries remain disabled by default. No profitability or execution-safety claim is made.
 
-These are code-review changes only. **No module has yet been compiled in MetaEditor or tested in MT5.** Static review and integration remain in progress. No profitability or execution-safety claim is made.
-
-Next: continue reviewing the modules, then integrate them into one `Experts/Robot_EURUSD_v28.mq5`, and compile/test in MetaEditor/MT5 on the Exness demo account.
+Next: compile `Experts/Robot_EURUSD_v28_INTEGRATED.mq5` in MetaEditor, fix every compiler error/warning that affects correctness, then run controlled demo tests. Keep the original `Robot_EURUSD_v28.mq5` scaffold and legacy prototype unchanged.
