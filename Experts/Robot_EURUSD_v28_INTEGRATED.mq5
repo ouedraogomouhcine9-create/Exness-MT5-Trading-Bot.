@@ -3126,7 +3126,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    outcome.execution_reliable=false;
    outcome.protection_confirmed=false;
    outcome.emergency_close_confirmed=false;
-   outcome.block_new_entries=true;
+   outcome.block_new_entries=false;
    outcome.retcode=0;
    outcome.order_ticket=0;
    outcome.deal_ticket=0;
@@ -3209,6 +3209,9 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
 
    request.price=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   // From this point onward, a transport failure may leave the server
+   // outcome uncertain; keep the global entry gate closed until reconciled.
+   outcome.block_new_entries=true;
    ResetLastError();
    const bool sent=OrderSend(request,result);
    outcome.request_sent=sent;
@@ -3220,6 +3223,11 @@ bool V28_SendProtectedMarketOrder(const string symbol,
                 result.retcode!=TRADE_RETCODE_DONE_PARTIAL &&
                 result.retcode!=TRADE_RETCODE_PLACED))
    {
+      // A clear server rejection is safe to retry only with a fresh
+      // signal. Timeout/connection failures remain uncertain.
+      if(sent && result.retcode!=TRADE_RETCODE_TIMEOUT &&
+         result.retcode!=TRADE_RETCODE_CONNECTION)
+         outcome.block_new_entries=false;
       outcome.reason=StringFormat(
          "OrderSend not accepted: retcode=%u comment=%s error=%d",
          result.retcode,result.comment,GetLastError());
