@@ -4200,6 +4200,11 @@ bool V28_RestoreM30Setup()
    g_m30.bos_confirmation_time=(p.state==V28_STATE_POST_WICK ? 0 : p.created_at);
    g_m30.timer_start_time=p.timer_start_time;
    g_m30.first_retest_time=p.first_retest_at;
+   // A persisted WAITING_RETEST/WAITING_M5 state with a first-contact
+   // timestamp can only have been written after an on-time first touch.
+   g_m30.first_contact_on_time=(p.first_retest_at>0 &&
+      (p.state==V28_STATE_WAITING_RETEST ||
+       p.state==V28_STATE_WAITING_M5));
    g_m30.confirmation_time=p.confirmation_time;
    g_m30.expiry_time=p.expires_at;
    g_m30.wick_time=p.wick_time;
