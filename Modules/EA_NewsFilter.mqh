@@ -54,8 +54,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
    }
 
    MqlCalendarValue values[];
-   const datetime from_time=now-lead_minutes*60;
-   const datetime to_time=now+post_minutes*60;
+   // Include events approaching within the lead window and events that
+   // occurred within the post-event protection window.
+   const datetime from_time=now-post_minutes*60;
+   const datetime to_time=now+lead_minutes*60;
 
    ResetLastError();
    const int count=CalendarValueHistory(values,from_time,to_time,NULL,"EUR");
