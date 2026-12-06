@@ -47,9 +47,11 @@ bool V28_GetConsecutiveLossStreak(const ulong magic_number,
    }
 
    const datetime now=TimeCurrent();
-   if(now<=0 || !HistorySelect(now-lookback_days*86400,now))
+   // Read full history so entry commissions are not omitted when a
+   // position was opened before the lookback window but closed recently.
+   if(now<=0 || !HistorySelect(0,now))
    {
-      reason="Cannot read trade history for loss-streak calculation";
+      reason="Cannot read full trade history for loss-streak calculation";
       return false;
    }
 
@@ -144,6 +146,13 @@ bool V28_GetConsecutiveLossStreak(const ulong magic_number,
          }
       }
    }
+
+   // Only closures inside the configured lookback window count toward
+   // the current streak; full history above is used to include all costs.
+   const datetime cutoff=now-(datetime)(lookback_days*86400);
+   for(int j=0;j<ArraySize(closed);j++)
+      if(closed[j].last_exit_time>0 && closed[j].last_exit_time<cutoff)
+         closed[j].last_exit_time=0;
 
    // Sort newest fully closed positions first.
    for(int i=0;i<ArraySize(closed);i++)
