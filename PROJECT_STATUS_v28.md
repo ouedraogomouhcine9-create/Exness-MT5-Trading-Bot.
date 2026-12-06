@@ -1,0 +1,61 @@
+# Suivi du projet — Robot MT5 v28
+
+Dernière mise à jour : 2026-12-06  
+Branche de travail : `development/v28-eurusd`  
+Périmètre de la première phase : EURUSD uniquement, un terminal MT5 sur le VPS, compte Exness démo.
+
+## État général
+
+| Étape | État | Commentaire |
+|---|---|---|
+| Cahier maître v28 et décisions fonctionnelles | [x] Validé | Les cinq décisions d'architecture ont été acceptées. |
+| Préservation de l'ancien prototype et de `main` | [x] Préservés | Le développement se fait sur une branche séparée. |
+| Modules de base et de coordination | [x] Créés | Identité du compte, verrou global, persistance des setups. |
+| Analyse de structure H4/H1/M30/M5 | [x] Codée | Pipeline intégré, à valider en conditions MT5. |
+| Gestion du risque et garde-fous du compte | [x] Codée | Risque par trade, plafond agrégé, limite de positions, compte démo. |
+| Filtre news et FVG optionnel | [x] Codés | FVG désactivé par défaut. |
+| Exécution, réconciliation et protection SL | [x] Codées | À tester impérativement avec le Strategy Tester et le compte démo. |
+| Gestion des positions et pause après pertes | [x] Codées | Gestion par plan persistant, BE/trailing selon paramètres. |
+| Assemblage en un seul fichier EA | [x] Réalisé | `Experts/Robot_EURUSD_v28_INTEGRATED.mq5`. |
+| Contrôle statique de cohérence | [x] Réalisé | Références internes, doublons, accolades, préprocesseur et handlers contrôlés. |
+| Compilation MetaEditor | [ ] À faire | Pas d'accès à un compilateur MetaEditor dans cet environnement. |
+| Correction des erreurs/avertissements du compilateur | [ ] À faire | Dépend du résultat de la compilation réelle. |
+| Backtest Strategy Tester | [ ] À faire | Aucun résultat de backtest n'est disponible. |
+| Test démo en conditions réelles | [ ] À faire | À faire après compilation et backtest. |
+| Validation finale avant toute utilisation réelle | [ ] À faire | Aucune autorisation de passage en réel à ce stade. |
+
+## Fichiers importants
+
+- EA intégré : `Experts/Robot_EURUSD_v28_INTEGRATED.mq5`
+- Modules séparés : dossier `Modules/`
+- Ancien prototype : conservé séparément, non utilisé comme base de la v28.
+- README : décrit le périmètre et les limites de validation.
+
+## Contrôles statiques effectués
+
+- 14 modules récupérés depuis la branche de travail.
+- 65 fonctions internes de modules identifiées.
+- Aucun appel interne V28 non résolu détecté dans les modules.
+- Aucun nom de fonction de module dupliqué détecté.
+- Aucun nom de type (enum/struct) dupliqué détecté.
+- Une seule définition de chacun des handlers `OnInit`, `OnDeinit`, `OnTick`, `OnTimer`, `OnTradeTransaction`.
+- Équilibre des accolades et des directives préprocesseur vérifié.
+- Correction apportée : après redémarrage du terminal, le robot exige une structure M5 confirmée après le redémarrage.
+- Correction apportée : le mode TP structurel recherche maintenant un swing M30 opposé confirmé avant le signal.
+
+Ces contrôles sont des vérifications statiques. Ils ne prouvent ni la compilation, ni l'absence de bugs d'exécution, ni la rentabilité.
+
+## Prochaine action exacte
+
+1. Télécharger `Experts/Robot_EURUSD_v28_INTEGRATED.mq5` depuis cette branche.
+2. Le placer dans `MQL5/Experts/` sur le VPS.
+3. Ouvrir MetaEditor et compiler.
+4. Copier ici le texte complet de l'onglet **Erreurs** (y compris les avertissements) pour correction.
+5. Ne pas activer les nouvelles entrées et ne pas lancer sur un compte réel avant validation.
+
+## Règles de sécurité maintenues
+
+- `InpEnableNewEntries=false` par défaut.
+- Le code refuse l'ouverture de nouvelles positions hors compte démo.
+- Première phase : EURUSD seulement.
+- Aucun résultat de compilation, backtest ou forward test ne doit être déclaré avant qu'il ait réellement été obtenu.
