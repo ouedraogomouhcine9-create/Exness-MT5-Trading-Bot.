@@ -46,6 +46,7 @@ struct V28_PersistedSetup
 // Terminal Global Variables coordinate instances in this MT5 terminal
 // only. They do not coordinate separate terminals or separate VPSs.
 string g_v28_lock_key="";
+string g_v28_entry_block_key="";
 double g_v28_lock_lease_value=0.0;
 bool g_v28_lock_owned=false;
 
@@ -72,6 +73,19 @@ bool V28_InitEntryLock(const ulong magic_number)
    if(login<=0 || magic_number==0) return false;
 
    g_v28_lock_key=StringFormat("V28.LOCK.%I64d.%I64u",login,magic_number);
+   g_v28_entry_block_key=StringFormat("V28.BLOCK.%I64d.%I64u",login,magic_number);
+
+   if(!GlobalVariableCheck(g_v28_entry_block_key))
+   {
+      ResetLastError();
+      if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      {
+         PrintFormat("V28 ENTRY BLOCK INIT FAILED | error=%d",GetLastError());
+         return false;
+      }
+      GlobalVariableFlush();
+   }
+
    if(!GlobalVariableCheck(g_v28_lock_key))
    {
       ResetLastError();
@@ -85,6 +99,34 @@ bool V28_InitEntryLock(const ulong magic_number)
    g_v28_lock_owned=false;
    g_v28_lock_lease_value=0.0;
    return true;
+}
+
+// A persistent terminal-wide circuit breaker. It remains set across
+// EA instances and terminal restarts until an operator reconciles the
+// account history and explicitly clears the corresponding MT5 Global Variable.
+bool V28_SetGlobalEntryBlock(const string reason)
+{
+   if(g_v28_entry_block_key=="") return false;
+   if(!GlobalVariableCheck(g_v28_entry_block_key) &&
+      GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      return false;
+   if(GlobalVariableGet(g_v28_entry_block_key)<=0.0)
+   {
+      if(GlobalVariableSet(g_v28_entry_block_key,
+                           (double)MathMax(1,(int)TimeLocal()))==0)
+         return false;
+   }
+   GlobalVariableFlush();
+   Print("V28 GLOBAL ENTRY BLOCK SET: "+reason);
+   return true;
+}
+
+bool V28_IsGlobalEntryBlocked()
+{
+   if(g_v28_entry_block_key=="" ||
+      !GlobalVariableCheck(g_v28_entry_block_key))
+      return true; // Missing gate state is not safe.
+   return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
 }
 
 // Atomic lease acquisition. False means no entry is permitted.
