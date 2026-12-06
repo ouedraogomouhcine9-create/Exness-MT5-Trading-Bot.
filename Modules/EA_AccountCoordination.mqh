@@ -11,7 +11,8 @@ enum V28_SetupState
 {
    V28_STATE_EMPTY=0, V28_STATE_WAITING_RETEST=1,
    V28_STATE_WAITING_M5=2, V28_STATE_SIGNAL_CONFIRMED=3,
-   V28_STATE_CANCELLED=4, V28_STATE_EXPIRED=5
+   V28_STATE_CANCELLED=4, V28_STATE_EXPIRED=5,
+   V28_STATE_POST_WICK=6
 };
 enum V28_EntryStatus
 {
@@ -162,10 +163,11 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
       (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
       setup.created_at<=0 || setup.timer_start_time<=0 ||
       setup.expires_at<=setup.timer_start_time ||
-      setup.bos_level<=0.0 || setup.protected_level<=0.0 ||
+      setup.bos_level<=0.0 ||
+      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
       setup.retest_zone_low<=0.0 ||
       setup.retest_zone_high<setup.retest_zone_low ||
-      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_EXPIRED ||
+      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED)
       return false;
@@ -240,7 +242,8 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
       (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
       setup.created_at<=0 || setup.timer_start_time<=0 ||
       setup.expires_at<=setup.timer_start_time ||
-      setup.bos_level<=0.0 || setup.protected_level<=0.0 ||
+      setup.bos_level<=0.0 ||
+      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
       setup.retest_zone_low<=0.0 ||
       setup.retest_zone_high<setup.retest_zone_low ||
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_EXPIRED ||
