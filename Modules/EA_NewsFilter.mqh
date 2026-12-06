@@ -89,9 +89,21 @@ bool V28_GetNewsDecision(const int lead_minutes,
       const int total=(pass==0 ? count : usd_count);
       for(int i=0;i<total;i++)
       {
-         const MqlCalendarValue value=(pass==0 ? values[i] : usd_values[i]);
+         ulong event_id=0;
+         datetime event_time=0;
+         if(pass==0)
+         {
+            event_id=values[i].event_id;
+            event_time=values[i].time;
+         }
+         else
+         {
+            event_id=usd_values[i].event_id;
+            event_time=usd_values[i].time;
+         }
+
          MqlCalendarEvent event;
-         if(!CalendarEventById(value.event_id,event))
+         if(!CalendarEventById(event_id,event))
          {
             decision.mode=V28_NEWS_DANGER;
             decision.allow_new_entry=false;
@@ -103,7 +115,7 @@ bool V28_GetNewsDecision(const int lead_minutes,
          if(event.importance==CALENDAR_IMPORTANCE_LOW)
             continue;
 
-         const datetime event_time=value.time;
+         
          if(event_time<=0) continue;
 
          if(decision.next_event_time==0 ||
