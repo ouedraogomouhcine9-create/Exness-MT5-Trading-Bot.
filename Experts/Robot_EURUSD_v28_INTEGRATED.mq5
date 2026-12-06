@@ -2970,12 +2970,16 @@ void V28_MarkInvalidCandidates(V28_SignalCandidate &candidates[],
 
 
 //+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
 //| EA_TradeExecution.mqh                                            |
 //| v28: guarded market execution and missing-SL emergency handling  |
 //| Depends on EA_TradeReconciliation.mqh and EA_RiskManagement.mqh. |
 //+------------------------------------------------------------------+
 #ifndef V28_EA_TRADE_EXECUTION_MQH
 #define V28_EA_TRADE_EXECUTION_MQH
+
+
+
 struct V28_TradeExecutionResult
 {
    bool request_checked;
@@ -3166,12 +3170,73 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
 
 // Send a market order only after all upstream checks and while the
 // caller owns the shared entry lock. This function never releases it.
+// Close a position by ticket and verify that the server removed it.
+// Used only when the actual fill exceeds the pre-authorized risk budget.
+bool V28_ForceClosePosition(const ulong position_ticket,
+                            const string symbol,
+                            const ulong magic_number,
+                            const int deviation_points,
+                            string &reason)
+{
+   reason="";
+   if(position_ticket==0 || !PositionSelectByTicket(position_ticket) ||
+      PositionGetString(POSITION_SYMBOL)!=symbol ||
+      (ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+   {
+      reason="Position identity unavailable for emergency risk close";
+      return false;
+   }
+
+   const double volume=PositionGetDouble(POSITION_VOLUME);
+   const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   MqlTick tick;
+   ENUM_ORDER_TYPE_FILLING filling;
+   if(volume<=0.0 || !SymbolInfoTick(symbol,tick) ||
+      tick.bid<=0.0 || tick.ask<=0.0 ||
+      !V28_SelectFillingPolicy(symbol,filling))
+   {
+      reason="Emergency risk close prerequisites unavailable";
+      return false;
+   }
+
+   MqlTradeRequest request;
+   MqlTradeResult result;
+   ZeroMemory(request);
+   ZeroMemory(result);
+   request.action=TRADE_ACTION_DEAL;
+   request.position=position_ticket;
+   request.symbol=symbol;
+   request.magic=magic_number;
+   request.volume=volume;
+   request.type=(type==POSITION_TYPE_BUY ? ORDER_TYPE_SELL : ORDER_TYPE_BUY);
+   request.price=(type==POSITION_TYPE_BUY ? tick.bid : tick.ask);
+   request.deviation=(ulong)MathMax(0,deviation_points);
+   request.type_filling=filling;
+   request.type_time=ORDER_TIME_GTC;
+   request.comment="V28 risk-overrun close";
+
+   ResetLastError();
+   const bool sent=OrderSend(request,result);
+   if(!PositionSelectByTicket(position_ticket))
+   {
+      reason="Risk-overrun position closed; absence verified";
+      return true;
+   }
+
+   reason=StringFormat(
+      "Risk-overrun emergency close not confirmed; sent=%s retcode=%u error=%d",
+      (sent ? "true" : "false"),result.retcode,GetLastError());
+   return false;
+}
+
 bool V28_SendProtectedMarketOrder(const string symbol,
                                   const ENUM_ORDER_TYPE order_type,
                                   const double volume,
                                   const double stop_loss,
                                   const double take_profit,
                                   const double worst_fill_price,
+                                  const double max_risk_money,
                                   const ulong magic_number,
                                   const int deviation_points,
                                   const ulong setup_id,
@@ -3192,7 +3257,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    outcome.reason="Execution not started";
 
    if(symbol=="" || volume<=0.0 || stop_loss<=0.0 ||
-      magic_number==0 || setup_id==0 ||
+      magic_number==0 || setup_id==0 || max_risk_money<=0.0 ||
       (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
    {
       outcome.reason="Invalid order parameters";
@@ -3200,12 +3265,6 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
 
    string stop_reason;
-   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
-   {
-      outcome.reason=stop_reason;
-      return false;
-   }
-
    MqlTick tick;
    if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
    {
@@ -3229,6 +3288,14 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    if(!V28_SelectFillingPolicy(symbol,filling))
    {
       outcome.reason="No supported filling policy for this symbol";
+      return false;
+   }
+
+   // Validate broker distance against the same fresh quote used to build
+   // the request, then OrderCheck and OrderSend use that unchanged price.
+   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
+   {
+      outcome.reason=stop_reason;
       return false;
    }
 
@@ -3264,19 +3331,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
    outcome.request_checked=true;
 
-   // Refresh quote and stop distance immediately before sending.
-   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
-   {
-      outcome.reason="Quote unavailable immediately before OrderSend";
-      return false;
-   }
-   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
-   {
-      outcome.reason="Final stop-distance check failed: "+stop_reason;
-      return false;
-   }
-
-   request.price=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   // Keep the exact checked quote in the request. Refreshing it after
+   // OrderCheck would invalidate the check and reset the deviation anchor.
    // From this point onward, a transport failure may leave the server
    // outcome uncertain; keep the global entry gate closed until reconciled.
    outcome.block_new_entries=true;
@@ -3350,6 +3406,45 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
+   // Market/Exchange Execution may ignore request.price and deviation.
+   // Therefore verify the actual server fill against the risk budget after
+   // the position has a confirmed server-side SL.
+   if(!PositionSelectByTicket(outcome.position_ticket))
+   {
+      outcome.reason="Position disappeared before post-fill risk verification";
+      outcome.block_new_entries=true;
+      return false;
+   }
+   const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const ENUM_ORDER_TYPE live_order_type=(live_type==POSITION_TYPE_BUY ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   const double live_volume=PositionGetDouble(POSITION_VOLUME);
+   const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+   double live_pnl_at_sl=0.0;
+   if(live_volume<=0.0 || live_entry<=0.0 ||
+      !OrderCalcProfit(live_order_type,symbol,live_volume,
+                       live_entry,stop_loss,live_pnl_at_sl))
+   {
+      outcome.reason="Actual fill risk could not be calculated; entries blocked";
+      outcome.block_new_entries=true;
+      return false;
+   }
+   const double actual_risk=MathMax(0.0,-live_pnl_at_sl);
+   if(actual_risk>max_risk_money+0.01)
+   {
+      string close_reason;
+      const bool closed=V28_ForceClosePosition(
+         outcome.position_ticket,symbol,magic_number,
+         deviation_points,close_reason);
+      outcome.emergency_close_confirmed=closed;
+      outcome.block_new_entries=true;
+      outcome.reason=StringFormat(
+         "Actual fill risk %.2f exceeds approved budget %.2f. %s",
+         actual_risk,max_risk_money,close_reason);
+      return false;
+   }
+
    outcome.reason=(execution.state==V28_EXEC_PARTIAL ?
       "Partial fill reconciled; remaining position protection verified" :
       "Full fill reconciled; server-side SL protection verified");
@@ -3404,7 +3499,6 @@ bool V28_SafetySweepUnprotectedPositions(const ulong magic_number,
 #endif // V28_EA_TRADE_EXECUTION_MQH
 
 
-//+------------------------------------------------------------------+
 //| EA_PositionManagement.mqh                                        |
 //| v28: TP selection, persistent initial R, break-even and trailing |
 //+------------------------------------------------------------------+
@@ -4918,8 +5012,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       V28_TradeExecutionResult execution;
       success=V28_SendProtectedMarketOrder(
          InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
-         final_risk_entry,EA_MAGIC_NUMBER,InpMaxDeviationPoints,
-         g_m30.setup_id,execution);
+         final_risk_entry,final_risk.estimated_risk_money,
+         EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,execution);
 
       if(success && execution.position_ticket>0 &&
          PositionSelectByTicket(execution.position_ticket))
