@@ -140,13 +140,16 @@ bool V28_CheckBrokerStopDistance(const string symbol,
 
    const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
    const long stops_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
-   if(point<=0.0 || stops_level<0)
+   const long freeze_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_FREEZE_LEVEL);
+   if(point<=0.0 || stops_level<0 || freeze_level<0)
    {
-      reason="Broker stop-level information unavailable";
+      reason="Broker stop/freeze-level information unavailable";
       return false;
    }
 
-   const double min_distance=(double)stops_level*point;
+   // Use the stricter distance conservatively. This can reject some
+   // otherwise acceptable orders, but never relaxes broker protection.
+   const double min_distance=(double)MathMax(stops_level,freeze_level)*point;
    if(order_type==ORDER_TYPE_BUY)
    {
       if(stop_loss>=tick.bid || tick.bid-stop_loss<min_distance)
