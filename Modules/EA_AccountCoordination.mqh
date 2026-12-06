@@ -109,6 +109,37 @@ bool V28_TryAcquireEntryLock(const int lease_seconds)
    return true;
 }
 
+// Renew the lease while the caller is still inside the critical section.
+// The caller must renew before expiry; a lost or expired lease blocks entry.
+bool V28_RenewEntryLock(const int lease_seconds)
+{
+   if(!g_v28_lock_owned || g_v28_lock_key=="" || lease_seconds<5 ||
+      !GlobalVariableCheck(g_v28_lock_key))
+      return false;
+
+   const double now_value=(double)TimeLocal();
+   const double current=GlobalVariableGet(g_v28_lock_key);
+   if(current!=g_v28_lock_lease_value || current<=now_value)
+   {
+      g_v28_lock_owned=false;
+      g_v28_lock_lease_value=0.0;
+      return false;
+   }
+
+   const double nonce=(double)(GetMicrosecondCount()%999983)/1000000.0;
+   const double renewed_lease=now_value+(double)lease_seconds+nonce;
+   if(!GlobalVariableSetOnCondition(g_v28_lock_key,renewed_lease,current))
+   {
+      g_v28_lock_owned=false;
+      g_v28_lock_lease_value=0.0;
+      return false;
+   }
+
+   g_v28_lock_lease_value=renewed_lease;
+   GlobalVariableFlush();
+   return true;
+}
+
 // A stale instance cannot release a newer instance's lease.
 bool V28_ReleaseEntryLock()
 {
