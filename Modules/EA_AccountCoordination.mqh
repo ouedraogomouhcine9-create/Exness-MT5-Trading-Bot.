@@ -26,10 +26,17 @@ struct V28_PersistedSetup
    ulong setup_id;
    int direction;
    datetime created_at;
+   datetime timer_start_time;
    datetime first_retest_at;
    datetime expires_at;
+   datetime wick_time;
+   double bos_level;
    double protected_level;
+   double wick_extreme;
+   double retest_zone_low;
+   double retest_zone_high;
    int state;
+   int retest_confirmation_mode;
    int entry_status;
    long revision;
 };
@@ -121,8 +128,11 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
    if(setup.symbol=="" || setup.setup_id==0 ||
       (double)setup.setup_id>9007199254740991.0 ||
       (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
-      setup.created_at<=0 || setup.expires_at<=setup.created_at ||
-      setup.protected_level<=0.0 ||
+      setup.created_at<=0 || setup.timer_start_time<=0 ||
+      setup.expires_at<=setup.timer_start_time ||
+      setup.bos_level<=0.0 || setup.protected_level<=0.0 ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low ||
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_EXPIRED ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED)
@@ -139,10 +149,17 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
    if(GlobalVariableSet(base+".id",(double)setup.setup_id)==0) return false;
    if(GlobalVariableSet(base+".dir",(double)setup.direction)==0) return false;
    if(GlobalVariableSet(base+".created",(double)setup.created_at)==0) return false;
+   if(GlobalVariableSet(base+".timer",(double)setup.timer_start_time)==0) return false;
    if(GlobalVariableSet(base+".retest",(double)setup.first_retest_at)==0) return false;
    if(GlobalVariableSet(base+".expires",(double)setup.expires_at)==0) return false;
+   if(GlobalVariableSet(base+".wicktime",(double)setup.wick_time)==0) return false;
+   if(GlobalVariableSet(base+".bos",setup.bos_level)==0) return false;
    if(GlobalVariableSet(base+".level",setup.protected_level)==0) return false;
+   if(GlobalVariableSet(base+".wick",setup.wick_extreme)==0) return false;
+   if(GlobalVariableSet(base+".zonelow",setup.retest_zone_low)==0) return false;
+   if(GlobalVariableSet(base+".zonehigh",setup.retest_zone_high)==0) return false;
    if(GlobalVariableSet(base+".state",(double)setup.state)==0) return false;
+   if(GlobalVariableSet(base+".confirm",(double)setup.retest_confirmation_mode)==0) return false;
    if(GlobalVariableSet(base+".entry",(double)setup.entry_status)==0) return false;
 
    // Commit marker is made valid only after every field was written.
@@ -156,10 +173,12 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    if(symbol=="") return false;
 
    const string base=V28_SetupKey(symbol,"S");
-   const string keys[9]=
+   const string keys[16]=
    {
-      base+".id",base+".dir",base+".created",base+".retest",
-      base+".expires",base+".level",base+".state",base+".entry",base+".rev"
+      base+".id",base+".dir",base+".created",base+".timer",
+      base+".retest",base+".expires",base+".wicktime",base+".bos",
+      base+".level",base+".wick",base+".zonelow",base+".zonehigh",
+      base+".state",base+".confirm",base+".entry",base+".rev"
    };
    for(int i=0;i<ArraySize(keys);i++)
       if(!GlobalVariableCheck(keys[i])) return false;
@@ -168,18 +187,28 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    setup.setup_id=(ulong)GlobalVariableGet(base+".id");
    setup.direction=(int)GlobalVariableGet(base+".dir");
    setup.created_at=(datetime)GlobalVariableGet(base+".created");
+   setup.timer_start_time=(datetime)GlobalVariableGet(base+".timer");
    setup.first_retest_at=(datetime)GlobalVariableGet(base+".retest");
    setup.expires_at=(datetime)GlobalVariableGet(base+".expires");
+   setup.wick_time=(datetime)GlobalVariableGet(base+".wicktime");
+   setup.bos_level=GlobalVariableGet(base+".bos");
    setup.protected_level=GlobalVariableGet(base+".level");
+   setup.wick_extreme=GlobalVariableGet(base+".wick");
+   setup.retest_zone_low=GlobalVariableGet(base+".zonelow");
+   setup.retest_zone_high=GlobalVariableGet(base+".zonehigh");
    setup.state=(int)GlobalVariableGet(base+".state");
+   setup.retest_confirmation_mode=(int)GlobalVariableGet(base+".confirm");
    setup.entry_status=(int)GlobalVariableGet(base+".entry");
    setup.revision=(long)GlobalVariableGet(base+".rev");
 
    if(setup.setup_id==0 || (double)setup.setup_id>9007199254740991.0 ||
       setup.revision<=0 ||
       (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
-      setup.created_at<=0 || setup.expires_at<=setup.created_at ||
-      setup.protected_level<=0.0 ||
+      setup.created_at<=0 || setup.timer_start_time<=0 ||
+      setup.expires_at<=setup.timer_start_time ||
+      setup.bos_level<=0.0 || setup.protected_level<=0.0 ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low ||
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_EXPIRED ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED)
