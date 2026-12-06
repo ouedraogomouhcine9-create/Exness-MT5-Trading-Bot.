@@ -4165,6 +4165,13 @@ bool V28_RestoreM30Setup()
    g_m30.retest_zone_high=p.retest_zone_high;
    g_m30.retest_confirmation_mode=p.retest_confirmation_mode;
    g_setup_entry_status=p.entry_status;
+   if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+   {
+      // The previous terminal session may have stopped during OrderSend.
+      // Without definitive server reconciliation, fail closed after restart.
+      g_block_new_entries=true;
+      Print("V28 CRITICAL: restored IN_PROGRESS execution marker. New entries blocked pending manual account-history reconciliation.");
+   }
 
    if(p.state==V28_STATE_POST_WICK) g_m30.phase=V28_M30_POST_WICK;
    else if(p.state==V28_STATE_WAITING_RETEST)
@@ -4711,7 +4718,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             Print("V28 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
          }
          g_setup_entry_status=V28_ENTRY_EXECUTED;
-         V28_SaveCurrentM30Setup();
+         if(!V28_SaveCurrentM30Setup())
+         {
+            g_block_new_entries=true;
+            Print("V28 CRITICAL: executed position found, but final setup status could not be persisted. New entries blocked.");
+         }
          Print("V28 execution: "+execution.reason);
       }
       else
