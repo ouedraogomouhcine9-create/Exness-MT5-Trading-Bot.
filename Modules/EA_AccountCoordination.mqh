@@ -246,7 +246,7 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
       (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
       setup.retest_zone_low<=0.0 ||
       setup.retest_zone_high<setup.retest_zone_low ||
-      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_EXPIRED ||
+      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED)
       return false;
