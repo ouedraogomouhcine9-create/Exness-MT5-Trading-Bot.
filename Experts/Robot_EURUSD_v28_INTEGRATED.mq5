@@ -4576,6 +4576,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       V28_NewsDecision final_news;
       MqlTick final_tick;
+      ZeroMemory(final_tick);
       V28_RiskDecision final_risk;
       double final_tp=0.0;
       const bool final_news_ok=V28_GetNewsDecision(
@@ -4724,10 +4725,31 @@ void V28_ManageAllOwnedPositions()
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   if(InpSymbol=="")
+   if(InpSymbol=="" ||
+      InpRiskPercent<=0.0 ||
+      InpAggregateRiskCapPercent<=0.0 ||
+      InpMaxOpenPositions<1 ||
+      InpMaxSpreadPoints<=0.0 ||
+      InpMaxQuoteAgeSeconds<1 ||
+      InpMaxMarginFraction<=0.0 ||
+      InpMaxMarginFraction>1.0 ||
+      InpMaxDeviationPoints<0 ||
+      InpH4PivotLeft<1 || InpH4PivotRight<1 ||
+      InpH1PivotSize<1 || InpM30PivotSize<1 || InpM5PivotSize<1 ||
+      InpStructureLookback<60 ||
+      (InpH1CorrectionEndMethod!=1 && InpH1CorrectionEndMethod!=2) ||
+      InpM30RetestExpiryBars<1 ||
+      InpM30RetestToleranceATR<0.0 ||
+      (InpM30RetestConfirmationMode!=1 &&
+       InpM30RetestConfirmationMode!=2) ||
+      InpM30PostWickExpiryBars<1 ||
+      InpM5SL_ATR_Margin<0.0 ||
+      InpNewsLeadMinutes<0 || InpNewsPostMinutes<0 ||
+      InpLossPauseAfter<1 || InpHistoryLookbackDays<1 ||
+      InpBreakEvenTriggerR<0.0 || InpTrailingATRMultiple<0.0)
    {
-      Print("V28 INIT FAILED: InpSymbol is empty.");
-      return INIT_FAILED;
+      Print("V28 INIT FAILED: one or more input parameters are invalid.");
+      return INIT_PARAMETERS_INCORRECT;
    }
 
    if(!SymbolSelect(InpSymbol,true))
