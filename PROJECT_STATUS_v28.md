@@ -1,6 +1,6 @@
 # Suivi du projet — Robot MT5 v28
 
-Dernière mise à jour : 2026-12-06  
+Dernière mise à jour : 2026-12-06 (relecture technique)  
 Branche de travail : `development/v28-eurusd`  
 Périmètre de la première phase : EURUSD uniquement, un terminal MT5 sur le VPS, compte Exness démo.
 
@@ -17,7 +17,7 @@ Périmètre de la première phase : EURUSD uniquement, un terminal MT5 sur le VP
 | Exécution, réconciliation et protection SL | [x] Codées | À tester impérativement avec le Strategy Tester et le compte démo. |
 | Gestion des positions et pause après pertes | [x] Codées | Gestion par plan persistant, BE/trailing selon paramètres. |
 | Assemblage en un seul fichier EA | [x] Réalisé | `Experts/Robot_EURUSD_v28_INTEGRATED.mq5`. |
-| Contrôle statique de cohérence | [x] Réalisé | Références internes, doublons, accolades, préprocesseur et handlers contrôlés. |
+| Contrôle statique de cohérence | [x] Réalisé | 87 fonctions, 26 types, aucun doublon, aucun appel V28 non résolu, aucune inclusion externe, délimiteurs et préprocesseur équilibrés. |
 | Compilation MetaEditor | [ ] À faire | Pas d'accès à un compilateur MetaEditor dans cet environnement. |
 | Correction des erreurs/avertissements du compilateur | [ ] À faire | Dépend du résultat de la compilation réelle. |
 | Backtest Strategy Tester | [ ] À faire | Aucun résultat de backtest n'est disponible. |
@@ -45,6 +45,15 @@ Périmètre de la première phase : EURUSD uniquement, un terminal MT5 sur le VP
 - Garde-fou ajouté : un état d'exécution incertain déclenche un blocage global persistant partagé par les instances du même terminal.
 - Garde-fou ajouté : si l'état IN_PROGRESS ne peut pas être enregistré avant l'envoi, l'ordre n'est pas envoyé.
 - Après redémarrage, un état IN_PROGRESS restauré bloque les nouvelles entrées jusqu'à réconciliation manuelle de l'historique du compte.
+
+- Six directives `#include` résiduelles ont été retirées du fichier autonome (les 14 modules sont déjà intégrés).
+- La persistance M30 vérifie maintenant un identifiant de révision avant/après lecture afin de rejeter les instantanés incohérents.
+- Sous le verrou global, le robot relit le setup persistant et vérifie qu'il est toujours confirmé, non traité et non annulé.
+- Sous le verrou, le robot recalcule le biais H4 et vérifie la dernière clôture M30 contre le swing protégé.
+- Une invalidation M30 après confirmation annule le déclencheur M5 en attente.
+- Le volume et le TP intègrent un tampon de prix défavorable; après exécution, le risque réel du prix moyen d'ouverture est recalculé. Si le budget est dépassé, le robot tente une fermeture d'urgence et bloque les nouvelles entrées si la fermeture n'est pas confirmée.
+- Une réponse serveur de rejet confirmée n'est plus enregistrée comme exécution incertaine.
+- Limite MQL5 confirmée dans la documentation officielle : en Market/Exchange Execution, les champs prix et déviation peuvent être ignorés; la vérification du risque après exécution est donc intégrée.
 
 Ces contrôles sont des vérifications statiques. Ils ne prouvent ni la compilation, ni l'absence de bugs d'exécution, ni la rentabilité.
 
