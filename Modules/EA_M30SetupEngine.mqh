@@ -282,7 +282,6 @@ bool V28_TryConfirmPostWick(const string symbol,
 bool V28_ProcessM30Retest(const string symbol,
                           const MqlRates &closed_bar,
                           const double atr_value,
-                          const double retest_tolerance_atr,
                           const double protected_invalidation_buffer,
                           V28_M30Setup &setup)
 {
@@ -291,8 +290,9 @@ bool V28_ProcessM30Retest(const string symbol,
        setup.phase!=V28_M30_WAIT_RETEST_CONFIRM))
       return false;
 
-   if(atr_value<=0.0 || retest_tolerance_atr<0.0 ||
-      protected_invalidation_buffer<0.0)
+   if(atr_value<=0.0 || protected_invalidation_buffer<0.0 ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low)
    {
       setup.reason="Invalid ATR or retest parameters";
       return false;
@@ -318,10 +318,8 @@ bool V28_ProcessM30Retest(const string symbol,
 
    if(setup.first_retest_time==0)
    {
-      const double tolerance=retest_tolerance_atr*atr_value;
-      setup.retest_zone_low=setup.bos_level-tolerance;
-      setup.retest_zone_high=setup.bos_level+tolerance;
-
+      // The retest zone is frozen when BOS is confirmed. The caller
+      // supplies exact-touch / 0.10 ATR / 0.20 ATR tolerance then.
       const bool touched=(closed_bar.low<=setup.retest_zone_high &&
                           closed_bar.high>=setup.retest_zone_low);
       if(touched)
