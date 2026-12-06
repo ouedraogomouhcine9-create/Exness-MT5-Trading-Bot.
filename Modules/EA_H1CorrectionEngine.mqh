@@ -194,15 +194,26 @@ bool V28_ProcessH1Correction(const string symbol,
 
    if(state.phase==V28_H1_WAIT_B_METHOD_PIVOT)
    {
-      V28_SwingPoint corrective_pivot;
+      V28_SwingPoint corrective_pivot,previous_opposing_pivot;
       const bool found=V28_GetLastTwoPivots(
          symbol,PERIOD_H1,!bullish,pivot_size,pivot_size,lookback,
-         corrective_pivot,previous_low);
+         corrective_pivot,previous_opposing_pivot);
 
       if(!found || corrective_pivot.pivot_time<=state.choch_time ||
          corrective_pivot.confirmation_time>closed_bar.time)
       {
          state.reason="Method B: waiting for confirmed HL/LH after CHoCH";
+         return false;
+      }
+
+      // Method B requires a genuine higher low in bullish context or
+      // lower high in bearish context, not merely any new pivot.
+      const bool valid_corrective_structure=(bullish ?
+         corrective_pivot.price>previous_opposing_pivot.price :
+         corrective_pivot.price<previous_opposing_pivot.price);
+      if(!valid_corrective_structure)
+      {
+         state.reason="Method B pivot is not a valid HL/LH";
          return false;
       }
 
