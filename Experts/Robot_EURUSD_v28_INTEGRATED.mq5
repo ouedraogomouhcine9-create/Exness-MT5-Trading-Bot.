@@ -4292,7 +4292,7 @@ void V28_ProcessNewM30Bar()
          InpStructureLookback,InpM30RetestExpiryBars,
          InpM30RetestToleranceATR*atr_m30,
          InpM30RetestConfirmationMode,
-         bar.time,bar.close,g_m30))
+         bar.time+PeriodSeconds(PERIOD_M30),bar.close,g_m30))
       {
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
@@ -4376,9 +4376,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 {
    if(!InpEnableNewEntries)
    {
-      Print("V28 signal recorded; new entries disabled by input.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      // Keep the confirmed signal pending. If the user enables entries
+      // later, OnTick can process it while it is still fresh.
       return false;
    }
 
@@ -4402,7 +4401,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
 
    const datetime now=TimeCurrent();
-   if(now<=0 || g_m30.expiry_time<=0 ||
+   if(now<=0 || g_m5.signal_time<=0 ||
+      now-g_m5.signal_time>PeriodSeconds(PERIOD_M5) ||
+      g_m30.expiry_time<=0 ||
       g_m30.first_retest_time==0 ||
       !g_m30.first_contact_on_time)
    {
@@ -4541,21 +4542,64 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    // Recheck the core conditions after acquiring the shared lock.
    int rechecked_count=0;
    double rechecked_risk=0.0;
-   if(!V28_RenewEntryLock(30) ||
-      !V28_BuildOwnedInventory(rechecked_risk,rechecked_count) ||
-      rechecked_count>=InpMaxOpenPositions ||
-      rechecked_risk+ risk.estimated_risk_money >
-         AccountInfoDouble(ACCOUNT_EQUITY)*InpAggregateRiskCapPercent/100.0)
+   if(!V28_BuildOwnedInventory(rechecked_risk,rechecked_count) ||
+      rechecked_count>=InpMaxOpenPositions)
    {
-      reason="Final account/risk recheck failed under entry lock";
+      reason="Final position inventory/cap recheck failed under entry lock";
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
    }
+   else if(!V28_CheckMarketConditions(InpSymbol,order_type,
+                                      InpMaxSpreadPoints,
+                                      InpMaxQuoteAgeSeconds,reason) ||
+           !V28_CheckAccountModeForEntry(g_account,InpSymbol,
+                                         g_m30.direction,reason))
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      Print("V28 final locked recheck failed: "+reason);
+   }
    else
    {
+      V28_NewsDecision final_news;
+      MqlTick final_tick;
+      V28_RiskDecision final_risk;
+      double final_tp=0.0;
+      const bool final_news_ok=V28_GetNewsDecision(
+         InpNewsLeadMinutes,InpNewsPostMinutes,final_news) &&
+         final_news.calendar_reliable && final_news.allow_new_entry;
+      const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
+         final_tick.bid>0.0 && final_tick.ask>0.0;
+      const double final_entry=(order_type==ORDER_TYPE_BUY ?
+         final_tick.ask : final_tick.bid);
+
+      if(!final_news_ok || !final_quote_ok ||
+         !V28_CalculateRiskVolume(
+            InpSymbol,order_type,final_entry,stop_loss,InpRiskPercent,
+            rechecked_risk,InpAggregateRiskCapPercent,true,
+            InpMaxMarginFraction,final_risk) ||
+         !final_risk.allowed ||
+         !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_entry,
+                                stop_loss,InpTakeProfitMode,0.0,1.0,final_tp))
+      {
+         reason=(!final_news_ok ? "Final news check blocked entry" :
+                 (!final_quote_ok ? "Final quote unavailable" :
+                  "Final risk/TP recalculation failed"));
+         g_setup_entry_status=V28_ENTRY_REJECTED;
+         V28_SaveCurrentM30Setup();
+         Print("V28 final locked checks failed: "+reason);
+      }
+      else if(!V28_RenewEntryLock(30))
+      {
+         reason="Entry lock ownership lost before order submission";
+         g_setup_entry_status=V28_ENTRY_REJECTED;
+         V28_SaveCurrentM30Setup();
+      }
+      else
+      {
       V28_TradeExecutionResult execution;
       success=V28_SendProtectedMarketOrder(
-         InpSymbol,order_type,risk.volume,stop_loss,take_profit,
+         InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
          EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,execution);
 
       if(success && execution.position_ticket>0 &&
@@ -4595,6 +4639,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          if(execution.block_new_entries)
             g_block_new_entries=true;
          Print("V28 execution failed/uncertain: "+execution.reason);
+      }
       }
    }
 
@@ -4755,13 +4800,29 @@ void OnTick()
       V28_ProcessNewM5Bar();
    }
 
+   if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
+                                            InpMaxDeviationPoints))
+      g_block_new_entries=true;
+
+   // If a signal was confirmed while entries were disabled, process it
+   // only after the user explicitly enables demo entries and while fresh.
+   if(InpEnableNewEntries &&
+      g_m5.state==V28_M5_SIGNAL_CONFIRMED &&
+      g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+   {
+      double atr_pending=0.0;
+      if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending))
+         V28_ExecuteConfirmedSignal(atr_pending);
+   }
+
    V28_ManageAllOwnedPositions();
 }
 
 void OnTimer()
 {
-   V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
-                                       InpMaxDeviationPoints);
+   if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
+                                            InpMaxDeviationPoints))
+      g_block_new_entries=true;
    V28_ManageAllOwnedPositions();
 }
 
