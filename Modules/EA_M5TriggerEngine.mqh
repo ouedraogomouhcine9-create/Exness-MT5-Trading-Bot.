@@ -156,17 +156,25 @@ bool V28_ProcessM5Trigger(const string symbol,
          return false;
       }
 
-      V28_SwingPoint corrective;
+      V28_SwingPoint corrective,previous_corrective;
       if(trigger.corrective_pivot_time==0)
       {
-         if(V28_M5_GetLatestPivot(symbol,(direction==-1),
-                                  pivot_size,lookback,corrective) &&
+         const bool have_corrective=V28_GetLastTwoPivots(
+            symbol,PERIOD_M5,(direction==-1),
+            pivot_size,pivot_size,lookback,
+            corrective,previous_corrective);
+         const bool is_valid_hl_lh=(have_corrective ?
+            (direction==1 ?
+               corrective.price>previous_corrective.price :
+               corrective.price<previous_corrective.price) : false);
+
+         if(have_corrective && is_valid_hl_lh &&
             corrective.pivot_time>trigger.wick_time &&
             corrective.confirmation_time<=closed_bar.time)
          {
             trigger.corrective_pivot_time=corrective.pivot_time;
             trigger.corrective_pivot_price=corrective.price;
-            trigger.reason="Post-wick corrective pivot confirmed";
+            trigger.reason="Post-wick confirmed HL/LH recorded";
          }
       }
       else
