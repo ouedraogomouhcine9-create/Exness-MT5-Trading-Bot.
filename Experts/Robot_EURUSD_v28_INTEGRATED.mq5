@@ -4039,6 +4039,7 @@ bool g_block_new_entries=false;
 bool g_magic_approved=false;
 int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
 datetime g_restored_activation_time=0;
+int g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
 
 void V28_BlockNewEntries(const string reason)
 {
@@ -4248,13 +4249,31 @@ void V28_ProcessNewH1Bar()
       return;
    }
 
-   if(g_h4_bias!=V28_BIAS_NEUTRAL &&
-      h4.bias!=V28_BIAS_NEUTRAL && h4.bias!=g_h4_bias)
+   // Remember the last directional H4 bias across neutral pauses.
+   // A later opposite bias must invalidate the old M30/M5 setup even
+   // when the transition passed through one or more neutral readings.
+   if(h4.bias!=V28_BIAS_NEUTRAL)
    {
-      V28_ResetM30Setup(g_m30,InpSymbol);
-      V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
-      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-      Print("V28: clear H4 direction change; previous M30/M5 setup cancelled.");
+      if(g_last_non_neutral_h4_bias!=V28_BIAS_NEUTRAL &&
+         h4.bias!=g_last_non_neutral_h4_bias)
+      {
+         if(g_m30.setup_id>0)
+         {
+            g_m30.phase=V28_M30_INVALID;
+            g_m30.reason="Cancelled after opposite confirmed H4 direction";
+            if(!V28_SaveCurrentM30Setup())
+               V28_BlockNewEntries("Could not persist H4-invalidated setup");
+         }
+         if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+            V28_BlockNewEntries("H4 direction changed while execution state is in progress");
+
+         V28_ResetM30Setup(g_m30,InpSymbol);
+         V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+         if(g_setup_entry_status!=V28_ENTRY_EXECUTED)
+            g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         Print("V28: opposite H4 direction confirmed; previous M30/M5 setup cancelled and persisted.");
+      }
+      g_last_non_neutral_h4_bias=h4.bias;
    }
 
    g_h4_bias=h4.bias;
