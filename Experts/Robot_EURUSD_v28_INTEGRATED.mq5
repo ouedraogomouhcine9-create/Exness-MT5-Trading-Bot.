@@ -4713,7 +4713,11 @@ void V28_ProcessNewM5Bar()
       return;
 
    datetime activation=g_m30.confirmation_time;
-   if(activation<=0) activation=g_restored_activation_time;
+   // A restored setup must not reuse an M5 pivot that formed while the
+   // terminal was offline. Require the pivot to be confirmed after the
+   // later of the original M30 activation and this terminal restart.
+   if(g_restored_activation_time>activation)
+      activation=g_restored_activation_time;
    if(activation<=0) activation=TimeCurrent();
 
    if(V28_ProcessM5Trigger(
