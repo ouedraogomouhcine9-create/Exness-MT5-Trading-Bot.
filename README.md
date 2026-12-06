@@ -52,6 +52,11 @@ The Magic Number is a proposed permanent identifier. Its initial collision check
 
 ## Validation status
 
-The modules have been authored and committed to GitHub, but **none has yet been compiled in MetaEditor or tested in MT5**. Static review and integration are still required. No profitability or execution-safety claim is made.
+The 13 source modules have been authored and committed to GitHub. The first static review pass has begun:
 
-Next: finish module review, integrate the components into one `Experts/Robot_EURUSD_v28.mq5`, then compile and test in MetaEditor/MT5 on the Exness demo account.
+- `EA_TradeReconciliation.mqh`: hardened to check deal direction consistency, reject conflicting position identifiers, and validate the live position's identifier, symbol and Magic Number.
+- `EA_AccountCoordination.mqh`: added lease renewal for the terminal-wide entry lock. The caller must renew before expiry; loss of ownership blocks entry.
+
+These are code-review changes only. **No module has yet been compiled in MetaEditor or tested in MT5.** Static review and integration remain in progress. No profitability or execution-safety claim is made.
+
+Next: continue reviewing the modules, then integrate them into one `Experts/Robot_EURUSD_v28.mq5`, and compile/test in MetaEditor/MT5 on the Exness demo account.
