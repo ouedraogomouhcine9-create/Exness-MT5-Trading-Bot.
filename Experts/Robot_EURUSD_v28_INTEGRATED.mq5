@@ -4427,6 +4427,28 @@ void V28_ProcessNewM30Bar()
    if(!V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30))
       return;
 
+   // Keep monitoring the protected M30 swing after retest confirmation.
+   // A later M30 close through that swing must cancel the pending M5 trigger.
+   if(g_m30.phase==V28_M30_CONFIRMED &&
+      g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+   {
+      const double invalidation_distance=
+         InpM30InvalidationBufferATR*atr_m30;
+      const bool invalidated=(g_m30.direction==1 ?
+         bar.close<g_m30.protected_swing-invalidation_distance :
+         bar.close>g_m30.protected_swing+invalidation_distance);
+      if(invalidated)
+      {
+         g_m30.phase=V28_M30_INVALID;
+         g_m30.reason="Protected M30 swing invalidated after retest confirmation";
+         g_setup_entry_status=V28_ENTRY_REJECTED;
+         V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+         V28_SaveCurrentM30Setup();
+         Print("V28: M30 protected swing invalidated; pending M5 entry cancelled.");
+         return;
+      }
+   }
+
    // A new direct BOS in the permitted H4 direction replaces the old setup.
    if(V28_StartM30FromClosedBar(bar,atr_m30))
       return;
