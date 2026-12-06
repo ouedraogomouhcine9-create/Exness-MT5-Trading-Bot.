@@ -4042,6 +4042,34 @@ bool V28_GetClosedATR(const string symbol,
    return true;
 }
 
+bool V28_GetStructuralTarget(const int direction,
+                              const datetime signal_time,
+                              const double entry,
+                              double &target)
+{
+   target=0.0;
+   if((direction!=1 && direction!=-1) || signal_time<=0 || entry<=0.0)
+      return false;
+
+   V28_SwingPoint target_pivot;
+   const bool want_high=(direction==1);
+   if(!V28_FindPivotBefore(InpSymbol,PERIOD_M30,want_high,
+                           signal_time,InpM30PivotSize,InpM30PivotSize,
+                           InpStructureLookback,target_pivot))
+      return false;
+
+   // Only a confirmed opposite M30 swing beyond entry is a valid target.
+   if(target_pivot.confirmation_time>signal_time)
+      return false;
+   if(direction==1 && target_pivot.price<=entry)
+      return false;
+   if(direction==-1 && target_pivot.price>=entry)
+      return false;
+
+   target=target_pivot.price;
+   return true;
+}
+
 bool V28_BuildOwnedInventory(double &risk_money,int &count)
 {
    risk_money=0.0;
@@ -4538,9 +4566,20 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
    const double entry=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
 
+   double structural_target=0.0;
+   if(InpTakeProfitMode==V28_TP_STRUCTURAL &&
+      !V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
+                               entry,structural_target))
+   {
+      Print("V28 entry rejected: no confirmed M30 structural target beyond entry.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
    double take_profit=0.0;
    if(!V28_ComputeTakeProfit(InpSymbol,g_m30.direction,entry,stop_loss,
-                             InpTakeProfitMode,0.0,1.0,take_profit))
+                             InpTakeProfitMode,structural_target,1.0,take_profit))
    {
       Print("V28 entry rejected: take-profit calculation failed.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
@@ -4624,7 +4663,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             InpMaxMarginFraction,final_risk) ||
          !final_risk.allowed ||
          !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_entry,
-                                stop_loss,InpTakeProfitMode,0.0,1.0,final_tp))
+                                stop_loss,InpTakeProfitMode,structural_target,1.0,final_tp))
       {
          reason=(!final_news_ok ? "Final news check blocked entry" :
                  (!final_quote_ok ? "Final quote unavailable" :
