@@ -4562,7 +4562,16 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    bool success=false;
    g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-   V28_SaveCurrentM30Setup();
+   if(!V28_SaveCurrentM30Setup())
+   {
+      // Never submit an order if the anti-duplicate state cannot be
+      // durably written before the request reaches the trade server.
+      g_block_new_entries=true;
+      Print("V28 CRITICAL: could not persist IN_PROGRESS setup state; order not sent.");
+      if(!V28_ReleaseEntryLock())
+         g_block_new_entries=true;
+      return false;
+   }
 
    // Recheck the core conditions after acquiring the shared lock.
    int rechecked_count=0;
@@ -4669,7 +4678,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
    }
 
-   V28_ReleaseEntryLock();
+   if(!V28_ReleaseEntryLock())
+   {
+      g_block_new_entries=true;
+      Print("V28 CRITICAL: shared entry lock could not be released; new entries blocked.");
+   }
    return success;
 }
 
