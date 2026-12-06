@@ -62,14 +62,21 @@ void V28_ResetM5Trigger(V28_M5Trigger &trigger,
 bool V28_M5_PivotConsumed(const string symbol,
                           const bool pivot_is_high,
                           const double pivot_price,
-                          const int right_bars)
+                          const int pivot_shift,
+                          const int right_bars,
+                          const int lookback)
 {
    MqlRates rates[];
-   if(!V28_LoadRates(symbol,PERIOD_M5,right_bars+3,rates))
+   if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
       return true;
 
-   for(int shift=1;shift<=right_bars;shift++)
+   // Only inspect the right-side candles that confirmed this pivot.
+   // Later candles are allowed to generate the actual breakout signal.
+   for(int shift=pivot_shift-right_bars;
+       shift<=pivot_shift-1;shift++)
    {
+      if(shift<1 || shift>=ArraySize(rates))
+         return true;
       if(pivot_is_high && rates[shift].close>pivot_price)
          return true;
       if(!pivot_is_high && rates[shift].close<pivot_price)
@@ -214,7 +221,7 @@ bool V28_ProcessM5Trigger(const string symbol,
       return false;
    }
 
-   if(V28_M5_PivotConsumed(symbol,want_high,pivot.price,pivot_size))
+   if(V28_M5_PivotConsumed(symbol,want_high,pivot.price,pivot.shift,pivot_size,lookback))
    {
       trigger.reason="M5 pivot was broken during confirmation; no late signal";
       return false;
