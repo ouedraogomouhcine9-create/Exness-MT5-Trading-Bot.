@@ -4680,9 +4680,17 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    // the same setup after a lease takeover or terminal scheduling delay.
    V28_PersistedSetup persisted_setup;
    if(!V28_LoadSetup(InpSymbol,persisted_setup) ||
-      persisted_setup.setup_id!=g_m30.setup_id)
+      persisted_setup.setup_id!=g_m30.setup_id ||
+      persisted_setup.direction!=g_m30.direction)
    {
       V28_BlockNewEntries("Persisted M30 setup missing or inconsistent under entry lock");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   if(persisted_setup.state!=V28_STATE_WAITING_M5)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
       V28_ReleaseEntryLock();
       return false;
    }
