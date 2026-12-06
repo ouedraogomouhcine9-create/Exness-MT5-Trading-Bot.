@@ -52,6 +52,7 @@ struct V28_PersistedSetup
 // Terminal Global Variables coordinate instances in this MT5 terminal
 // only. They do not coordinate separate terminals or separate VPSs.
 string g_v28_lock_key="";
+string g_v28_entry_block_key="";
 double g_v28_lock_lease_value=0.0;
 bool g_v28_lock_owned=false;
 
@@ -78,6 +79,19 @@ bool V28_InitEntryLock(const ulong magic_number)
    if(login<=0 || magic_number==0) return false;
 
    g_v28_lock_key=StringFormat("V28.LOCK.%I64d.%I64u",login,magic_number);
+   g_v28_entry_block_key=StringFormat("V28.BLOCK.%I64d.%I64u",login,magic_number);
+
+   if(!GlobalVariableCheck(g_v28_entry_block_key))
+   {
+      ResetLastError();
+      if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      {
+         PrintFormat("V28 ENTRY BLOCK INIT FAILED | error=%d",GetLastError());
+         return false;
+      }
+      GlobalVariableFlush();
+   }
+
    if(!GlobalVariableCheck(g_v28_lock_key))
    {
       ResetLastError();
@@ -91,6 +105,34 @@ bool V28_InitEntryLock(const ulong magic_number)
    g_v28_lock_owned=false;
    g_v28_lock_lease_value=0.0;
    return true;
+}
+
+// A persistent terminal-wide circuit breaker. It remains set across
+// EA instances and terminal restarts until an operator reconciles the
+// account history and explicitly clears the corresponding MT5 Global Variable.
+bool V28_SetGlobalEntryBlock(const string reason)
+{
+   if(g_v28_entry_block_key=="") return false;
+   if(!GlobalVariableCheck(g_v28_entry_block_key) &&
+      GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      return false;
+   if(GlobalVariableGet(g_v28_entry_block_key)<=0.0)
+   {
+      if(GlobalVariableSet(g_v28_entry_block_key,
+                           (double)MathMax(1,(int)TimeLocal()))==0)
+         return false;
+   }
+   GlobalVariableFlush();
+   Print("V28 GLOBAL ENTRY BLOCK SET: "+reason);
+   return true;
+}
+
+bool V28_IsGlobalEntryBlocked()
+{
+   if(g_v28_entry_block_key=="" ||
+      !GlobalVariableCheck(g_v28_entry_block_key))
+      return true; // Missing gate state is not safe.
+   return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
 }
 
 // Atomic lease acquisition. False means no entry is permitted.
@@ -1023,7 +1065,7 @@ bool V28_IsBearishCloseBreak(const string symbol,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_H1_CORRECTION_ENGINE_MQH
 #define V28_EA_H1_CORRECTION_ENGINE_MQH
-
+#include "EA_StructureAnalysis.mqh"
 
 enum V28_H1Phase
 {
@@ -1266,7 +1308,7 @@ bool V28_ProcessH1Correction(const string symbol,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_M30_SETUP_ENGINE_MQH
 #define V28_EA_M30_SETUP_ENGINE_MQH
-
+#include "EA_StructureAnalysis.mqh"
 
 enum V28_M30Phase
 {
@@ -1688,7 +1730,7 @@ bool V28_ProcessM30Retest(const string symbol,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_M5_TRIGGER_ENGINE_MQH
 #define V28_EA_M5_TRIGGER_ENGINE_MQH
-
+#include "EA_StructureAnalysis.mqh"
 
 enum V28_M5State
 {
@@ -2700,7 +2742,7 @@ bool V28_GetNewsDecision(const int lead_minutes,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_OPTIONAL_FVG_MQH
 #define V28_EA_OPTIONAL_FVG_MQH
-
+#include "EA_StructureAnalysis.mqh"
 
 struct V28_FVGZone
 {
@@ -2930,8 +2972,8 @@ void V28_MarkInvalidCandidates(V28_SignalCandidate &candidates[],
 //+------------------------------------------------------------------+
 #ifndef V28_EA_TRADE_EXECUTION_MQH
 #define V28_EA_TRADE_EXECUTION_MQH
-
-
+#include "EA_TradeReconciliation.mqh"
+#include "EA_RiskManagement.mqh"
 
 struct V28_TradeExecutionResult
 {
@@ -4009,6 +4051,13 @@ bool g_magic_approved=false;
 int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
 datetime g_restored_activation_time=0;
 
+void V28_BlockNewEntries(const string reason)
+{
+   g_block_new_entries=true;
+   if(!V28_SetGlobalEntryBlock(reason))
+      Print("V28 CRITICAL: could not persist global entry block: "+reason);
+}
+
 //+------------------------------------------------------------------+
 //| Data helpers                                                     |
 //+------------------------------------------------------------------+
@@ -4169,7 +4218,7 @@ bool V28_RestoreM30Setup()
    {
       // The previous terminal session may have stopped during OrderSend.
       // Without definitive server reconciliation, fail closed after restart.
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
       Print("V28 CRITICAL: restored IN_PROGRESS execution marker. New entries blocked pending manual account-history reconciliation.");
    }
 
@@ -4447,7 +4496,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   if(g_block_new_entries || g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
+   if(g_block_new_entries || V28_IsGlobalEntryBlocked() || g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
       return false;
 
    if(g_account.login<=0 ||
@@ -4529,7 +4578,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(!V28_BuildOwnedInventory(aggregate_risk,owned_count))
    {
       Print("V28 entry blocked: EA position inventory/risk is unknown.");
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
       return false;
    }
    if(owned_count>=InpMaxOpenPositions)
@@ -4618,10 +4667,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       // Never submit an order if the anti-duplicate state cannot be
       // durably written before the request reaches the trade server.
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
       Print("V28 CRITICAL: could not persist IN_PROGRESS setup state; order not sent.");
       if(!V28_ReleaseEntryLock())
-         g_block_new_entries=true;
+         V28_BlockNewEntries("Execution or account state uncertain");
       return false;
    }
 
@@ -4714,13 +4763,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             plan.initial_risk_distance<=0.0 ||
             !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
          {
-            g_block_new_entries=true;
+            V28_BlockNewEntries("Execution or account state uncertain");
             Print("V28 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
          }
          g_setup_entry_status=V28_ENTRY_EXECUTED;
          if(!V28_SaveCurrentM30Setup())
          {
-            g_block_new_entries=true;
+            V28_BlockNewEntries("Execution or account state uncertain");
             Print("V28 CRITICAL: executed position found, but final setup status could not be persisted. New entries blocked.");
          }
          Print("V28 execution: "+execution.reason);
@@ -4731,7 +4780,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             V28_ENTRY_IN_PROGRESS : V28_ENTRY_REJECTED);
          V28_SaveCurrentM30Setup();
          if(execution.block_new_entries)
-            g_block_new_entries=true;
+            V28_BlockNewEntries("Execution or account state uncertain");
          Print("V28 execution failed/uncertain: "+execution.reason);
       }
       }
@@ -4739,7 +4788,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    if(!V28_ReleaseEntryLock())
    {
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
       Print("V28 CRITICAL: shared entry lock could not be released; new entries blocked.");
    }
    return success;
@@ -4792,7 +4841,7 @@ void V28_ManageAllOwnedPositions()
       const ulong ticket=PositionGetTicket(i);
       if(ticket==0)
       {
-         g_block_new_entries=true;
+         V28_BlockNewEntries("Execution or account state uncertain");
          continue;
       }
       if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER)
@@ -4803,7 +4852,7 @@ void V28_ManageAllOwnedPositions()
       {
          PrintFormat("V28 position management warning | ticket=%I64u | %s",
                      ticket,reason);
-         g_block_new_entries=true;
+         V28_BlockNewEntries("Execution or account state uncertain");
       }
    }
 }
@@ -4865,6 +4914,11 @@ int OnInit()
       Print("V28 INIT FAILED: shared entry lock unavailable.");
       return INIT_FAILED;
    }
+   if(V28_IsGlobalEntryBlocked())
+   {
+      g_block_new_entries=true;
+      Print("V28 SAFETY: persistent global entry block is active; existing positions will still be managed.");
+   }
 
    V28_ResetH1Correction(g_h1,InpSymbol,V28_BIAS_NEUTRAL);
    V28_ResetM30Setup(g_m30,InpSymbol);
@@ -4877,7 +4931,7 @@ int OnInit()
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                            InpMaxDeviationPoints))
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
 
    EventSetTimer(1);
    PrintFormat("V28 initialized | account=%I64d | server=%s | demo_only=%s | entries_enabled=%s | magic=%I64u",
@@ -4925,7 +4979,7 @@ void OnTick()
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
 
    // If a signal was confirmed while entries were disabled, process it
    // only after the user explicitly enables demo entries and while fresh.
@@ -4945,7 +4999,7 @@ void OnTimer()
 {
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
    V28_ManageAllOwnedPositions();
 }
 
@@ -4957,6 +5011,6 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    double risk=0.0;
    int count=0;
    if(!V28_BuildOwnedInventory(risk,count))
-      g_block_new_entries=true;
+      V28_BlockNewEntries("Execution or account state uncertain");
 }
 //+------------------------------------------------------------------+
