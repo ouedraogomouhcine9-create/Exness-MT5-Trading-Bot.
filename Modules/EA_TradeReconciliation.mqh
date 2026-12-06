@@ -112,8 +112,30 @@ bool V28_ReconcileOrder(const ulong order_ticket,
       }
    }
 
-   // Read the authoritative order record if it is available.
-   if(effective_order>0 && HistoryOrderSelect(effective_order))
+   // First inspect active orders; market requests may still be live.
+   if(effective_order>0)
+   {
+      const int active_total=OrdersTotal();
+      for(int i=0;i<active_total;i++)
+      {
+         const ulong active_ticket=OrderGetTicket(i);
+         if(active_ticket!=effective_order) continue;
+
+         snapshot.order_found=true;
+         snapshot.order_ticket=active_ticket;
+         snapshot.symbol=OrderGetString(ORDER_SYMBOL);
+         snapshot.magic=OrderGetInteger(ORDER_MAGIC);
+         snapshot.order_type=(ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+         snapshot.server_order_state=(ENUM_ORDER_STATE)OrderGetInteger(ORDER_STATE);
+         snapshot.requested_volume=OrderGetDouble(ORDER_VOLUME_INITIAL);
+         snapshot.remaining_volume=OrderGetDouble(ORDER_VOLUME_CURRENT);
+         break;
+      }
+   }
+
+   // If not active, inspect the server's historical order record.
+   if(effective_order>0 && !snapshot.order_found &&
+      HistoryOrderSelect(effective_order))
    {
       snapshot.order_found=true;
       snapshot.order_ticket=effective_order;
@@ -127,15 +149,16 @@ bool V28_ReconcileOrder(const ulong order_ticket,
          effective_order,ORDER_VOLUME_INITIAL);
       snapshot.remaining_volume=HistoryOrderGetDouble(
          effective_order,ORDER_VOLUME_CURRENT);
+   }
 
-      if(snapshot.symbol!=expected_symbol ||
-         (ulong)snapshot.magic!=expected_magic ||
-         snapshot.requested_volume<=0.0 ||
-         snapshot.remaining_volume<0.0)
-      {
-         snapshot.reason="Order identity or volume does not match request";
-         return false;
-      }
+   if(snapshot.order_found &&
+      (snapshot.symbol!=expected_symbol ||
+       (ulong)snapshot.magic!=expected_magic ||
+       snapshot.requested_volume<=0.0 ||
+       snapshot.remaining_volume<0.0))
+   {
+      snapshot.reason="Order identity or volume does not match request";
+      return false;
    }
 
    // Sum actual entry deals attached to this order. A placed order or
