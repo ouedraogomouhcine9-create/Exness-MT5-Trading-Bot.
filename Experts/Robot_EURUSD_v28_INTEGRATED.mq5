@@ -1065,8 +1065,6 @@ bool V28_IsBearishCloseBreak(const string symbol,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_H1_CORRECTION_ENGINE_MQH
 #define V28_EA_H1_CORRECTION_ENGINE_MQH
-#include "EA_StructureAnalysis.mqh"
-
 enum V28_H1Phase
 {
    V28_H1_WAIT_CORRECTION=0,
@@ -1308,8 +1306,6 @@ bool V28_ProcessH1Correction(const string symbol,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_M30_SETUP_ENGINE_MQH
 #define V28_EA_M30_SETUP_ENGINE_MQH
-#include "EA_StructureAnalysis.mqh"
-
 enum V28_M30Phase
 {
    V28_M30_IDLE=0,
@@ -1730,8 +1726,6 @@ bool V28_ProcessM30Retest(const string symbol,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_M5_TRIGGER_ENGINE_MQH
 #define V28_EA_M5_TRIGGER_ENGINE_MQH
-#include "EA_StructureAnalysis.mqh"
-
 enum V28_M5State
 {
    V28_M5_INACTIVE=0,
@@ -2742,8 +2736,6 @@ bool V28_GetNewsDecision(const int lead_minutes,
 //+------------------------------------------------------------------+
 #ifndef V28_EA_OPTIONAL_FVG_MQH
 #define V28_EA_OPTIONAL_FVG_MQH
-#include "EA_StructureAnalysis.mqh"
-
 struct V28_FVGZone
 {
    bool found;
@@ -2972,9 +2964,6 @@ void V28_MarkInvalidCandidates(V28_SignalCandidate &candidates[],
 //+------------------------------------------------------------------+
 #ifndef V28_EA_TRADE_EXECUTION_MQH
 #define V28_EA_TRADE_EXECUTION_MQH
-#include "EA_TradeReconciliation.mqh"
-#include "EA_RiskManagement.mqh"
-
 struct V28_TradeExecutionResult
 {
    bool request_checked;
