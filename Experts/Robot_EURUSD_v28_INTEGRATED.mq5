@@ -4191,6 +4191,9 @@ bool V28_RestoreM30Setup()
    V28_ResetM30Setup(g_m30,InpSymbol);
    g_m30.setup_id=p.setup_id;
    g_m30.direction=p.direction;
+   // The persisted setup direction is the last non-neutral H4 bias
+   // associated with it; use it to detect an opposite H4 bias after restart.
+   g_last_non_neutral_h4_bias=p.direction;
    g_m30.bos_confirmation_time=(p.state==V28_STATE_POST_WICK ? 0 : p.created_at);
    g_m30.timer_start_time=p.timer_start_time;
    g_m30.first_retest_time=p.first_retest_at;
