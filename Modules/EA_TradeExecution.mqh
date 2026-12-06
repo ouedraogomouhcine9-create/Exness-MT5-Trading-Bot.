@@ -368,4 +368,48 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    return true;
 }
 
+// Run on initialization, ticks and trade-transaction callbacks.
+// Any EA-owned live position without a valid server-side SL is closed.
+// Existing positions with valid SL continue to be managed normally.
+bool V28_SafetySweepUnprotectedPositions(const ulong magic_number,
+                                         const int deviation_points)
+{
+   if(magic_number==0) return false;
+   bool all_safe=true;
+
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+      {
+         all_safe=false;
+         continue;
+      }
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+         continue;
+
+      const string symbol=PositionGetString(POSITION_SYMBOL);
+      double observed_sl=0.0;
+      if(V28_CheckPositionProtection(ticket,symbol,magic_number,observed_sl))
+         continue;
+
+      V28_TradeExecutionResult emergency;
+      emergency.block_new_entries=true;
+      if(!V28_ProtectOrEmergencyClose(ticket,symbol,magic_number,0.0,
+                                      deviation_points,emergency))
+      {
+         all_safe=false;
+         PrintFormat("V28 SAFETY SWEEP FAILED | ticket=%I64u | %s",
+                     ticket,emergency.reason);
+      }
+      else
+      {
+         PrintFormat("V28 SAFETY SWEEP ACTION | ticket=%I64u | %s",
+                     ticket,emergency.reason);
+      }
+   }
+   return all_safe;
+}
+
 #endif // V28_EA_TRADE_EXECUTION_MQH
