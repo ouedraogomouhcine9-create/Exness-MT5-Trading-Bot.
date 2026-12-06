@@ -27,6 +27,7 @@ struct V28_M30Setup
    datetime bos_confirmation_time;
    datetime timer_start_time;
    datetime first_retest_time;
+   datetime confirmation_time;
    datetime expiry_time;
    datetime wick_time;
    double bos_level;
@@ -120,6 +121,7 @@ void V28_ResetM30Setup(V28_M30Setup &setup,const string symbol)
    setup.bos_confirmation_time=0;
    setup.timer_start_time=0;
    setup.first_retest_time=0;
+   setup.confirmation_time=0;
    setup.expiry_time=0;
    setup.wick_time=0;
    setup.bos_level=0.0;
@@ -175,6 +177,7 @@ bool V28_StartDirectM30Setup(const string symbol,
    setup.bos_confirmation_time=confirmation_time;
    setup.timer_start_time=confirmation_time;
    setup.first_retest_time=0;
+   setup.confirmation_time=0;
    setup.expiry_time=confirmation_time+
       (datetime)(retest_expiry_bars*PeriodSeconds(PERIOD_M30));
    setup.wick_time=0;
@@ -366,6 +369,7 @@ bool V28_ProcessM30Retest(const string symbol,
          closed_bar.close>closed_bar.open)
       {
          setup.phase=V28_M30_CONFIRMED;
+         setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
          setup.reason="Bullish retest rejection confirmed by M30 close";
          return true;
       }
@@ -374,6 +378,7 @@ bool V28_ProcessM30Retest(const string symbol,
          closed_bar.close<closed_bar.open)
       {
          setup.phase=V28_M30_CONFIRMED;
+         setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
          setup.reason="Bearish retest rejection confirmed by M30 close";
          return true;
       }
@@ -395,6 +400,7 @@ bool V28_ProcessM30Retest(const string symbol,
          if(broken)
          {
             setup.phase=V28_M30_CONFIRMED;
+            setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
             setup.reason=(setup.direction==1 ?
                "Bullish retest confirmed by close beyond new M30 swing high" :
                "Bearish retest confirmed by close beyond new M30 swing low");
