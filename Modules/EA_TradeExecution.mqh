@@ -203,6 +203,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
                                   const double volume,
                                   const double stop_loss,
                                   const double take_profit,
+                                  const double worst_fill_price,
                                   const ulong magic_number,
                                   const int deviation_points,
                                   const ulong setup_id,
@@ -235,6 +236,18 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
    {
       outcome.reason="No valid quote at order submission";
+      return false;
+   }
+
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   const double allowed_deviation=(double)MathMax(0,deviation_points);
+   if(point<=0.0 || worst_fill_price<=0.0 ||
+      (order_type==ORDER_TYPE_BUY &&
+       tick.ask+allowed_deviation*point>worst_fill_price+point*0.1) ||
+      (order_type==ORDER_TYPE_SELL &&
+       tick.bid-allowed_deviation*point<worst_fill_price-point*0.1))
+   {
+      outcome.reason="Quote moved beyond the risk-sized worst-fill price; no late entry";
       return false;
    }
 
