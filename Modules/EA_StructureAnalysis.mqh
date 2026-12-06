@@ -43,7 +43,7 @@ bool V28_LoadRates(const string symbol,
                    const int requested_bars,
                    MqlRates &rates[])
 {
-   if(symbol=="" || requested_bars<20)
+   if(symbol=="" || requested_bars<3)
       return false;
 
    ArraySetAsSeries(rates,true);
@@ -156,8 +156,9 @@ bool V28_GetH4Bias(const string symbol,
                    const int lookback,
                    V28_StructureSnapshot &snapshot)
 {
-   ZeroMemory(snapshot);
    snapshot.bias=V28_BIAS_NEUTRAL;
+   snapshot.highs_valid=false;
+   snapshot.lows_valid=false;
    snapshot.reliable=false;
    snapshot.reason="Insufficient confirmed H4 structure";
 
