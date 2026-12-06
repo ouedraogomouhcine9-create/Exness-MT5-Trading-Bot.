@@ -231,12 +231,6 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
 
    string stop_reason;
-   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
-   {
-      outcome.reason=stop_reason;
-      return false;
-   }
-
    MqlTick tick;
    if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
    {
@@ -248,6 +242,14 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    if(!V28_SelectFillingPolicy(symbol,filling))
    {
       outcome.reason="No supported filling policy for this symbol";
+      return false;
+   }
+
+   // Validate broker distance against the same fresh quote used to build
+   // the request, then OrderCheck and OrderSend use that unchanged price.
+   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
+   {
+      outcome.reason=stop_reason;
       return false;
    }
 
@@ -283,19 +285,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
    outcome.request_checked=true;
 
-   // Refresh quote and stop distance immediately before sending.
-   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
-   {
-      outcome.reason="Quote unavailable immediately before OrderSend";
-      return false;
-   }
-   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
-   {
-      outcome.reason="Final stop-distance check failed: "+stop_reason;
-      return false;
-   }
-
-   request.price=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   // Keep the exact checked quote in the request. Refreshing it after
+   // OrderCheck would invalidate the check and reset the deviation anchor.
    // From this point onward, a transport failure may leave the server
    // outcome uncertain; keep the global entry gate closed until reconciled.
    outcome.block_new_entries=true;
