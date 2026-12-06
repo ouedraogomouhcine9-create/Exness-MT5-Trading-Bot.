@@ -4745,6 +4745,34 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
+   // Recalculate the higher-timeframe bias under the lock. A stale chart
+   // instance must not trade a setup after H4 has turned the other way.
+   V28_StructureSnapshot locked_h4;
+   if(!V28_GetH4Bias(InpSymbol,InpH4PivotLeft,InpH4PivotRight,
+                     InpStructureLookback,locked_h4) || !locked_h4.reliable)
+   {
+      V28_BlockNewEntries("H4 structure unavailable during final locked validation");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   if(locked_h4.bias==V28_BIAS_NEUTRAL)
+   {
+      V28_ReleaseEntryLock();
+      return false; // Neutral pauses entries but does not cancel the setup.
+   }
+   if((int)locked_h4.bias!=g_m30.direction)
+   {
+      persisted_setup.state=V28_STATE_CANCELLED;
+      persisted_setup.entry_status=V28_ENTRY_REJECTED;
+      if(!V28_SaveSetup(persisted_setup))
+         V28_BlockNewEntries("Could not persist H4-invalidated setup under entry lock");
+      g_m30.phase=V28_M30_INVALID;
+      g_m5.state=V28_M5_CANCELLED;
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_ReleaseEntryLock();
+      return false;
+   }
+
    bool success=false;
    g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
    if(!V28_SaveCurrentM30Setup())
