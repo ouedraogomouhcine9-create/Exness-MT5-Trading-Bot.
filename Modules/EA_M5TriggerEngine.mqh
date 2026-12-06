@@ -236,7 +236,7 @@ bool V28_ProcessM5Trigger(const string symbol,
    {
       trigger.state=V28_M5_POST_WICK;
       trigger.wick_time=closed_bar.time;
-      trigger.wick_extreme=closed_bar.low;
+      trigger.wick_extreme=closed_bar.high;
       trigger.corrective_pivot_time=0;
       trigger.corrective_pivot_price=0.0;
       trigger.reason="Bullish wick-only sweep; waiting for a new HL";
@@ -247,7 +247,7 @@ bool V28_ProcessM5Trigger(const string symbol,
    {
       trigger.state=V28_M5_POST_WICK;
       trigger.wick_time=closed_bar.time;
-      trigger.wick_extreme=closed_bar.high;
+      trigger.wick_extreme=closed_bar.low;
       trigger.corrective_pivot_time=0;
       trigger.corrective_pivot_price=0.0;
       trigger.reason="Bearish wick-only sweep; waiting for a new LH";
