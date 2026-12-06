@@ -1,0 +1,371 @@
+//+------------------------------------------------------------------+
+//| EA_TradeExecution.mqh                                            |
+//| v28: guarded market execution and missing-SL emergency handling  |
+//| Depends on EA_TradeReconciliation.mqh and EA_RiskManagement.mqh. |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_TRADE_EXECUTION_MQH
+#define V28_EA_TRADE_EXECUTION_MQH
+#include "EA_TradeReconciliation.mqh"
+#include "EA_RiskManagement.mqh"
+
+struct V28_TradeExecutionResult
+{
+   bool request_checked;
+   bool request_sent;
+   bool execution_reliable;
+   bool protection_confirmed;
+   bool emergency_close_confirmed;
+   bool block_new_entries;
+   uint retcode;
+   ulong order_ticket;
+   ulong deal_ticket;
+   ulong position_ticket;
+   double filled_volume;
+   double average_fill_price;
+   string reason;
+};
+
+// Select a filling policy supported by this symbol.
+bool V28_SelectFillingPolicy(const string symbol,
+                             ENUM_ORDER_TYPE_FILLING &filling)
+{
+   const long flags=SymbolInfoInteger(symbol,SYMBOL_FILLING_MODE);
+   if((flags & SYMBOL_FILLING_FOK)==SYMBOL_FILLING_FOK)
+   {
+      filling=ORDER_FILLING_FOK;
+      return true;
+   }
+   if((flags & SYMBOL_FILLING_IOC)==SYMBOL_FILLING_IOC)
+   {
+      filling=ORDER_FILLING_IOC;
+      return true;
+   }
+
+   const ENUM_SYMBOL_TRADE_EXECUTION execution=
+      (ENUM_SYMBOL_TRADE_EXECUTION)SymbolInfoInteger(
+         symbol,SYMBOL_TRADE_EXEMODE);
+   if(execution!=SYMBOL_TRADE_EXECUTION_MARKET)
+   {
+      filling=ORDER_FILLING_RETURN;
+      return true;
+   }
+   return false;
+}
+
+// Try to attach the intended server-side SL. If that fails, submit a
+// full close and verify the position is actually gone.
+bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
+                                 const string symbol,
+                                 const ulong magic_number,
+                                 const double intended_sl,
+                                 const int deviation_points,
+                                 V28_TradeExecutionResult &outcome)
+{
+   outcome.protection_confirmed=false;
+   outcome.emergency_close_confirmed=false;
+
+   if(position_ticket==0 || !PositionSelectByTicket(position_ticket))
+   {
+      outcome.reason="Filled position cannot be selected; execution state uncertain";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   const ENUM_POSITION_TYPE position_type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const double current_tp=PositionGetDouble(POSITION_TP);
+   double observed_sl=0.0;
+
+   if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+                                  observed_sl))
+   {
+      outcome.protection_confirmed=true;
+      outcome.reason="Server-side SL verified on live position";
+      return true;
+   }
+
+   const ENUM_ORDER_TYPE side=(position_type==POSITION_TYPE_BUY ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   string stop_reason;
+   if(!V28_CheckBrokerStopDistance(symbol,side,intended_sl,stop_reason))
+   {
+      outcome.reason="Cannot safely attach structural SL: "+stop_reason;
+   }
+   else
+   {
+      MqlTradeRequest modify_request;
+      MqlTradeResult modify_result;
+      ZeroMemory(modify_request);
+      ZeroMemory(modify_result);
+
+      modify_request.action=TRADE_ACTION_SLTP;
+      modify_request.position=position_ticket;
+      modify_request.symbol=symbol;
+      modify_request.magic=magic_number;
+      modify_request.sl=intended_sl;
+      modify_request.tp=current_tp;
+
+      ResetLastError();
+      if(OrderSend(modify_request,modify_result) &&
+         (modify_result.retcode==TRADE_RETCODE_DONE ||
+          modify_result.retcode==TRADE_RETCODE_NO_CHANGES))
+      {
+         if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+                                        observed_sl))
+         {
+            outcome.protection_confirmed=true;
+            outcome.reason="Missing SL repaired and verified on server";
+            return true;
+         }
+      }
+      outcome.reason=StringFormat(
+         "SL repair failed or unverified; retcode=%u error=%d",
+         modify_result.retcode,GetLastError());
+   }
+
+   // Emergency close: never leave an unprotected position intentionally.
+   if(!PositionSelectByTicket(position_ticket))
+   {
+      outcome.emergency_close_confirmed=true;
+      outcome.block_new_entries=false;
+      outcome.reason="Position no longer exists after protection attempt";
+      return true;
+   }
+
+   const double volume=PositionGetDouble(POSITION_VOLUME);
+   const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   MqlTick tick;
+   ENUM_ORDER_TYPE_FILLING filling;
+   if(volume<=0.0 || !SymbolInfoTick(symbol,tick) ||
+      tick.bid<=0.0 || tick.ask<=0.0 ||
+      !V28_SelectFillingPolicy(symbol,filling))
+   {
+      outcome.reason+="; emergency close prerequisites unavailable";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   MqlTradeRequest close_request;
+   MqlTradeResult close_result;
+   ZeroMemory(close_request);
+   ZeroMemory(close_result);
+
+   close_request.action=TRADE_ACTION_DEAL;
+   close_request.position=position_ticket;
+   close_request.symbol=symbol;
+   close_request.magic=magic_number;
+   close_request.volume=volume;
+   close_request.type=(live_type==POSITION_TYPE_BUY ?
+      ORDER_TYPE_SELL : ORDER_TYPE_BUY);
+   close_request.price=(live_type==POSITION_TYPE_BUY ?
+      tick.bid : tick.ask);
+   close_request.deviation=(ulong)MathMax(0,deviation_points);
+   close_request.type_filling=filling;
+   close_request.type_time=ORDER_TIME_GTC;
+   close_request.comment="V28 emergency close";
+
+   ResetLastError();
+   const bool close_sent=OrderSend(close_request,close_result);
+   outcome.retcode=close_result.retcode;
+
+   // Re-read actual account state. A successful send is not enough.
+   if(!PositionSelectByTicket(position_ticket))
+   {
+      outcome.emergency_close_confirmed=true;
+      outcome.block_new_entries=false;
+      outcome.reason="Unprotected position emergency-closed and absence verified";
+      return true;
+   }
+
+   double remaining_sl=0.0;
+   if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+                                  remaining_sl))
+   {
+      outcome.protection_confirmed=true;
+      outcome.reason="Emergency close was incomplete, but remaining position is protected";
+      return true;
+   }
+
+   outcome.block_new_entries=true;
+   outcome.reason=StringFormat(
+      "CRITICAL: position remains without verified SL; close_sent=%s retcode=%u error=%d. "
+      "New entries must remain blocked.",
+      (close_sent ? "true" : "false"),close_result.retcode,GetLastError());
+   Print(outcome.reason);
+   return false;
+}
+
+// Send a market order only after all upstream checks and while the
+// caller owns the shared entry lock. This function never releases it.
+bool V28_SendProtectedMarketOrder(const string symbol,
+                                  const ENUM_ORDER_TYPE order_type,
+                                  const double volume,
+                                  const double stop_loss,
+                                  const double take_profit,
+                                  const ulong magic_number,
+                                  const int deviation_points,
+                                  const ulong setup_id,
+                                  V28_TradeExecutionResult &outcome)
+{
+   outcome.request_checked=false;
+   outcome.request_sent=false;
+   outcome.execution_reliable=false;
+   outcome.protection_confirmed=false;
+   outcome.emergency_close_confirmed=false;
+   outcome.block_new_entries=true;
+   outcome.retcode=0;
+   outcome.order_ticket=0;
+   outcome.deal_ticket=0;
+   outcome.position_ticket=0;
+   outcome.filled_volume=0.0;
+   outcome.average_fill_price=0.0;
+   outcome.reason="Execution not started";
+
+   if(symbol=="" || volume<=0.0 || stop_loss<=0.0 ||
+      magic_number==0 || setup_id==0 ||
+      (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
+   {
+      outcome.reason="Invalid order parameters";
+      return false;
+   }
+
+   string stop_reason;
+   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
+   {
+      outcome.reason=stop_reason;
+      return false;
+   }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
+   {
+      outcome.reason="No valid quote at order submission";
+      return false;
+   }
+
+   ENUM_ORDER_TYPE_FILLING filling;
+   if(!V28_SelectFillingPolicy(symbol,filling))
+   {
+      outcome.reason="No supported filling policy for this symbol";
+      return false;
+   }
+
+   MqlTradeRequest request;
+   MqlTradeCheckResult check;
+   MqlTradeResult result;
+   ZeroMemory(request);
+   ZeroMemory(check);
+   ZeroMemory(result);
+
+   request.action=TRADE_ACTION_DEAL;
+   request.symbol=symbol;
+   request.magic=magic_number;
+   request.volume=volume;
+   request.type=order_type;
+   request.price=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   request.sl=stop_loss;
+   request.tp=take_profit;
+   request.deviation=(ulong)MathMax(0,deviation_points);
+   request.type_filling=filling;
+   request.type_time=ORDER_TIME_GTC;
+   request.comment=StringFormat("V28 S%I64u",setup_id);
+
+   ResetLastError();
+   if(!OrderCheck(request,check) ||
+      check.retcode!=TRADE_RETCODE_DONE)
+   {
+      outcome.reason=StringFormat(
+         "OrderCheck rejected request: retcode=%u comment=%s error=%d",
+         check.retcode,check.comment,GetLastError());
+      outcome.retcode=check.retcode;
+      return false;
+   }
+   outcome.request_checked=true;
+
+   // Refresh quote and stop distance immediately before sending.
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
+   {
+      outcome.reason="Quote unavailable immediately before OrderSend";
+      return false;
+   }
+   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
+   {
+      outcome.reason="Final stop-distance check failed: "+stop_reason;
+      return false;
+   }
+
+   request.price=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   ResetLastError();
+   const bool sent=OrderSend(request,result);
+   outcome.request_sent=sent;
+   outcome.retcode=result.retcode;
+   outcome.order_ticket=result.order;
+   outcome.deal_ticket=result.deal;
+
+   if(!sent || (result.retcode!=TRADE_RETCODE_DONE &&
+                result.retcode!=TRADE_RETCODE_DONE_PARTIAL &&
+                result.retcode!=TRADE_RETCODE_PLACED))
+   {
+      outcome.reason=StringFormat(
+         "OrderSend not accepted: retcode=%u comment=%s error=%d",
+         result.retcode,result.comment,GetLastError());
+      return false;
+   }
+
+   V28_ExecutionSnapshot execution;
+   if(!V28_ReconcileOrder(result.order,result.deal,symbol,
+                          magic_number,execution) ||
+      !execution.reliable)
+   {
+      outcome.reason="Execution reconciliation uncertain: "+execution.reason;
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   outcome.execution_reliable=true;
+   outcome.filled_volume=execution.filled_volume;
+   outcome.average_fill_price=execution.average_fill_price;
+
+   if(execution.state==V28_EXEC_REJECTED ||
+      execution.state==V28_EXEC_CANCELLED ||
+      execution.state==V28_EXEC_PENDING)
+   {
+      outcome.reason="No confirmed market fill: "+execution.reason;
+      outcome.block_new_entries=(execution.state==V28_EXEC_PENDING);
+      return false;
+   }
+
+   if(execution.state!=V28_EXEC_FILLED &&
+      execution.state!=V28_EXEC_PARTIAL)
+   {
+      outcome.reason="Unexpected execution state; entries blocked";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   if(!execution.position_found ||
+      !V28_FindPositionByIdentifier(execution.position_identifier,
+                                    outcome.position_ticket))
+   {
+      outcome.reason="Fill reported but live position cannot be reconciled";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   if(!V28_ProtectOrEmergencyClose(outcome.position_ticket,symbol,
+                                   magic_number,stop_loss,
+                                   deviation_points,outcome))
+   {
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   outcome.reason=(execution.state==V28_EXEC_PARTIAL ?
+      "Partial fill reconciled; remaining position protection verified" :
+      "Full fill reconciled; server-side SL protection verified");
+   outcome.block_new_entries=false;
+   return true;
+}
+
+#endif // V28_EA_TRADE_EXECUTION_MQH
