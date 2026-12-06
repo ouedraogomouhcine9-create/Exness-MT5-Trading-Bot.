@@ -4773,6 +4773,35 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
+   // Recheck the last fully closed M30 candle against the persisted
+   // protected swing, even if this EA instance missed the latest tick/bar.
+   MqlRates locked_m30_bar;
+   double locked_m30_atr=0.0;
+   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M30,locked_m30_bar) ||
+      !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,locked_m30_atr))
+   {
+      V28_BlockNewEntries("M30 data unavailable during final locked validation");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   const double locked_invalidation=
+      InpM30InvalidationBufferATR*locked_m30_atr;
+   const bool locked_m30_invalid=(persisted_setup.direction==V28_SETUP_BUY ?
+      locked_m30_bar.close<persisted_setup.protected_level-locked_invalidation :
+      locked_m30_bar.close>persisted_setup.protected_level+locked_invalidation);
+   if(locked_m30_invalid)
+   {
+      persisted_setup.state=V28_STATE_CANCELLED;
+      persisted_setup.entry_status=V28_ENTRY_REJECTED;
+      if(!V28_SaveSetup(persisted_setup))
+         V28_BlockNewEntries("Could not persist M30-invalidated setup under entry lock");
+      g_m30.phase=V28_M30_INVALID;
+      g_m5.state=V28_M5_CANCELLED;
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_ReleaseEntryLock();
+      return false;
+   }
+
    bool success=false;
    g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
    if(!V28_SaveCurrentM30Setup())
