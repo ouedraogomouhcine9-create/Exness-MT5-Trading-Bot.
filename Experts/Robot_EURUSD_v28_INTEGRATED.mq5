@@ -4076,7 +4076,8 @@ bool V28_SaveCurrentM30Setup()
    p.expires_at=g_m30.expiry_time;
    p.wick_time=g_m30.wick_time;
    p.bos_level=g_m30.bos_level;
-   p.protected_level=g_m30.protected_swing;
+   p.protected_level=(g_m30.protected_swing>0.0 ?
+      g_m30.protected_swing : g_m30.bos_level);
    p.wick_extreme=g_m30.wick_extreme;
    p.retest_zone_low=g_m30.retest_zone_low;
    p.retest_zone_high=g_m30.retest_zone_high;
@@ -4205,9 +4206,17 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
       return false;
 
    const double buffer=InpM30BOSBufferATR*atr_m30;
+   const double previous_close=iClose(InpSymbol,PERIOD_M30,2);
+   if(previous_close<=0.0)
+      return false;
+
+   // A BOS is a fresh close-cross, not every later candle that remains
+   // beyond an already-broken pivot. This also rejects late pivots.
    const bool direct=(bullish ?
-      bar.close>latest.price+buffer :
-      bar.close<latest.price-buffer);
+      (previous_close<=latest.price+buffer &&
+       bar.close>latest.price+buffer) :
+      (previous_close>=latest.price-buffer &&
+       bar.close<latest.price-buffer));
 
    if(direct)
    {
@@ -4238,8 +4247,10 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
    }
 
    const bool wick_only=(bullish ?
-      (bar.high>latest.price && bar.close<=latest.price) :
-      (bar.low<latest.price && bar.close>=latest.price));
+      (previous_close<=latest.price && bar.high>latest.price &&
+       bar.close<=latest.price) :
+      (previous_close>=latest.price && bar.low<latest.price &&
+       bar.close>=latest.price));
 
    if(wick_only &&
       (g_m30.phase==V28_M30_IDLE ||
