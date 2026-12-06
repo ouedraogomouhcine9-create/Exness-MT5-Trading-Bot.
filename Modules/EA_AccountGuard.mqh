@@ -46,6 +46,25 @@ bool V28_CheckMagicNumberAvailable(const ulong magic_number,
       return false;
    }
 
+   const long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login<=0)
+   {
+      reason="Account login unavailable for Magic Number validation";
+      return false;
+   }
+   const string approval_key=StringFormat(
+      "V28.MAGIC.OK.%I64d.%I64u",login,magic_number);
+   if(GlobalVariableCheck(approval_key))
+   {
+      if(GlobalVariableGet(approval_key)==1.0)
+      {
+         reason="Magic Number was previously checked and approved on this terminal";
+         return true;
+      }
+      reason="Magic Number approval record is invalid";
+      return false;
+   }
+
    const datetime now=TimeCurrent();
    if(now<=0 || !HistorySelect(0,now))
    {
@@ -103,7 +122,16 @@ bool V28_CheckMagicNumberAvailable(const ulong magic_number,
       }
    }
 
-   reason="No prior or active use of this Magic Number found";
+   // Persist the initial clean check so the EA can restart after its
+   // own first trades without mistaking its historical deals for a
+   // collision. The key is scoped to account login + Magic Number.
+   if(GlobalVariableSet(approval_key,1.0)==0)
+   {
+      reason="Could not persist Magic Number approval";
+      return false;
+   }
+   GlobalVariableFlush();
+   reason="No prior or active use found; Magic Number approved on this terminal";
    return true;
 }
 
