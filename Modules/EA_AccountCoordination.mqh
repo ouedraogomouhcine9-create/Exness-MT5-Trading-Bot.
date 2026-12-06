@@ -216,7 +216,10 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
 
    const string base=V28_SetupKey(setup.symbol,"S");
    const string revision_key=base+".rev";
-   const long next_revision=(long)TimeLocal();
+   // Use a sub-second revision token so two writes in the same second
+   // cannot publish the same commit marker.
+   const long next_revision=(long)TimeLocal()*1000000+
+                            (long)(GetMicrosecondCount()%1000000);
 
    // Invalidate the old commit marker first. If the terminal stops
    // during this write sequence, the next load will fail closed.
@@ -260,6 +263,9 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    for(int i=0;i<ArraySize(keys);i++)
       if(!GlobalVariableCheck(keys[i])) return false;
 
+   const double revision_before=GlobalVariableGet(base+".rev");
+   if(revision_before<=0.0) return false;
+
    setup.symbol=symbol;
    setup.setup_id=(ulong)GlobalVariableGet(base+".id");
    setup.direction=(int)GlobalVariableGet(base+".dir");
@@ -277,7 +283,13 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    setup.state=(int)GlobalVariableGet(base+".state");
    setup.retest_confirmation_mode=(int)GlobalVariableGet(base+".confirm");
    setup.entry_status=(int)GlobalVariableGet(base+".entry");
-   setup.revision=(long)GlobalVariableGet(base+".rev");
+   const double revision_after=GlobalVariableGet(base+".rev");
+   setup.revision=(long)revision_after;
+
+   // Reject a torn snapshot if another instance began/finished a write
+   // while this record was being read.
+   if(revision_after<=0.0 || revision_after!=revision_before)
+      return false;
 
    if(setup.setup_id==0 || (double)setup.setup_id>9007199254740991.0 ||
       setup.revision<=0 ||
