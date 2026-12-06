@@ -347,6 +347,7 @@ bool V28_ProcessM30Retest(const string symbol,
 
    // Once first contact occurred on time, confirmation may complete
    // after the timer expiry, provided protected structure remains valid.
+   // Mode 1: rejection candle closes back in BOS direction.
    if(setup.retest_confirmation_mode==1)
    {
       if(setup.direction==1 &&
@@ -365,6 +366,35 @@ bool V28_ProcessM30Retest(const string symbol,
          setup.reason="Bearish retest rejection confirmed by M30 close";
          return true;
       }
+   }
+   // Mode 2: after first retest, require a newly confirmed small swing
+   // and then a later M30 close beyond that swing. No retroactive break.
+   else if(setup.retest_confirmation_mode==2)
+   {
+      V28_SwingPoint small_swing;
+      const bool want_high=(setup.direction==1);
+      if(V28_FindPivotAfter(symbol,PERIOD_M30,want_high,
+                            setup.first_retest_time,2,2,120,small_swing) &&
+         small_swing.confirmation_time<=closed_bar.time &&
+         closed_bar.time>small_swing.confirmation_time)
+      {
+         const bool broken=(setup.direction==1 ?
+            closed_bar.close>small_swing.price :
+            closed_bar.close<small_swing.price);
+         if(broken)
+         {
+            setup.phase=V28_M30_CONFIRMED;
+            setup.reason=(setup.direction==1 ?
+               "Bullish retest confirmed by close beyond new M30 swing high" :
+               "Bearish retest confirmed by close beyond new M30 swing low");
+            return true;
+         }
+      }
+   }
+   else
+   {
+      setup.reason="Unsupported M30 retest confirmation mode";
+      return false;
    }
 
    return false;
