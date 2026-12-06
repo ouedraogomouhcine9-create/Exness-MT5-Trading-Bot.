@@ -340,7 +340,7 @@ bool V28_ProcessM30Retest(const string symbol,
       {
          setup.first_retest_time=closed_bar.time;
          setup.first_contact_on_time=
-            (closed_bar.time<=setup.expiry_time);
+            (closed_bar.time+PeriodSeconds(PERIOD_M30)<=setup.expiry_time);
          if(!setup.first_contact_on_time)
          {
             setup.phase=V28_M30_EXPIRED;
@@ -350,7 +350,7 @@ bool V28_ProcessM30Retest(const string symbol,
          setup.phase=V28_M30_WAIT_RETEST_CONFIRM;
          setup.reason="On-time first retest recorded; awaiting confirmation";
       }
-      else if(closed_bar.time>setup.expiry_time)
+      else if(closed_bar.time+PeriodSeconds(PERIOD_M30)>setup.expiry_time)
       {
          setup.phase=V28_M30_EXPIRED;
          setup.reason="No retest before configured expiry";
