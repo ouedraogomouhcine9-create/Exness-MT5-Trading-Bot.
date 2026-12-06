@@ -132,12 +132,23 @@ void V28_ResetM30Setup(V28_M30Setup &setup,const string symbol)
    setup.reason="No active M30 setup";
 }
 
+uint V28_M30SymbolHash(const string symbol)
+{
+   uint hash=2166136261;
+   for(int i=0;i<StringLen(symbol);i++)
+   {
+      hash^=(uint)StringGetCharacter(symbol,i);
+      hash*=16777619;
+   }
+   return hash;
+}
+
 ulong V28_MakeSetupId(const string symbol,const datetime confirmation_time)
 {
    // Timestamp seconds plus a stable symbol hash; stays exactly
    // representable as a double for persistence during this era.
    return (ulong)confirmation_time*1000+
-          (ulong)(V28_SymbolHash(symbol)%1000);
+          (ulong)(V28_M30SymbolHash(symbol)%1000);
 }
 
 // Start a new M30 setup after a direct close BOS.
