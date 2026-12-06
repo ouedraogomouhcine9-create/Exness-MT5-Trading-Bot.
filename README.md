@@ -73,3 +73,15 @@ It combines the 14 development modules into one Expert Advisor source file. The 
 The integrated source has undergone static consistency checks (module function references, duplicate type/function names, event-handler count, preprocessor balance, and brace balance). These checks are **not** a substitute for MetaEditor compilation or MT5 Strategy Tester validation.
 
 **Status: assembled candidate, not yet compiled or backtested. Do not enable live trading.** Next gate: compile in MetaEditor, resolve every compiler warning/error, then run controlled Strategy Tester and demo forward tests. The first intended environment remains one MT5 terminal, EURUSD, Exness demo.
+
+
+Additional static-review corrections on 2026-12-06:
+- Removed six leftover module `#include` directives from the standalone file; all 14 modules are already inlined.
+- Persisted setup snapshots now use sub-second revision tokens and a before/after revision check to reject torn reads.
+- Entry submission reloads the persisted setup under the shared lock and rejects stale, cancelled, expired or already-processed setups.
+- H4 bias and the latest closed M30 protected swing are revalidated under the entry lock.
+- A confirmed M30 setup is cancelled if a later M30 close invalidates its protected swing before M5 entry.
+- Position sizing and TP use a configured adverse-price buffer; after the server fill, actual position risk is recalculated. If it exceeds the approved risk budget, an emergency close is attempted and new entries are blocked if closure is not confirmed.
+- A confirmed server rejection is distinguished from an uncertain execution marker, avoiding a false permanent IN_PROGRESS state.
+
+Market/Exchange Execution can ignore the request price and deviation fields; post-fill risk verification is therefore required and is not a substitute for broker-side execution testing.
