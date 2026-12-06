@@ -55,3 +55,21 @@ The 14 modules and the integrated single-file candidate have been committed to `
 **No MetaEditor compilation, Strategy Tester run, or MT5 demo forward test has yet been performed.** The integrated file must first compile cleanly, then pass visual/log review and demo tests. New entries remain disabled by default. No profitability or execution-safety claim is made.
 
 Next: compile `Experts/Robot_EURUSD_v28_INTEGRATED.mq5` in MetaEditor, fix every compiler error/warning that affects correctness, then run controlled demo tests. Keep the original `Robot_EURUSD_v28.mq5` scaffold and legacy prototype unchanged.
+
+## Integrated v28 build candidate
+
+A single-file integration candidate is now available at:
+
+- `Experts/Robot_EURUSD_v28_INTEGRATED.mq5`
+
+It combines the 14 development modules into one Expert Advisor source file. The current build includes:
+- H4/H1/M30/M5 structure pipeline, M30 retest and M5 trigger;
+- optional FVG filter (disabled by default);
+- risk sizing, position limits, aggregate risk checks and loss-streak pause;
+- account guard, entry lock, setup persistence and execution reconciliation;
+- server-side SL verification, emergency protection/close handling, and position management;
+- demo-account-only execution guard; new entries are disabled by default.
+
+The integrated source has undergone static consistency checks (module function references, duplicate type/function names, event-handler count, preprocessor balance, and brace balance). These checks are **not** a substitute for MetaEditor compilation or MT5 Strategy Tester validation.
+
+**Status: assembled candidate, not yet compiled or backtested. Do not enable live trading.** Next gate: compile in MetaEditor, resolve every compiler warning/error, then run controlled Strategy Tester and demo forward tests. The first intended environment remains one MT5 terminal, EURUSD, Exness demo.
