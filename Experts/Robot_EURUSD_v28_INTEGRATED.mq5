@@ -4706,8 +4706,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
    if(persisted_setup.state!=V28_STATE_WAITING_M5)
    {
+      // Do not rewrite the persisted record from stale local RAM: it may
+      // contain a cancellation/expiry written by another EA instance.
+      g_m30.phase=V28_M30_INVALID;
+      g_m5.state=V28_M5_CANCELLED;
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
       V28_ReleaseEntryLock();
       return false;
    }
