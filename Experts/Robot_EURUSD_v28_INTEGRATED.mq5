@@ -4674,11 +4674,28 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
    const double entry=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   const double point=SymbolInfoDouble(InpSymbol,SYMBOL_POINT);
+   if(point<=0.0)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+   // Size and target from the worst fill permitted by the deviation limit.
+   const double risk_entry=(order_type==ORDER_TYPE_BUY ?
+      entry+InpMaxDeviationPoints*point :
+      entry-InpMaxDeviationPoints*point);
+   if(risk_entry<=0.0)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
 
    double structural_target=0.0;
    if(InpTakeProfitMode==V28_TP_STRUCTURAL &&
       !V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
-                               entry,structural_target))
+                               risk_entry,structural_target))
    {
       Print("V28 entry rejected: no confirmed M30 structural target beyond entry.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
@@ -4687,7 +4704,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    double take_profit=0.0;
-   if(!V28_ComputeTakeProfit(InpSymbol,g_m30.direction,entry,stop_loss,
+   if(!V28_ComputeTakeProfit(InpSymbol,g_m30.direction,risk_entry,stop_loss,
                              InpTakeProfitMode,structural_target,1.0,take_profit))
    {
       Print("V28 entry rejected: take-profit calculation failed.");
@@ -4698,7 +4715,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_RiskDecision risk;
    if(!V28_CalculateRiskVolume(
-      InpSymbol,order_type,entry,stop_loss,InpRiskPercent,
+      InpSymbol,order_type,risk_entry,stop_loss,InpRiskPercent,
       aggregate_risk,InpAggregateRiskCapPercent,true,
       InpMaxMarginFraction,risk) || !risk.allowed)
    {
@@ -4852,15 +4869,23 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          InpMaxQuoteAgeSeconds,reason);
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
+      const double final_risk_entry=(order_type==ORDER_TYPE_BUY ?
+         final_entry+InpMaxDeviationPoints*point :
+         final_entry-InpMaxDeviationPoints*point);
+      double final_structural_target=0.0;
+      const bool final_target_ok=(InpTakeProfitMode!=V28_TP_STRUCTURAL ||
+         V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
+                                  final_risk_entry,final_structural_target));
 
       if(!final_news_ok || !final_quote_ok || !final_market_ok ||
+         final_risk_entry<=0.0 || !final_target_ok ||
          !V28_CalculateRiskVolume(
-            InpSymbol,order_type,final_entry,stop_loss,InpRiskPercent,
+            InpSymbol,order_type,final_risk_entry,stop_loss,InpRiskPercent,
             rechecked_risk,InpAggregateRiskCapPercent,true,
             InpMaxMarginFraction,final_risk) ||
          !final_risk.allowed ||
-         !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_entry,
-                                stop_loss,InpTakeProfitMode,structural_target,1.0,final_tp))
+         !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_risk_entry,
+                                stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
       {
          reason=(!final_news_ok ? "Final news check blocked entry" :
                  (!final_quote_ok ? "Final quote unavailable" :
