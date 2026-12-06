@@ -28,6 +28,7 @@ struct V28_PersistedSetup
    datetime created_at;
    datetime timer_start_time;
    datetime first_retest_at;
+   datetime confirmation_time;
    datetime expires_at;
    datetime wick_time;
    double bos_level;
@@ -182,6 +183,7 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
    if(GlobalVariableSet(base+".created",(double)setup.created_at)==0) return false;
    if(GlobalVariableSet(base+".timer",(double)setup.timer_start_time)==0) return false;
    if(GlobalVariableSet(base+".retest",(double)setup.first_retest_at)==0) return false;
+   if(GlobalVariableSet(base+".confirmed",(double)setup.confirmation_time)==0) return false;
    if(GlobalVariableSet(base+".expires",(double)setup.expires_at)==0) return false;
    if(GlobalVariableSet(base+".wicktime",(double)setup.wick_time)==0) return false;
    if(GlobalVariableSet(base+".bos",setup.bos_level)==0) return false;
@@ -204,12 +206,12 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    if(symbol=="") return false;
 
    const string base=V28_SetupKey(symbol,"S");
-   const string keys[16]=
+   const string keys[17]=
    {
       base+".id",base+".dir",base+".created",base+".timer",
-      base+".retest",base+".expires",base+".wicktime",base+".bos",
-      base+".level",base+".wick",base+".zonelow",base+".zonehigh",
-      base+".state",base+".confirm",base+".entry",base+".rev"
+      base+".retest",base+".confirmed",base+".expires",base+".wicktime",
+      base+".bos",base+".level",base+".wick",base+".zonelow",
+      base+".zonehigh",base+".state",base+".confirm",base+".entry",base+".rev"
    };
    for(int i=0;i<ArraySize(keys);i++)
       if(!GlobalVariableCheck(keys[i])) return false;
@@ -220,6 +222,7 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    setup.created_at=(datetime)GlobalVariableGet(base+".created");
    setup.timer_start_time=(datetime)GlobalVariableGet(base+".timer");
    setup.first_retest_at=(datetime)GlobalVariableGet(base+".retest");
+   setup.confirmation_time=(datetime)GlobalVariableGet(base+".confirmed");
    setup.expires_at=(datetime)GlobalVariableGet(base+".expires");
    setup.wick_time=(datetime)GlobalVariableGet(base+".wicktime");
    setup.bos_level=GlobalVariableGet(base+".bos");
