@@ -4605,10 +4605,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          final_news.calendar_reliable && final_news.allow_new_entry;
       const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
          final_tick.bid>0.0 && final_tick.ask>0.0;
+      const bool final_market_ok=V28_CheckMarketConditions(
+         InpSymbol,order_type,InpMaxSpreadPoints,
+         InpMaxQuoteAgeSeconds,reason);
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
 
-      if(!final_news_ok || !final_quote_ok ||
+      if(!final_news_ok || !final_quote_ok || !final_market_ok ||
          !V28_CalculateRiskVolume(
             InpSymbol,order_type,final_entry,stop_loss,InpRiskPercent,
             rechecked_risk,InpAggregateRiskCapPercent,true,
