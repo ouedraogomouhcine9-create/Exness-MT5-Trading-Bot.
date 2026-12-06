@@ -4787,7 +4787,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else
       {
-         g_setup_entry_status=(execution.request_sent ?
+         // IN_PROGRESS is reserved for genuinely uncertain server state.
+         // A confirmed rejection is terminal for this setup, not a phantom
+         // pending execution that would block the EA after every restart.
+         g_setup_entry_status=(execution.block_new_entries ?
             V28_ENTRY_IN_PROGRESS : V28_ENTRY_REJECTED);
          V28_SaveCurrentM30Setup();
          if(execution.block_new_entries)
