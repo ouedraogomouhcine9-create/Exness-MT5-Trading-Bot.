@@ -133,13 +133,13 @@ bool V28_LoadPositionPlan(const ulong magic_number,
 {
    const string base=V28_PositionPlanKey(
       magic_number,position_identifier,"P");
-   const string keys[12]=
+   const string keys[11]=
    {
       base+".entry",base+".sl",base+".tp",base+".volume",
       base+".risk",base+".dir",base+".mode",base+".be",
-      base+".trail",base+".atr",base+".rev",base+".rev"
+      base+".trail",base+".atr",base+".rev"
    };
-   for(int i=0;i<11;i++)
+   for(int i=0;i<ArraySize(keys);i++)
       if(!GlobalVariableCheck(keys[i])) return false;
 
    plan.position_identifier=position_identifier;
@@ -214,8 +214,7 @@ bool V28_ModifyPositionSL(const ulong ticket,
 // Manage BE and optional ATR trailing using closed M5 ATR only.
 bool V28_ManagePosition(const ulong ticket,
                         const ulong magic_number,
-                        const double atr_period_value,
-                        const int deviation_points,
+                        const int atr_period_value,
                         string &reason)
 {
    reason="";
@@ -292,10 +291,9 @@ bool V28_ManagePosition(const ulong ticket,
          return false;
       }
 
-      const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
       const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
       const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
-      if(point<=0.0 || tick_size<=0.0 || digits<0)
+      if(tick_size<=0.0 || digits<0)
       {
          reason="Symbol precision unavailable";
          return false;
