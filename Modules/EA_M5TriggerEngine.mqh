@@ -137,18 +137,18 @@ bool V28_ProcessM5Trigger(const string symbol,
    // POST-WICK branch: a more extreme sweep resets the correction wait.
    if(trigger.state==V28_M5_POST_WICK)
    {
-      if(direction==1 && closed_bar.low<trigger.wick_extreme)
+      if(direction==1 && closed_bar.high>trigger.wick_extreme)
       {
-         trigger.wick_extreme=closed_bar.low;
+         trigger.wick_extreme=closed_bar.high;
          trigger.wick_time=closed_bar.time;
          trigger.corrective_pivot_time=0;
          trigger.corrective_pivot_price=0.0;
          trigger.reason="New lower sweep; corrective pivot wait reset";
          return false;
       }
-      if(direction==-1 && closed_bar.high>trigger.wick_extreme)
+      if(direction==-1 && closed_bar.low<trigger.wick_extreme)
       {
-         trigger.wick_extreme=closed_bar.high;
+         trigger.wick_extreme=closed_bar.low;
          trigger.wick_time=closed_bar.time;
          trigger.corrective_pivot_time=0;
          trigger.corrective_pivot_price=0.0;
