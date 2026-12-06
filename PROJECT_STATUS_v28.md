@@ -42,8 +42,13 @@ Périmètre de la première phase : EURUSD uniquement, un terminal MT5 sur le VP
 - Équilibre des accolades et des directives préprocesseur vérifié.
 - Correction apportée : après redémarrage du terminal, le robot exige une structure M5 confirmée après le redémarrage.
 - Correction apportée : le mode TP structurel recherche maintenant un swing M30 opposé confirmé avant le signal.
+- Garde-fou ajouté : un état d'exécution incertain déclenche un blocage global persistant partagé par les instances du même terminal.
+- Garde-fou ajouté : si l'état IN_PROGRESS ne peut pas être enregistré avant l'envoi, l'ordre n'est pas envoyé.
+- Après redémarrage, un état IN_PROGRESS restauré bloque les nouvelles entrées jusqu'à réconciliation manuelle de l'historique du compte.
 
 Ces contrôles sont des vérifications statiques. Ils ne prouvent ni la compilation, ni l'absence de bugs d'exécution, ni la rentabilité.
+
+Le blocage global persistant est volontairement conservateur. Il ne doit être effacé dans les Variables globales de MT5 qu'après vérification de l'historique, des ordres actifs et des positions EA. Ne pas le supprimer simplement pour relancer le robot.
 
 ## Prochaine action exacte
 
