@@ -1,0 +1,5243 @@
+#property strict
+#property version "0.31"
+#property description "v29 EURUSD context H4/H1, M30 two-way setups, M5 execution, demo guard."
+
+#define EA_MAGIC_NUMBER 2026120801
+
+//+------------------------------------------------------------------+
+//| EA_AccountCoordination.mqh                                       |
+//| v28 infrastructure: terminal-wide entry lock + setup persistence |
+//| No order submission is performed by this module.                 |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_ACCOUNT_COORDINATION_MQH
+#define V28_EA_ACCOUNT_COORDINATION_MQH
+
+enum V28_SetupDirection { V28_SETUP_NONE=0, V28_SETUP_BUY=1, V28_SETUP_SELL=-1 };
+enum V28_SetupState
+{
+   V28_STATE_EMPTY=0, V28_STATE_WAITING_RETEST=1,
+   V28_STATE_WAITING_M5=2, V28_STATE_SIGNAL_CONFIRMED=3,
+   V28_STATE_CANCELLED=4, V28_STATE_EXPIRED=5,
+   V28_STATE_POST_WICK=6
+};
+enum V28_EntryStatus
+{
+   V28_ENTRY_UNPROCESSED=0, V28_ENTRY_IN_PROGRESS=1,
+   V28_ENTRY_EXECUTED=2, V28_ENTRY_REJECTED=3,
+   V28_ENTRY_CANCELLED=4, V28_ENTRY_EXPIRED=5
+};
+
+struct V28_PersistedSetup
+{
+   string symbol;
+   ulong setup_id;
+   int direction;
+   datetime created_at;
+   datetime timer_start_time;
+   datetime first_retest_at;
+   datetime confirmation_time;
+   datetime expires_at;
+   datetime wick_time;
+   double bos_level;
+   double protected_level;
+   double wick_extreme;
+   double retest_zone_low;
+   double retest_zone_high;
+   int state;
+   int retest_confirmation_mode;
+   int entry_status;
+   long revision;
+};
+
+// Terminal Global Variables coordinate instances in this MT5 terminal
+// only. They do not coordinate separate terminals or separate VPSs.
+string g_v28_lock_key="";
+string g_v28_entry_block_key="";
+double g_v28_lock_lease_value=0.0;
+bool g_v28_lock_owned=false;
+
+uint V28_SymbolHash(const string symbol)
+{
+   uint hash=2166136261;
+   for(int i=0;i<StringLen(symbol);i++)
+   {
+      hash^=(uint)StringGetCharacter(symbol,i);
+      hash*=16777619;
+   }
+   return hash;
+}
+
+string V28_SetupKey(const string symbol,const string field)
+{
+   return StringFormat("V29.%I64d.%u.%s",
+      AccountInfoInteger(ACCOUNT_LOGIN),V28_SymbolHash(symbol),field);
+}
+
+bool V28_InitEntryLock(const ulong magic_number)
+{
+   const long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login<=0 || magic_number==0) return false;
+
+   g_v28_lock_key=StringFormat("V29.LOCK.%I64d.%I64u",login,magic_number);
+   g_v28_entry_block_key=StringFormat("V29.BLOCK.%I64d.%I64u",login,magic_number);
+
+   if(!GlobalVariableCheck(g_v28_entry_block_key))
+   {
+      ResetLastError();
+      if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      {
+         PrintFormat("V29 ENTRY BLOCK INIT FAILED | error=%d",GetLastError());
+         return false;
+      }
+      GlobalVariableFlush();
+   }
+
+   if(!GlobalVariableCheck(g_v28_lock_key))
+   {
+      ResetLastError();
+      if(GlobalVariableSet(g_v28_lock_key,0.0)==0)
+      {
+         PrintFormat("V29 LOCK INIT FAILED | error=%d",GetLastError());
+         return false;
+      }
+      GlobalVariableFlush();
+   }
+   g_v28_lock_owned=false;
+   g_v28_lock_lease_value=0.0;
+   return true;
+}
+
+// A persistent terminal-wide circuit breaker. It remains set across
+// EA instances and terminal restarts until an operator reconciles the
+// account history and explicitly clears the corresponding MT5 Global Variable.
+bool V28_SetGlobalEntryBlock(const string reason)
+{
+   if(g_v28_entry_block_key=="") return false;
+   if(!GlobalVariableCheck(g_v28_entry_block_key) &&
+      GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      return false;
+   if(GlobalVariableGet(g_v28_entry_block_key)<=0.0)
+   {
+      if(GlobalVariableSet(g_v28_entry_block_key,
+                           (double)MathMax(1,(int)TimeLocal()))==0)
+         return false;
+   }
+   GlobalVariableFlush();
+   Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
+   return true;
+}
+
+bool V28_IsGlobalEntryBlocked()
+{
+   if(g_v28_entry_block_key=="" ||
+      !GlobalVariableCheck(g_v28_entry_block_key))
+      return true; // Missing gate state is not safe.
+   return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
+}
+
+// Atomic lease acquisition. False means no entry is permitted.
+bool V28_TryAcquireEntryLock(const int lease_seconds)
+{
+   if(g_v28_lock_key=="" || lease_seconds<5 ||
+      !GlobalVariableCheck(g_v28_lock_key) || g_v28_lock_owned)
+      return false;
+
+   const double now_value=(double)TimeLocal();
+   const double current=GlobalVariableGet(g_v28_lock_key);
+   if(current>now_value) return false;
+
+   const double nonce=(double)(GetMicrosecondCount()%999983)/1000000.0;
+   const double new_lease=now_value+(double)lease_seconds+nonce;
+
+   ResetLastError();
+   if(!GlobalVariableSetOnCondition(g_v28_lock_key,new_lease,current))
+      return false;
+
+   g_v28_lock_lease_value=new_lease;
+   g_v28_lock_owned=true;
+   GlobalVariableFlush();
+   return true;
+}
+
+// Renew the lease while the caller is still inside the critical section.
+// The caller must renew before expiry; a lost or expired lease blocks entry.
+bool V28_RenewEntryLock(const int lease_seconds)
+{
+   if(!g_v28_lock_owned || g_v28_lock_key=="" || lease_seconds<5 ||
+      !GlobalVariableCheck(g_v28_lock_key))
+      return false;
+
+   const double now_value=(double)TimeLocal();
+   const double current=GlobalVariableGet(g_v28_lock_key);
+   if(current!=g_v28_lock_lease_value || current<=now_value)
+   {
+      g_v28_lock_owned=false;
+      g_v28_lock_lease_value=0.0;
+      return false;
+   }
+
+   const double nonce=(double)(GetMicrosecondCount()%999983)/1000000.0;
+   const double renewed_lease=now_value+(double)lease_seconds+nonce;
+   if(!GlobalVariableSetOnCondition(g_v28_lock_key,renewed_lease,current))
+   {
+      g_v28_lock_owned=false;
+      g_v28_lock_lease_value=0.0;
+      return false;
+   }
+
+   g_v28_lock_lease_value=renewed_lease;
+   GlobalVariableFlush();
+   return true;
+}
+
+// A stale instance cannot release a newer instance's lease.
+bool V28_ReleaseEntryLock()
+{
+   if(!g_v28_lock_owned || g_v28_lock_key=="") return false;
+
+   const bool released=GlobalVariableSetOnCondition(
+      g_v28_lock_key,0.0,g_v28_lock_lease_value);
+   if(released) GlobalVariableFlush();
+
+   g_v28_lock_owned=false;
+   g_v28_lock_lease_value=0.0;
+   return released;
+}
+
+bool V28_SaveSetup(const V28_PersistedSetup &setup)
+{
+   if(setup.symbol=="" || setup.setup_id==0 ||
+      (double)setup.setup_id>9007199254740991.0 ||
+      (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
+      setup.created_at<=0 || setup.timer_start_time<=0 ||
+      setup.expires_at<=setup.timer_start_time ||
+      setup.bos_level<=0.0 ||
+      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low ||
+      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
+      setup.entry_status<V28_ENTRY_UNPROCESSED ||
+      setup.entry_status>V28_ENTRY_EXPIRED)
+      return false;
+
+   const string base=V28_SetupKey(setup.symbol,"S");
+   const string revision_key=base+".rev";
+   // Use a sub-second revision token so two writes in the same second
+   // cannot publish the same commit marker.
+   const long next_revision=(long)TimeLocal()*1000000+
+                            (long)(GetMicrosecondCount()%1000000);
+
+   // Invalidate the old commit marker first. If the terminal stops
+   // during this write sequence, the next load will fail closed.
+   if(GlobalVariableSet(revision_key,0.0)==0) return false;
+
+   if(GlobalVariableSet(base+".id",(double)setup.setup_id)==0) return false;
+   if(GlobalVariableSet(base+".dir",(double)setup.direction)==0) return false;
+   if(GlobalVariableSet(base+".created",(double)setup.created_at)==0) return false;
+   if(GlobalVariableSet(base+".timer",(double)setup.timer_start_time)==0) return false;
+   if(GlobalVariableSet(base+".retest",(double)setup.first_retest_at)==0) return false;
+   if(GlobalVariableSet(base+".confirmed",(double)setup.confirmation_time)==0) return false;
+   if(GlobalVariableSet(base+".expires",(double)setup.expires_at)==0) return false;
+   if(GlobalVariableSet(base+".wicktime",(double)setup.wick_time)==0) return false;
+   if(GlobalVariableSet(base+".bos",setup.bos_level)==0) return false;
+   if(GlobalVariableSet(base+".level",setup.protected_level)==0) return false;
+   if(GlobalVariableSet(base+".wick",setup.wick_extreme)==0) return false;
+   if(GlobalVariableSet(base+".zonelow",setup.retest_zone_low)==0) return false;
+   if(GlobalVariableSet(base+".zonehigh",setup.retest_zone_high)==0) return false;
+   if(GlobalVariableSet(base+".state",(double)setup.state)==0) return false;
+   if(GlobalVariableSet(base+".confirm",(double)setup.retest_confirmation_mode)==0) return false;
+   if(GlobalVariableSet(base+".entry",(double)setup.entry_status)==0) return false;
+
+   // Commit marker is made valid only after every field was written.
+   if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
+   GlobalVariableFlush();
+   return true;
+}
+
+bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
+{
+   if(symbol=="") return false;
+
+   const string base=V28_SetupKey(symbol,"S");
+   const string keys[17]=
+   {
+      base+".id",base+".dir",base+".created",base+".timer",
+      base+".retest",base+".confirmed",base+".expires",base+".wicktime",
+      base+".bos",base+".level",base+".wick",base+".zonelow",
+      base+".zonehigh",base+".state",base+".confirm",base+".entry",base+".rev"
+   };
+   for(int i=0;i<ArraySize(keys);i++)
+      if(!GlobalVariableCheck(keys[i])) return false;
+
+   const double revision_before=GlobalVariableGet(base+".rev");
+   if(revision_before<=0.0) return false;
+
+   setup.symbol=symbol;
+   setup.setup_id=(ulong)GlobalVariableGet(base+".id");
+   setup.direction=(int)GlobalVariableGet(base+".dir");
+   setup.created_at=(datetime)GlobalVariableGet(base+".created");
+   setup.timer_start_time=(datetime)GlobalVariableGet(base+".timer");
+   setup.first_retest_at=(datetime)GlobalVariableGet(base+".retest");
+   setup.confirmation_time=(datetime)GlobalVariableGet(base+".confirmed");
+   setup.expires_at=(datetime)GlobalVariableGet(base+".expires");
+   setup.wick_time=(datetime)GlobalVariableGet(base+".wicktime");
+   setup.bos_level=GlobalVariableGet(base+".bos");
+   setup.protected_level=GlobalVariableGet(base+".level");
+   setup.wick_extreme=GlobalVariableGet(base+".wick");
+   setup.retest_zone_low=GlobalVariableGet(base+".zonelow");
+   setup.retest_zone_high=GlobalVariableGet(base+".zonehigh");
+   setup.state=(int)GlobalVariableGet(base+".state");
+   setup.retest_confirmation_mode=(int)GlobalVariableGet(base+".confirm");
+   setup.entry_status=(int)GlobalVariableGet(base+".entry");
+   const double revision_after=GlobalVariableGet(base+".rev");
+   setup.revision=(long)revision_after;
+
+   // Reject a torn snapshot if another instance began/finished a write
+   // while this record was being read.
+   if(revision_after<=0.0 || revision_after!=revision_before)
+      return false;
+
+   if(setup.setup_id==0 || (double)setup.setup_id>9007199254740991.0 ||
+      setup.revision<=0 ||
+      (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
+      setup.created_at<=0 || setup.timer_start_time<=0 ||
+      setup.expires_at<=setup.timer_start_time ||
+      setup.bos_level<=0.0 ||
+      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low ||
+      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
+      setup.entry_status<V28_ENTRY_UNPROCESSED ||
+      setup.entry_status>V28_ENTRY_EXPIRED)
+      return false;
+
+   return true;
+}
+
+bool V28_UpdateSetupEntryStatus(const string symbol,const int new_status)
+{
+   if(symbol=="" || new_status<V28_ENTRY_UNPROCESSED ||
+      new_status>V28_ENTRY_EXPIRED)
+      return false;
+
+   const string base=V28_SetupKey(symbol,"S");
+   const string revision_key=base+".rev";
+   if(!GlobalVariableCheck(revision_key) ||
+      !GlobalVariableCheck(base+".id"))
+      return false;
+
+   // Fail closed if the terminal stops between the two writes.
+   if(GlobalVariableSet(revision_key,0.0)==0) return false;
+   if(GlobalVariableSet(base+".entry",(double)new_status)==0) return false;
+   if(GlobalVariableSet(revision_key,(double)TimeLocal())==0) return false;
+   GlobalVariableFlush();
+   return true;
+}
+
+#endif // V28_EA_ACCOUNT_COORDINATION_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_TradeReconciliation.mqh                                       |
+//| v28: reconcile server orders, deals and live positions           |
+//| A request result alone is never treated as proof of execution.   |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_TRADE_RECONCILIATION_MQH
+#define V28_EA_TRADE_RECONCILIATION_MQH
+
+enum V28_ExecutionState
+{
+   V28_EXEC_UNKNOWN = 0,
+   V28_EXEC_PENDING = 1,
+   V28_EXEC_REJECTED = 2,
+   V28_EXEC_CANCELLED = 3,
+   V28_EXEC_FILLED = 4,
+   V28_EXEC_PARTIAL = 5
+};
+
+struct V28_ExecutionSnapshot
+{
+   ulong order_ticket;
+   ulong first_deal_ticket;
+   ulong position_identifier;
+   ulong live_position_ticket;
+   ENUM_POSITION_TYPE live_position_type;
+   double live_position_volume;
+   double live_position_sl;
+   string symbol;
+   long magic;
+   ENUM_ORDER_TYPE order_type;
+   ENUM_ORDER_STATE server_order_state;
+   double requested_volume;
+   double filled_volume;
+   double remaining_volume;
+   double average_fill_price;
+   V28_ExecutionState state;
+   bool order_found;
+   bool deal_found;
+   bool position_found;
+   bool reliable;
+   string reason;
+};
+
+//+------------------------------------------------------------------+
+//| Find a live position by its stable POSITION_IDENTIFIER.          |
+//+------------------------------------------------------------------+
+bool V28_FindPositionByIdentifier(const ulong identifier,
+                                  ulong &ticket_out)
+{
+   ticket_out=0;
+   if(identifier==0) return false;
+
+   const int total=PositionsTotal();
+   for(int i=0;i<total;i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0) continue;
+
+      const ulong current_id=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      if(current_id==identifier)
+      {
+         ticket_out=ticket;
+         return true;
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Read and validate a live position found by POSITION_IDENTIFIER.  |
+//| A matching identifier alone is not enough: symbol and Magic must |
+//| also match the request before the position is trusted.           |
+//+------------------------------------------------------------------+
+bool V28_ReadLivePosition(const ulong identifier,
+                          const string expected_symbol,
+                          const ulong expected_magic,
+                          ulong &ticket_out,
+                          ENUM_POSITION_TYPE &type_out,
+                          double &volume_out,
+                          double &sl_out)
+{
+   ticket_out=0;
+   volume_out=0.0;
+   sl_out=0.0;
+   type_out=(ENUM_POSITION_TYPE)-1;
+   if(identifier==0 || expected_symbol=="" || expected_magic==0)
+      return false;
+
+   ulong ticket=0;
+   if(!V28_FindPositionByIdentifier(identifier,ticket))
+      return false;
+   if(!PositionSelectByTicket(ticket))
+      return false;
+
+   if((ulong)PositionGetInteger(POSITION_IDENTIFIER)!=identifier ||
+      PositionGetString(POSITION_SYMBOL)!=expected_symbol ||
+      (ulong)PositionGetInteger(POSITION_MAGIC)!=expected_magic)
+      return false;
+
+   type_out=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   volume_out=PositionGetDouble(POSITION_VOLUME);
+   sl_out=PositionGetDouble(POSITION_SL);
+   if(volume_out<=0.0 ||
+      (type_out!=POSITION_TYPE_BUY && type_out!=POSITION_TYPE_SELL))
+      return false;
+
+   ticket_out=ticket;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Rebuild execution facts from server history and live positions.  |
+//| Call after a trade request and again on transaction callbacks.   |
+//+------------------------------------------------------------------+
+bool V28_ReconcileOrder(const ulong order_ticket,
+                        const ulong fallback_deal_ticket,
+                        const string expected_symbol,
+                        const ulong expected_magic,
+                        V28_ExecutionSnapshot &snapshot)
+{
+   ZeroMemory(snapshot);
+   snapshot.order_ticket=order_ticket;
+   snapshot.symbol=expected_symbol;
+   snapshot.magic=(long)expected_magic;
+   snapshot.state=V28_EXEC_UNKNOWN;
+   snapshot.reliable=false;
+   snapshot.reason="No conclusive server evidence";
+
+   if(expected_symbol=="" || expected_magic==0)
+   {
+      snapshot.reason="Invalid expected symbol or Magic Number";
+      return false;
+   }
+
+   const datetime now=TimeCurrent();
+   if(now<=0 || !HistorySelect(now-86400*30,now+60))
+   {
+      snapshot.reason="HistorySelect failed; execution state unknown";
+      return false;
+   }
+
+   ulong effective_order=order_ticket;
+   if(effective_order==0 && fallback_deal_ticket>0)
+   {
+      // Resolve the fallback deal from the already selected history list.
+      // Do not call HistoryDealSelect here: it replaces the selected deal
+      // list and could hide sibling deals from a partial execution.
+      const int initial_deals=HistoryDealsTotal();
+      for(int i=0;i<initial_deals;i++)
+      {
+         const ulong candidate=HistoryDealGetTicket(i);
+         if(candidate==fallback_deal_ticket)
+         {
+            effective_order=(ulong)HistoryDealGetInteger(
+               candidate,DEAL_ORDER);
+            break;
+         }
+      }
+   }
+
+   // First inspect active orders; market requests may still be live.
+   if(effective_order>0)
+   {
+      const int active_total=OrdersTotal();
+      for(int i=0;i<active_total;i++)
+      {
+         const ulong active_ticket=OrderGetTicket(i);
+         if(active_ticket!=effective_order) continue;
+
+         snapshot.order_found=true;
+         snapshot.order_ticket=active_ticket;
+         snapshot.symbol=OrderGetString(ORDER_SYMBOL);
+         snapshot.magic=OrderGetInteger(ORDER_MAGIC);
+         snapshot.order_type=(ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+         snapshot.server_order_state=(ENUM_ORDER_STATE)OrderGetInteger(ORDER_STATE);
+         snapshot.requested_volume=OrderGetDouble(ORDER_VOLUME_INITIAL);
+         snapshot.remaining_volume=OrderGetDouble(ORDER_VOLUME_CURRENT);
+         break;
+      }
+   }
+
+   // If not active, inspect the server's historical order record.
+   if(effective_order>0 && !snapshot.order_found &&
+      HistoryOrderSelect(effective_order))
+   {
+      snapshot.order_found=true;
+      snapshot.order_ticket=effective_order;
+      snapshot.symbol=HistoryOrderGetString(effective_order,ORDER_SYMBOL);
+      snapshot.magic=HistoryOrderGetInteger(effective_order,ORDER_MAGIC);
+      snapshot.order_type=(ENUM_ORDER_TYPE)HistoryOrderGetInteger(
+         effective_order,ORDER_TYPE);
+      snapshot.server_order_state=(ENUM_ORDER_STATE)HistoryOrderGetInteger(
+         effective_order,ORDER_STATE);
+      snapshot.requested_volume=HistoryOrderGetDouble(
+         effective_order,ORDER_VOLUME_INITIAL);
+      snapshot.remaining_volume=HistoryOrderGetDouble(
+         effective_order,ORDER_VOLUME_CURRENT);
+   }
+
+   if(snapshot.order_found &&
+      (snapshot.symbol!=expected_symbol ||
+       (ulong)snapshot.magic!=expected_magic ||
+       snapshot.requested_volume<=0.0 ||
+       snapshot.remaining_volume<0.0))
+   {
+      snapshot.reason="Order identity or volume does not match request";
+      return false;
+   }
+
+   // Sum actual entry deals attached to this order. A placed order or
+   // a successful OrderSend return is not counted as a fill.
+   double filled=0.0;
+   double weighted_price=0.0;
+   ulong first_deal=0;
+   ulong position_id=0;
+   const int deals_total=HistoryDealsTotal();
+
+   for(int i=0;i<deals_total;i++)
+   {
+      const ulong deal_ticket=HistoryDealGetTicket(i);
+      if(deal_ticket==0) continue;
+
+      const ulong deal_order=(ulong)HistoryDealGetInteger(
+         deal_ticket,DEAL_ORDER);
+      if(effective_order==0 || deal_order!=effective_order)
+         continue;
+
+      const string deal_symbol=HistoryDealGetString(
+         deal_ticket,DEAL_SYMBOL);
+      const long deal_magic=HistoryDealGetInteger(
+         deal_ticket,DEAL_MAGIC);
+      const ENUM_DEAL_ENTRY deal_entry=(ENUM_DEAL_ENTRY)
+         HistoryDealGetInteger(deal_ticket,DEAL_ENTRY);
+
+      if(deal_symbol!=expected_symbol ||
+         (ulong)deal_magic!=expected_magic)
+      {
+         snapshot.reason="Deal identity does not match request";
+         return false;
+      }
+
+      if(deal_entry!=DEAL_ENTRY_IN && deal_entry!=DEAL_ENTRY_INOUT)
+         continue;
+
+      const ENUM_DEAL_TYPE deal_type=(ENUM_DEAL_TYPE)
+         HistoryDealGetInteger(deal_ticket,DEAL_TYPE);
+      if(deal_type!=DEAL_TYPE_BUY && deal_type!=DEAL_TYPE_SELL)
+      {
+         snapshot.reason="Entry deal has an unsupported deal direction";
+         return false;
+      }
+      if(snapshot.order_found &&
+         ((snapshot.order_type==ORDER_TYPE_BUY && deal_type!=DEAL_TYPE_BUY) ||
+          (snapshot.order_type==ORDER_TYPE_SELL && deal_type!=DEAL_TYPE_SELL)))
+      {
+         snapshot.reason="Entry deal direction conflicts with the server order";
+         return false;
+      }
+
+      const double deal_volume=HistoryDealGetDouble(
+         deal_ticket,DEAL_VOLUME);
+      const double deal_price=HistoryDealGetDouble(
+         deal_ticket,DEAL_PRICE);
+      if(deal_volume<=0.0 || deal_price<=0.0)
+      {
+         snapshot.reason="Invalid fill volume or price in deal history";
+         return false;
+      }
+
+      filled+=deal_volume;
+      weighted_price+=deal_volume*deal_price;
+      if(first_deal==0) first_deal=deal_ticket;
+      const ulong deal_position_id=(ulong)HistoryDealGetInteger(
+         deal_ticket,DEAL_POSITION_ID);
+      if(deal_position_id==0 ||
+         (position_id>0 && position_id!=deal_position_id))
+      {
+         snapshot.reason="Entry deals refer to missing or conflicting position identifiers";
+         return false;
+      }
+      position_id=deal_position_id;
+   }
+
+   snapshot.filled_volume=filled;
+   snapshot.first_deal_ticket=first_deal;
+   snapshot.position_identifier=position_id;
+   snapshot.deal_found=(filled>0.0 && first_deal>0);
+
+   if(filled>0.0)
+      snapshot.average_fill_price=weighted_price/filled;
+
+   if(position_id>0)
+   {
+      snapshot.position_found=V28_ReadLivePosition(
+         position_id,
+         expected_symbol,
+         expected_magic,
+         snapshot.live_position_ticket,
+         snapshot.live_position_type,
+         snapshot.live_position_volume,
+         snapshot.live_position_sl
+      );
+      // A filled deal can belong to a position that has already been
+      // closed. Absence is recorded, not mistaken for proof of failure.
+   }
+
+   if(!snapshot.order_found && !snapshot.deal_found)
+   {
+      snapshot.state=V28_EXEC_UNKNOWN;
+      snapshot.reason="No matching order or entry deal found";
+      return false;
+   }
+
+   if(snapshot.order_found)
+   {
+      if(snapshot.server_order_state==ORDER_STATE_REJECTED)
+      {
+         snapshot.state=V28_EXEC_REJECTED;
+         snapshot.reliable=true;
+         snapshot.reason="Server confirms order rejected";
+         return true;
+      }
+
+      if(snapshot.server_order_state==ORDER_STATE_CANCELED ||
+         snapshot.server_order_state==ORDER_STATE_EXPIRED)
+      {
+         snapshot.state=(filled>0.0 ? V28_EXEC_PARTIAL : V28_EXEC_CANCELLED);
+         snapshot.reliable=true;
+         snapshot.reason=(filled>0.0 ?
+            "Order ended after a partial fill" :
+            "Server confirms order cancelled or expired");
+         return true;
+      }
+
+      if(snapshot.server_order_state==ORDER_STATE_STARTED ||
+         snapshot.server_order_state==ORDER_STATE_PLACED ||
+         snapshot.server_order_state==ORDER_STATE_REQUEST_ADD ||
+         snapshot.server_order_state==ORDER_STATE_REQUEST_MODIFY ||
+         snapshot.server_order_state==ORDER_STATE_REQUEST_CANCEL)
+      {
+         snapshot.state=(filled>0.0 ? V28_EXEC_PARTIAL : V28_EXEC_PENDING);
+         snapshot.reliable=true;
+         snapshot.reason="Order remains active or pending";
+         return true;
+      }
+
+      if(snapshot.server_order_state==ORDER_STATE_FILLED)
+      {
+         const double volume_step=SymbolInfoDouble(
+            expected_symbol,SYMBOL_VOLUME_STEP);
+         const double tolerance=MathMax(volume_step*0.5,0.0000001);
+
+         if(filled<=0.0 || MathAbs(filled-snapshot.requested_volume)>tolerance)
+         {
+            snapshot.state=V28_EXEC_UNKNOWN;
+            snapshot.reason="Order says filled but deal volume is inconsistent";
+            return false;
+         }
+
+         snapshot.state=V28_EXEC_FILLED;
+         snapshot.reliable=true;
+         snapshot.reason="Server order and entry deals confirm full fill";
+         return true;
+      }
+
+      if(snapshot.server_order_state==ORDER_STATE_PARTIAL)
+      {
+         if(filled<=0.0 || filled>=snapshot.requested_volume)
+         {
+            snapshot.state=V28_EXEC_UNKNOWN;
+            snapshot.reason="Partial order state conflicts with deal volume";
+            return false;
+         }
+         snapshot.state=V28_EXEC_PARTIAL;
+         snapshot.reliable=true;
+         snapshot.reason="Server confirms partial fill";
+         return true;
+      }
+   }
+
+   // Deal evidence without an order record can occur during history
+   // synchronization. Do not infer full execution from that alone.
+   if(snapshot.deal_found && !snapshot.order_found)
+   {
+      snapshot.state=V28_EXEC_UNKNOWN;
+      snapshot.reason="Entry deal found but order record is unavailable";
+      return false;
+   }
+
+   snapshot.state=V28_EXEC_UNKNOWN;
+   snapshot.reason="Unrecognized or inconsistent server state";
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Check that a live EA position has a valid server-side stop loss. |
+//+------------------------------------------------------------------+
+bool V28_CheckPositionProtection(const ulong position_ticket,
+                                 const string expected_symbol,
+                                 const ulong expected_magic,
+                                 double &stop_loss_out)
+{
+   stop_loss_out=0.0;
+   if(position_ticket==0 || !PositionSelectByTicket(position_ticket))
+      return false;
+
+   if(PositionGetString(POSITION_SYMBOL)!=expected_symbol ||
+      (ulong)PositionGetInteger(POSITION_MAGIC)!=expected_magic)
+      return false;
+
+   stop_loss_out=PositionGetDouble(POSITION_SL);
+   if(stop_loss_out<=0.0)
+      return false;
+
+   const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const double bid=SymbolInfoDouble(expected_symbol,SYMBOL_BID);
+   const double ask=SymbolInfoDouble(expected_symbol,SYMBOL_ASK);
+
+   if(bid<=0.0 || ask<=0.0)
+      return false;
+
+   if(type==POSITION_TYPE_BUY && stop_loss_out>=bid)
+      return false;
+   if(type==POSITION_TYPE_SELL && stop_loss_out<=ask)
+      return false;
+
+   return true;
+}
+
+#endif // V28_EA_TRADE_RECONCILIATION_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_StructureAnalysis.mqh                                         |
+//| v28: confirmed pivots and multi-timeframe market structure       |
+//| No indicators or order execution are included in this module.    |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_STRUCTURE_ANALYSIS_MQH
+#define V28_EA_STRUCTURE_ANALYSIS_MQH
+
+enum V28_MarketBias
+{
+   V28_BIAS_BEARISH=-1,
+   V28_BIAS_NEUTRAL=0,
+   V28_BIAS_BULLISH=1
+};
+
+struct V28_SwingPoint
+{
+   bool is_high;
+   int shift;
+   datetime pivot_time;
+   datetime confirmation_time;
+   double price;
+};
+
+struct V28_StructureSnapshot
+{
+   V28_MarketBias bias;
+   V28_SwingPoint latest_high;
+   V28_SwingPoint previous_high;
+   V28_SwingPoint latest_low;
+   V28_SwingPoint previous_low;
+   bool highs_valid;
+   bool lows_valid;
+   bool reliable;
+   string reason;
+};
+
+//+------------------------------------------------------------------+
+//| Read rates as a series: index 0 is the current, still-open bar.  |
+//+------------------------------------------------------------------+
+bool V28_LoadRates(const string symbol,
+                   const ENUM_TIMEFRAMES timeframe,
+                   const int requested_bars,
+                   MqlRates &rates[])
+{
+   if(symbol=="" || requested_bars<3)
+      return false;
+
+   ArraySetAsSeries(rates,true);
+   ResetLastError();
+   const int copied=CopyRates(symbol,timeframe,0,requested_bars,rates);
+   if(copied<requested_bars)
+   {
+      PrintFormat("V29 DATA ERROR | %s | TF=%d | copied=%d/%d | error=%d",
+                  symbol,(int)timeframe,copied,requested_bars,GetLastError());
+      return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| A strict 3/3 (or configurable N/N) pivot.                        |
+//| The pivot is returned only after all right-side bars have closed.|
+//+------------------------------------------------------------------+
+bool V28_IsPivotHigh(const MqlRates &rates[],
+                     const int shift,
+                     const int left_bars,
+                     const int right_bars)
+{
+   const int total=ArraySize(rates);
+   if(left_bars<1 || right_bars<1 ||
+      shift<right_bars+1 || shift+left_bars>=total)
+      return false;
+
+   const double candidate=rates[shift].high;
+   for(int i=1;i<=right_bars;i++)
+      if(candidate<=rates[shift-i].high) return false;
+   for(int i=1;i<=left_bars;i++)
+      if(candidate<=rates[shift+i].high) return false;
+   return true;
+}
+
+bool V28_IsPivotLow(const MqlRates &rates[],
+                    const int shift,
+                    const int left_bars,
+                    const int right_bars)
+{
+   const int total=ArraySize(rates);
+   if(left_bars<1 || right_bars<1 ||
+      shift<right_bars+1 || shift+left_bars>=total)
+      return false;
+
+   const double candidate=rates[shift].low;
+   for(int i=1;i<=right_bars;i++)
+      if(candidate>=rates[shift-i].low) return false;
+   for(int i=1;i<=left_bars;i++)
+      if(candidate>=rates[shift+i].low) return false;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Return the two most recent confirmed pivots of one kind.         |
+//+------------------------------------------------------------------+
+bool V28_GetLastTwoPivots(const string symbol,
+                          const ENUM_TIMEFRAMES timeframe,
+                          const bool want_high,
+                          const int left_bars,
+                          const int right_bars,
+                          const int lookback,
+                          V28_SwingPoint &latest,
+                          V28_SwingPoint &previous)
+{
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
+      return false;
+
+   int found=0;
+   const int last_shift=ArraySize(rates)-left_bars-1;
+   for(int shift=right_bars+1;shift<=last_shift;shift++)
+   {
+      const bool is_pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
+         V28_IsPivotLow(rates,shift,left_bars,right_bars));
+      if(!is_pivot) continue;
+
+      V28_SwingPoint point;
+      point.is_high=want_high;
+      point.shift=shift;
+      point.pivot_time=rates[shift].time;
+      point.confirmation_time=rates[shift-right_bars].time+
+         PeriodSeconds(timeframe);
+      point.price=(want_high ? rates[shift].high : rates[shift].low);
+
+      if(found==0)
+      {
+         latest=point;
+         found=1;
+      }
+      else
+      {
+         previous=point;
+         found=2;
+         break;
+      }
+   }
+   return (found==2);
+}
+
+//+------------------------------------------------------------------+
+//| H4 direction: both last highs and lows must rise/fall.           |
+//| Mixed or insufficient structure is neutral.                     |
+//+------------------------------------------------------------------+
+bool V28_GetH4Bias(const string symbol,
+                   const int pivot_left,
+                   const int pivot_right,
+                   const int lookback,
+                   V28_StructureSnapshot &snapshot)
+{
+   snapshot.bias=V28_BIAS_NEUTRAL;
+   snapshot.highs_valid=false;
+   snapshot.lows_valid=false;
+   snapshot.reliable=false;
+   snapshot.reason="Insufficient confirmed H4 structure";
+
+   snapshot.highs_valid=V28_GetLastTwoPivots(
+      symbol,PERIOD_H4,true,pivot_left,pivot_right,lookback,
+      snapshot.latest_high,snapshot.previous_high);
+   snapshot.lows_valid=V28_GetLastTwoPivots(
+      symbol,PERIOD_H4,false,pivot_left,pivot_right,lookback,
+      snapshot.latest_low,snapshot.previous_low);
+
+   if(!snapshot.highs_valid || !snapshot.lows_valid)
+      return false;
+
+   const bool higher_high=
+      snapshot.latest_high.price>snapshot.previous_high.price;
+   const bool higher_low=
+      snapshot.latest_low.price>snapshot.previous_low.price;
+   const bool lower_high=
+      snapshot.latest_high.price<snapshot.previous_high.price;
+   const bool lower_low=
+      snapshot.latest_low.price<snapshot.previous_low.price;
+
+   if(higher_high && higher_low)
+   {
+      snapshot.bias=V28_BIAS_BULLISH;
+      snapshot.reason="H4 confirms HH and HL";
+   }
+   else if(lower_high && lower_low)
+   {
+      snapshot.bias=V28_BIAS_BEARISH;
+      snapshot.reason="H4 confirms LH and LL";
+   }
+   else
+   {
+      snapshot.bias=V28_BIAS_NEUTRAL;
+      snapshot.reason="H4 structure is mixed or neutral";
+   }
+
+   snapshot.reliable=true;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Read the most recent CLOSED candle close for a timeframe.        |
+//+------------------------------------------------------------------+
+bool V28_GetClosedBarClose(const string symbol,
+                           const ENUM_TIMEFRAMES timeframe,
+                           double &close_price,
+                           datetime &bar_time)
+{
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,3,rates))
+      return false;
+
+   close_price=rates[1].close;
+   bar_time=rates[1].time;
+   return (close_price>0.0 && bar_time>0);
+}
+
+//+------------------------------------------------------------------+
+//| Close-only break of a confirmed level; wick-only is not a BOS.   |
+//+------------------------------------------------------------------+
+bool V28_IsBullishCloseBreak(const string symbol,
+                             const ENUM_TIMEFRAMES timeframe,
+                             const double level,
+                             const double atr_buffer_multiple,
+                             const int atr_period,
+                             bool &wick_only)
+{
+   wick_only=false;
+   if(level<=0.0 || atr_buffer_multiple<0.0)
+      return false;
+
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,3,rates))
+      return false;
+
+   const double close_price=rates[1].close;
+   const double high_price=rates[1].high;
+   double threshold=level;
+
+   if(atr_buffer_multiple>0.0)
+   {
+      const int handle=iATR(symbol,timeframe,atr_period);
+      if(handle==INVALID_HANDLE) return false;
+      double atr[];
+      ArraySetAsSeries(atr,true);
+      const int copied=CopyBuffer(handle,0,1,1,atr);
+      IndicatorRelease(handle);
+      if(copied!=1 || atr[0]<=0.0) return false;
+      threshold+=atr_buffer_multiple*atr[0];
+   }
+
+   if(high_price>level && close_price<=level)
+      wick_only=true;
+
+   return (close_price>threshold);
+}
+
+bool V28_IsBearishCloseBreak(const string symbol,
+                             const ENUM_TIMEFRAMES timeframe,
+                             const double level,
+                             const double atr_buffer_multiple,
+                             const int atr_period,
+                             bool &wick_only)
+{
+   wick_only=false;
+   if(level<=0.0 || atr_buffer_multiple<0.0)
+      return false;
+
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,3,rates))
+      return false;
+
+   const double close_price=rates[1].close;
+   const double low_price=rates[1].low;
+   double threshold=level;
+
+   if(atr_buffer_multiple>0.0)
+   {
+      const int handle=iATR(symbol,timeframe,atr_period);
+      if(handle==INVALID_HANDLE) return false;
+      double atr[];
+      ArraySetAsSeries(atr,true);
+      const int copied=CopyBuffer(handle,0,1,1,atr);
+      IndicatorRelease(handle);
+      if(copied!=1 || atr[0]<=0.0) return false;
+      threshold-=atr_buffer_multiple*atr[0];
+   }
+
+   if(low_price<level && close_price>=level)
+      wick_only=true;
+
+   return (close_price<threshold);
+}
+
+#endif // V28_EA_STRUCTURE_ANALYSIS_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_H1CorrectionEngine.mqh                                        |
+//| v28: H1 correction detection and end-confirmation variants A/B   |
+//| Depends on EA_StructureAnalysis.mqh.                              |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_H1_CORRECTION_ENGINE_MQH
+#define V28_EA_H1_CORRECTION_ENGINE_MQH
+enum V28_H1Phase
+{
+   V28_H1_WAIT_CORRECTION=0,
+   V28_H1_WAIT_SMALL_PIVOT=1,
+   V28_H1_CORRECTION_CONFIRMED=2,
+   V28_H1_WAIT_B_METHOD_PIVOT=3,
+   V28_H1_CORRECTION_ENDED=4,
+   V28_H1_PAUSED=5
+};
+
+struct V28_H1Correction
+{
+   string symbol;
+   V28_MarketBias h4_bias;
+   V28_H1Phase phase;
+   datetime wick_time;
+   double wick_extreme;
+   datetime correction_start_time;
+   datetime choch_time;
+   double choch_extreme;
+   datetime correction_end_time;
+   string reason;
+};
+
+void V28_ResetH1Correction(V28_H1Correction &state,
+                           const string symbol,
+                           const V28_MarketBias bias)
+{
+   state.symbol=symbol;
+   state.h4_bias=bias;
+   state.phase=V28_H1_WAIT_CORRECTION;
+   state.wick_time=0;
+   state.wick_extreme=0.0;
+   state.correction_start_time=0;
+   state.choch_time=0;
+   state.choch_extreme=0.0;
+   state.correction_end_time=0;
+   state.reason="Waiting for H1 correction in H4 direction";
+}
+
+// Process one CLOSED H1 candle. correction_end_method:
+// 1 = close beyond latest opposing swing; 2 = CHoCH + confirmed HL/LH
+bool V28_ProcessH1Correction(const string symbol,
+                             const V28_MarketBias h4_bias,
+                             const MqlRates &closed_bar,
+                             const int pivot_size,
+                             const int lookback,
+                             const int correction_end_method,
+                             const double end_buffer_atr,
+                             const double atr_h1,
+                             V28_H1Correction &state)
+{
+   if(symbol=="" || closed_bar.time<=0 || pivot_size<1 ||
+      lookback<30 || (correction_end_method!=1 &&
+      correction_end_method!=2) || end_buffer_atr<0.0 || atr_h1<=0.0)
+      return false;
+
+   if(h4_bias==V28_BIAS_NEUTRAL)
+   {
+      state.phase=V28_H1_PAUSED;
+      state.reason="H4 neutral: pause new H1 validation";
+      return false;
+   }
+
+   if(state.symbol!=symbol || state.h4_bias!=h4_bias)
+      V28_ResetH1Correction(state,symbol,h4_bias);
+
+   if(state.phase==V28_H1_PAUSED)
+      state.phase=V28_H1_WAIT_CORRECTION;
+
+   if(state.phase==V28_H1_CORRECTION_ENDED)
+      return true;
+
+   V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
+   const bool have_highs=V28_GetLastTwoPivots(
+      symbol,PERIOD_H1,true,pivot_size,pivot_size,lookback,
+      latest_high,previous_high);
+   const bool have_lows=V28_GetLastTwoPivots(
+      symbol,PERIOD_H1,false,pivot_size,pivot_size,lookback,
+      latest_low,previous_low);
+   if(!have_highs || !have_lows)
+   {
+      state.reason="Insufficient confirmed H1 pivots";
+      return false;
+   }
+
+   const bool bullish=(h4_bias==V28_BIAS_BULLISH);
+   const double end_buffer=end_buffer_atr*atr_h1;
+
+   if(state.phase==V28_H1_WAIT_CORRECTION)
+   {
+      const double opposing_level=(bullish ? latest_low.price : latest_high.price);
+      const bool wick_beyond=(bullish ?
+         closed_bar.low<opposing_level : closed_bar.high>opposing_level);
+      const bool close_beyond=(bullish ?
+         closed_bar.close<opposing_level : closed_bar.close>opposing_level);
+
+      if(wick_beyond && close_beyond)
+      {
+         state.phase=V28_H1_CORRECTION_CONFIRMED;
+         state.correction_start_time=closed_bar.time;
+         state.reason="H1 correction confirmed by close beyond prior swing";
+      }
+      else if(wick_beyond)
+      {
+         state.phase=V28_H1_WAIT_SMALL_PIVOT;
+         state.wick_time=closed_bar.time;
+         state.wick_extreme=(bullish ? closed_bar.low : closed_bar.high);
+         state.reason="H1 wick-only break; waiting for a new corrective pivot";
+      }
+      else
+      {
+         state.reason="No H1 correction trigger";
+         return false;
+      }
+   }
+
+   if(state.phase==V28_H1_WAIT_SMALL_PIVOT)
+   {
+      V28_SwingPoint small_pivot;
+      const bool found=V28_GetLastTwoPivots(
+         symbol,PERIOD_H1,!bullish,pivot_size,pivot_size,lookback,
+         small_pivot,previous_low);
+      if(!found || small_pivot.pivot_time<=state.wick_time ||
+         small_pivot.confirmation_time>closed_bar.time)
+      {
+         state.reason="Waiting for confirmed small H1 corrective pivot";
+         return false;
+      }
+
+      const bool broke=(bullish ?
+         closed_bar.close<small_pivot.price :
+         closed_bar.close>small_pivot.price);
+      if(!broke)
+      {
+         state.reason="Corrective pivot confirmed; waiting for close through it";
+         return false;
+      }
+
+      state.phase=V28_H1_CORRECTION_CONFIRMED;
+      state.correction_start_time=closed_bar.time;
+      state.reason="H1 correction confirmed after wick-only break";
+   }
+
+   if(state.phase==V28_H1_CORRECTION_CONFIRMED)
+   {
+      if(correction_end_method==1)
+      {
+         const double threshold=(bullish ?
+            latest_high.price+end_buffer :
+            latest_low.price-end_buffer);
+         const bool ended=(bullish ?
+            closed_bar.close>threshold :
+            closed_bar.close<threshold);
+
+         if(ended)
+         {
+            state.phase=V28_H1_CORRECTION_ENDED;
+            state.correction_end_time=closed_bar.time;
+            state.reason="H1 correction ended by method A close confirmation";
+            return true;
+         }
+         state.reason="Correction confirmed; waiting for method A end";
+         return false;
+      }
+
+      const double choch_level=(bullish ? latest_high.price : latest_low.price);
+      const bool choch=(bullish ?
+         closed_bar.close>choch_level+end_buffer :
+         closed_bar.close<choch_level-end_buffer);
+
+      if(choch)
+      {
+         state.phase=V28_H1_WAIT_B_METHOD_PIVOT;
+         state.choch_time=closed_bar.time;
+         state.choch_extreme=(bullish ? closed_bar.high : closed_bar.low);
+         state.reason="H1 CHoCH recorded; waiting for confirmed HL/LH";
+      }
+      else
+      {
+         state.reason="Correction confirmed; waiting for method B CHoCH";
+      }
+      return false;
+   }
+
+   if(state.phase==V28_H1_WAIT_B_METHOD_PIVOT)
+   {
+      V28_SwingPoint corrective_pivot,previous_opposing_pivot;
+      const bool found=V28_GetLastTwoPivots(
+         symbol,PERIOD_H1,!bullish,pivot_size,pivot_size,lookback,
+         corrective_pivot,previous_opposing_pivot);
+
+      if(!found || corrective_pivot.pivot_time<=state.choch_time ||
+         corrective_pivot.confirmation_time>closed_bar.time)
+      {
+         state.reason="Method B: waiting for confirmed HL/LH after CHoCH";
+         return false;
+      }
+
+      // Method B requires a genuine higher low in bullish context or
+      // lower high in bearish context, not merely any new pivot.
+      const bool valid_corrective_structure=(bullish ?
+         corrective_pivot.price>previous_opposing_pivot.price :
+         corrective_pivot.price<previous_opposing_pivot.price);
+      if(!valid_corrective_structure)
+      {
+         state.reason="Method B pivot is not a valid HL/LH";
+         return false;
+      }
+
+      // The pivot must remain intact until a later close breaks the
+      // extreme reached on the CHoCH candle.
+      const bool ended=(bullish ?
+         closed_bar.close>state.choch_extreme :
+         closed_bar.close<state.choch_extreme);
+
+      if(ended && closed_bar.time>corrective_pivot.confirmation_time)
+      {
+         state.phase=V28_H1_CORRECTION_ENDED;
+         state.correction_end_time=closed_bar.time;
+         state.reason="H1 correction ended by method B CHoCH + HL/LH";
+         return true;
+      }
+
+      state.reason="Method B pivot confirmed; waiting for CHoCH extreme break";
+      return false;
+   }
+
+   return false;
+}
+
+#endif // V28_EA_H1_CORRECTION_ENGINE_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_M30SetupEngine.mqh                                            |
+//| v28: M30 BOS, post-wick confirmation, retest and invalidation    |
+//| Depends on EA_StructureAnalysis.mqh.                              |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_M30_SETUP_ENGINE_MQH
+#define V28_EA_M30_SETUP_ENGINE_MQH
+enum V28_M30Phase
+{
+   V28_M30_IDLE=0,
+   V28_M30_POST_WICK=1,
+   V28_M30_WAIT_RETEST=2,
+   V28_M30_WAIT_RETEST_CONFIRM=3,
+   V28_M30_CONFIRMED=4,
+   V28_M30_INVALID=5,
+   V28_M30_EXPIRED=6
+};
+
+struct V28_M30Setup
+{
+   string symbol;
+   ulong setup_id;
+   int direction;
+   V28_M30Phase phase;
+   datetime bos_confirmation_time;
+   datetime timer_start_time;
+   datetime first_retest_time;
+   datetime confirmation_time;
+   datetime expiry_time;
+   datetime wick_time;
+   double bos_level;
+   double protected_swing;
+   double wick_extreme;
+   double retest_zone_low;
+   double retest_zone_high;
+   int retest_confirmation_mode;
+   bool first_contact_on_time;
+   string reason;
+};
+
+// Find the newest confirmed pivot of a given type after a time.
+bool V28_FindPivotAfter(const string symbol,
+                        const ENUM_TIMEFRAMES timeframe,
+                        const bool want_high,
+                        const datetime after_time,
+                        const int left_bars,
+                        const int right_bars,
+                        const int lookback,
+                        V28_SwingPoint &point)
+{
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
+      return false;
+
+   for(int shift=right_bars+1;
+       shift<=ArraySize(rates)-left_bars-1;shift++)
+   {
+      const bool pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
+         V28_IsPivotLow(rates,shift,left_bars,right_bars));
+      if(!pivot) continue;
+
+      if(rates[shift].time<=after_time)
+         continue;
+
+      point.is_high=want_high;
+      point.shift=shift;
+      point.pivot_time=rates[shift].time;
+      point.confirmation_time=
+         rates[shift-right_bars].time+PeriodSeconds(timeframe);
+      point.price=(want_high ? rates[shift].high : rates[shift].low);
+      return true;
+   }
+   return false;
+}
+
+// Find the newest confirmed pivot of one type strictly before a time.
+bool V28_FindPivotBefore(const string symbol,
+                         const ENUM_TIMEFRAMES timeframe,
+                         const bool want_high,
+                         const datetime before_time,
+                         const int left_bars,
+                         const int right_bars,
+                         const int lookback,
+                         V28_SwingPoint &point)
+{
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
+      return false;
+
+   for(int shift=right_bars+1;
+       shift<=ArraySize(rates)-left_bars-1;shift++)
+   {
+      const bool pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
+         V28_IsPivotLow(rates,shift,left_bars,right_bars));
+      if(!pivot) continue;
+
+      if(rates[shift].time>=before_time)
+         continue;
+
+      point.is_high=want_high;
+      point.shift=shift;
+      point.pivot_time=rates[shift].time;
+      point.confirmation_time=
+         rates[shift-right_bars].time+PeriodSeconds(timeframe);
+      point.price=(want_high ? rates[shift].high : rates[shift].low);
+      return true;
+   }
+   return false;
+}
+
+void V28_ResetM30Setup(V28_M30Setup &setup,const string symbol)
+{
+   setup.symbol=symbol;
+   setup.setup_id=0;
+   setup.direction=0;
+   setup.phase=V28_M30_IDLE;
+   setup.bos_confirmation_time=0;
+   setup.timer_start_time=0;
+   setup.first_retest_time=0;
+   setup.confirmation_time=0;
+   setup.expiry_time=0;
+   setup.wick_time=0;
+   setup.bos_level=0.0;
+   setup.protected_swing=0.0;
+   setup.wick_extreme=0.0;
+   setup.retest_zone_low=0.0;
+   setup.retest_zone_high=0.0;
+   setup.retest_confirmation_mode=1;
+   setup.first_contact_on_time=false;
+   setup.reason="No active M30 setup";
+}
+
+uint V28_M30SymbolHash(const string symbol)
+{
+   uint hash=2166136261;
+   for(int i=0;i<StringLen(symbol);i++)
+   {
+      hash^=(uint)StringGetCharacter(symbol,i);
+      hash*=16777619;
+   }
+   return hash;
+}
+
+ulong V28_MakeSetupId(const string symbol,const datetime confirmation_time)
+{
+   // Timestamp seconds plus a stable symbol hash; stays exactly
+   // representable as a double for persistence during this era.
+   return (ulong)confirmation_time*1000+
+          (ulong)(V28_M30SymbolHash(symbol)%1000);
+}
+
+// Start a new M30 setup after a direct close BOS.
+bool V28_StartDirectM30Setup(const string symbol,
+                             const int direction,
+                             const double bos_level,
+                             const double protected_swing,
+                             const datetime confirmation_time,
+                             const int retest_expiry_bars,
+                             const double retest_tolerance_price,
+                             const int retest_confirmation_mode,
+                             V28_M30Setup &setup)
+{
+   if(symbol=="" || (direction!=1 && direction!=-1) ||
+      bos_level<=0.0 || protected_swing<=0.0 ||
+      confirmation_time<=0 || retest_expiry_bars<1 ||
+      retest_tolerance_price<0.0)
+      return false;
+
+   setup.symbol=symbol;
+   setup.setup_id=V28_MakeSetupId(symbol,confirmation_time);
+   setup.direction=direction;
+   setup.phase=V28_M30_WAIT_RETEST;
+   setup.bos_confirmation_time=confirmation_time;
+   setup.timer_start_time=confirmation_time;
+   setup.first_retest_time=0;
+   setup.confirmation_time=0;
+   setup.expiry_time=confirmation_time+
+      (datetime)(retest_expiry_bars*PeriodSeconds(PERIOD_M30));
+   setup.wick_time=0;
+   setup.bos_level=bos_level;
+   setup.protected_swing=protected_swing;
+   setup.wick_extreme=0.0;
+   setup.retest_zone_low=bos_level-retest_tolerance_price;
+   setup.retest_zone_high=bos_level+retest_tolerance_price;
+   setup.retest_confirmation_mode=retest_confirmation_mode;
+   setup.first_contact_on_time=false;
+   setup.reason="Direct M30 close BOS; waiting for mandatory retest";
+   return true;
+}
+
+// Record a wick-only break. It is not a BOS and cannot create an entry.
+bool V28_StartM30PostWick(const string symbol,
+                          const int direction,
+                          const double broken_level,
+                          const double wick_extreme,
+                          const datetime wick_close_time,
+                          const int post_wick_expiry_bars,
+                          V28_M30Setup &setup)
+{
+   if(symbol=="" || (direction!=1 && direction!=-1) ||
+      broken_level<=0.0 || wick_extreme<=0.0 ||
+      wick_close_time<=0 || post_wick_expiry_bars<1)
+      return false;
+
+   V28_ResetM30Setup(setup,symbol);
+   setup.direction=direction;
+   setup.phase=V28_M30_POST_WICK;
+   setup.wick_time=wick_close_time;
+   setup.timer_start_time=wick_close_time;
+   setup.expiry_time=wick_close_time+
+      (datetime)(post_wick_expiry_bars*PeriodSeconds(PERIOD_M30));
+   setup.bos_level=broken_level;
+   setup.wick_extreme=wick_extreme;
+   setup.reason="Wick-only break; waiting for confirmed corrective pivot";
+   return true;
+}
+
+// Confirm a post-wick branch only after a corrective pivot and a
+// subsequent close through the intervening confirmed swing.
+bool V28_TryConfirmPostWick(const string symbol,
+                            const int pivot_left,
+                            const int pivot_right,
+                            const int lookback,
+                            const int retest_expiry_bars,
+                            const double retest_tolerance_price,
+                            const int retest_confirmation_mode,
+                            const datetime closed_bar_time,
+                            const double closed_bar_close,
+                            V28_M30Setup &setup)
+{
+   if(setup.phase!=V28_M30_POST_WICK ||
+      closed_bar_time<=setup.wick_time)
+      return false;
+
+   if(closed_bar_time>setup.expiry_time)
+   {
+      setup.phase=V28_M30_EXPIRED;
+      setup.reason="Post-wick confirmation window expired";
+      return false;
+   }
+
+   V28_SwingPoint corrective_pivot;
+   V28_SwingPoint intervening_pivot;
+
+   if(setup.direction==1)
+   {
+      if(!V28_FindPivotAfter(symbol,PERIOD_M30,false,setup.wick_time,
+                             pivot_left,pivot_right,lookback,
+                             corrective_pivot))
+         return false;
+      if(corrective_pivot.confirmation_time>closed_bar_time)
+         return false;
+      if(!V28_FindPivotBefore(symbol,PERIOD_M30,true,
+                              corrective_pivot.pivot_time,
+                              pivot_left,pivot_right,lookback,
+                              intervening_pivot))
+         return false;
+      if(intervening_pivot.pivot_time<=setup.wick_time ||
+         closed_bar_close<=intervening_pivot.price)
+         return false;
+
+      return V28_StartDirectM30Setup(
+         symbol,1,intervening_pivot.price,corrective_pivot.price,
+         closed_bar_time,retest_expiry_bars,retest_tolerance_price,
+         retest_confirmation_mode,setup);
+   }
+   else
+   {
+      if(!V28_FindPivotAfter(symbol,PERIOD_M30,true,setup.wick_time,
+                             pivot_left,pivot_right,lookback,
+                             corrective_pivot))
+         return false;
+      if(corrective_pivot.confirmation_time>closed_bar_time)
+         return false;
+      if(!V28_FindPivotBefore(symbol,PERIOD_M30,false,
+                              corrective_pivot.pivot_time,
+                              pivot_left,pivot_right,lookback,
+                              intervening_pivot))
+         return false;
+      if(intervening_pivot.pivot_time<=setup.wick_time ||
+         closed_bar_close>=intervening_pivot.price)
+         return false;
+
+      return V28_StartDirectM30Setup(
+         symbol,-1,intervening_pivot.price,corrective_pivot.price,
+         closed_bar_time,retest_expiry_bars,retest_tolerance_price,
+         retest_confirmation_mode,setup);
+   }
+}
+
+// Process one CLOSED M30 candle against the active setup.
+bool V28_ProcessM30Retest(const string symbol,
+                          const MqlRates &closed_bar,
+                          const double atr_value,
+                          const double protected_invalidation_buffer,
+                          V28_M30Setup &setup)
+{
+   if(setup.symbol!=symbol ||
+      (setup.phase!=V28_M30_WAIT_RETEST &&
+       setup.phase!=V28_M30_WAIT_RETEST_CONFIRM))
+      return false;
+
+   if(atr_value<=0.0 || protected_invalidation_buffer<0.0 ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low)
+   {
+      setup.reason="Invalid ATR or retest parameters";
+      return false;
+   }
+
+   // Invalidation is a CLOSE beyond the protected opposite swing.
+   const double invalidation_distance=
+      protected_invalidation_buffer*atr_value;
+   if(setup.direction==1 &&
+      closed_bar.close<setup.protected_swing-invalidation_distance)
+   {
+      setup.phase=V28_M30_INVALID;
+      setup.reason="M30 close invalidated protected bullish swing";
+      return false;
+   }
+   if(setup.direction==-1 &&
+      closed_bar.close>setup.protected_swing+invalidation_distance)
+   {
+      setup.phase=V28_M30_INVALID;
+      setup.reason="M30 close invalidated protected bearish swing";
+      return false;
+   }
+
+   if(setup.first_retest_time==0)
+   {
+      // The retest zone is frozen when BOS is confirmed. The caller
+      // supplies exact-touch / 0.10 ATR / 0.20 ATR tolerance then.
+      const bool touched=(closed_bar.low<=setup.retest_zone_high &&
+                          closed_bar.high>=setup.retest_zone_low);
+      if(touched)
+      {
+         setup.first_retest_time=closed_bar.time;
+         setup.first_contact_on_time=
+            (closed_bar.time+PeriodSeconds(PERIOD_M30)<=setup.expiry_time);
+         if(!setup.first_contact_on_time)
+         {
+            setup.phase=V28_M30_EXPIRED;
+            setup.reason="First retest occurred after expiry";
+            return false;
+         }
+         setup.phase=V28_M30_WAIT_RETEST_CONFIRM;
+         setup.reason="On-time first retest recorded; awaiting confirmation";
+      }
+      else if(closed_bar.time+PeriodSeconds(PERIOD_M30)>setup.expiry_time)
+      {
+         setup.phase=V28_M30_EXPIRED;
+         setup.reason="No retest before configured expiry";
+         return false;
+      }
+      return false;
+   }
+
+   // Once first contact occurred on time, confirmation may complete
+   // after the timer expiry, provided protected structure remains valid.
+   // Mode 1: rejection candle closes back in BOS direction.
+   if(setup.retest_confirmation_mode==1)
+   {
+      if(setup.direction==1 &&
+         closed_bar.close>setup.bos_level &&
+         closed_bar.close>closed_bar.open)
+      {
+         setup.phase=V28_M30_CONFIRMED;
+         setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
+         setup.reason="Bullish retest rejection confirmed by M30 close";
+         return true;
+      }
+      if(setup.direction==-1 &&
+         closed_bar.close<setup.bos_level &&
+         closed_bar.close<closed_bar.open)
+      {
+         setup.phase=V28_M30_CONFIRMED;
+         setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
+         setup.reason="Bearish retest rejection confirmed by M30 close";
+         return true;
+      }
+   }
+   // Mode 2: after first retest, require a newly confirmed small swing
+   // and then a later M30 close beyond that swing. No retroactive break.
+   else if(setup.retest_confirmation_mode==2)
+   {
+      V28_SwingPoint small_swing;
+      const bool want_high=(setup.direction==1);
+      if(V28_FindPivotAfter(symbol,PERIOD_M30,want_high,
+                            setup.first_retest_time,2,2,120,small_swing) &&
+         small_swing.confirmation_time<=closed_bar.time &&
+         closed_bar.time>small_swing.confirmation_time)
+      {
+         const bool broken=(setup.direction==1 ?
+            closed_bar.close>small_swing.price :
+            closed_bar.close<small_swing.price);
+         if(broken)
+         {
+            setup.phase=V28_M30_CONFIRMED;
+            setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
+            setup.reason=(setup.direction==1 ?
+               "Bullish retest confirmed by close beyond new M30 swing high" :
+               "Bearish retest confirmed by close beyond new M30 swing low");
+            return true;
+         }
+      }
+   }
+   else
+   {
+      setup.reason="Unsupported M30 retest confirmation mode";
+      return false;
+   }
+
+   return false;
+}
+
+#endif // V28_EA_M30_SETUP_ENGINE_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_M5TriggerEngine.mqh                                           |
+//| v28: strict 3/3 M5 trigger state and structural stop calculation |
+//| Depends on EA_StructureAnalysis.mqh.                              |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_M5_TRIGGER_ENGINE_MQH
+#define V28_EA_M5_TRIGGER_ENGINE_MQH
+enum V28_M5State
+{
+   V28_M5_INACTIVE=0,
+   V28_M5_WAIT_STRUCTURE=1,
+   V28_M5_WATCH_BREAK=2,
+   V28_M5_POST_WICK=3,
+   V28_M5_SIGNAL_CONFIRMED=4,
+   V28_M5_CANCELLED=5
+};
+
+struct V28_M5Trigger
+{
+   string symbol;
+   ulong m30_setup_id;
+   int direction;
+   V28_M5State state;
+   datetime activation_time;
+   datetime last_processed_bar;
+   datetime wick_time;
+   double wick_extreme;
+   datetime corrective_pivot_time;
+   double corrective_pivot_price;
+   datetime signal_time;
+   double signal_close;
+   double trigger_level;
+   string reason;
+};
+
+void V28_ResetM5Trigger(V28_M5Trigger &trigger,
+                        const string symbol,
+                        const ulong m30_setup_id,
+                        const int direction,
+                        const datetime activation_time)
+{
+   trigger.symbol=symbol;
+   trigger.m30_setup_id=m30_setup_id;
+   trigger.direction=direction;
+   trigger.state=V28_M5_WAIT_STRUCTURE;
+   trigger.activation_time=activation_time;
+   trigger.last_processed_bar=0;
+   trigger.wick_time=0;
+   trigger.wick_extreme=0.0;
+   trigger.corrective_pivot_time=0;
+   trigger.corrective_pivot_price=0.0;
+   trigger.signal_time=0;
+   trigger.signal_close=0.0;
+   trigger.trigger_level=0.0;
+   trigger.reason="Waiting for a fresh confirmed M5 structure";
+}
+
+// Confirm whether a newly confirmed pivot was already broken during
+// its right-side confirmation bars. Such a pivot is consumed.
+bool V28_M5_PivotConsumed(const string symbol,
+                          const bool pivot_is_high,
+                          const double pivot_price,
+                          const int pivot_shift,
+                          const int right_bars,
+                          const int lookback)
+{
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+      return true;
+
+   // Only inspect the right-side candles that confirmed this pivot.
+   // Later candles are allowed to generate the actual breakout signal.
+   for(int shift=pivot_shift-right_bars;
+       shift<=pivot_shift-1;shift++)
+   {
+      if(shift<1 || shift>=ArraySize(rates))
+         return true;
+      if(pivot_is_high && rates[shift].close>pivot_price)
+         return true;
+      if(!pivot_is_high && rates[shift].close<pivot_price)
+         return true;
+   }
+   return false;
+}
+
+// Return latest confirmed M5 pivot and its close-confirmation time.
+bool V28_M5_GetLatestPivot(const string symbol,
+                           const bool want_high,
+                           const int pivot_size,
+                           const int lookback,
+                           V28_SwingPoint &pivot)
+{
+   V28_SwingPoint previous;
+   return V28_GetLastTwoPivots(
+      symbol,PERIOD_M5,want_high,pivot_size,pivot_size,lookback,
+      pivot,previous);
+}
+
+// Process exactly one CLOSED M5 bar per call.
+bool V28_ProcessM5Trigger(const string symbol,
+                          const ulong active_m30_setup_id,
+                          const int direction,
+                          const datetime m30_activation_time,
+                          const MqlRates &closed_bar,
+                          const int pivot_size,
+                          const int lookback,
+                          const double atr_m5,
+                          const double break_buffer_atr,
+                          V28_M5Trigger &trigger)
+{
+   if(symbol=="" || active_m30_setup_id==0 ||
+      (direction!=1 && direction!=-1) ||
+      pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
+      break_buffer_atr<0.0)
+      return false;
+
+   if(trigger.m30_setup_id!=active_m30_setup_id ||
+      trigger.symbol!=symbol || trigger.direction!=direction)
+   {
+      V28_ResetM5Trigger(trigger,symbol,active_m30_setup_id,
+                         direction,m30_activation_time);
+   }
+
+   if(trigger.state==V28_M5_SIGNAL_CONFIRMED ||
+      trigger.state==V28_M5_CANCELLED)
+      return false;
+
+   if(closed_bar.time<=0 ||
+      closed_bar.time<=trigger.last_processed_bar)
+      return false;
+   trigger.last_processed_bar=closed_bar.time;
+
+   const double buffer=break_buffer_atr*atr_m5;
+
+   // POST-WICK branch: a more extreme sweep resets the correction wait.
+   if(trigger.state==V28_M5_POST_WICK)
+   {
+      if(direction==1 && closed_bar.high>trigger.wick_extreme)
+      {
+         trigger.wick_extreme=closed_bar.high;
+         trigger.wick_time=closed_bar.time;
+         trigger.corrective_pivot_time=0;
+         trigger.corrective_pivot_price=0.0;
+         trigger.reason="New lower sweep; corrective pivot wait reset";
+         return false;
+      }
+      if(direction==-1 && closed_bar.low<trigger.wick_extreme)
+      {
+         trigger.wick_extreme=closed_bar.low;
+         trigger.wick_time=closed_bar.time;
+         trigger.corrective_pivot_time=0;
+         trigger.corrective_pivot_price=0.0;
+         trigger.reason="New higher sweep; corrective pivot wait reset";
+         return false;
+      }
+
+      V28_SwingPoint corrective,previous_corrective;
+      if(trigger.corrective_pivot_time==0)
+      {
+         const bool have_corrective=V28_GetLastTwoPivots(
+            symbol,PERIOD_M5,(direction==-1),
+            pivot_size,pivot_size,lookback,
+            corrective,previous_corrective);
+         const bool is_valid_hl_lh=(have_corrective ?
+            (direction==1 ?
+               corrective.price>previous_corrective.price :
+               corrective.price<previous_corrective.price) : false);
+
+         if(have_corrective && is_valid_hl_lh &&
+            corrective.pivot_time>trigger.wick_time &&
+            corrective.confirmation_time<=closed_bar.time)
+         {
+            trigger.corrective_pivot_time=corrective.pivot_time;
+            trigger.corrective_pivot_price=corrective.price;
+            trigger.reason="Post-wick confirmed HL/LH recorded";
+         }
+      }
+      else
+      {
+         // If the corrective pivot is invalidated, wait for a new one.
+         if((direction==1 && closed_bar.close<trigger.corrective_pivot_price) ||
+            (direction==-1 && closed_bar.close>trigger.corrective_pivot_price))
+         {
+            trigger.corrective_pivot_time=0;
+            trigger.corrective_pivot_price=0.0;
+            trigger.reason="Corrective pivot invalidated; waiting for a new pivot";
+            return false;
+         }
+      }
+
+      if(trigger.corrective_pivot_time>0)
+      {
+         if(direction==1 && closed_bar.close>trigger.wick_extreme+buffer)
+         {
+            trigger.state=V28_M5_SIGNAL_CONFIRMED;
+            trigger.signal_time=closed_bar.time;
+            trigger.signal_close=closed_bar.close;
+            trigger.trigger_level=trigger.wick_extreme;
+            trigger.reason="Bullish post-wick M5 trigger confirmed";
+            return true;
+         }
+         if(direction==-1 && closed_bar.close<trigger.wick_extreme-buffer)
+         {
+            trigger.state=V28_M5_SIGNAL_CONFIRMED;
+            trigger.signal_time=closed_bar.time;
+            trigger.signal_close=closed_bar.close;
+            trigger.trigger_level=trigger.wick_extreme;
+            trigger.reason="Bearish post-wick M5 trigger confirmed";
+            return true;
+         }
+      }
+      return false;
+   }
+
+   V28_SwingPoint pivot;
+   const bool want_high=(direction==1);
+   if(!V28_M5_GetLatestPivot(symbol,want_high,pivot_size,lookback,pivot))
+   {
+      trigger.reason="No confirmed M5 pivot available";
+      return false;
+   }
+
+   // The pivot must be new relative to the M30 setup activation.
+   if(pivot.confirmation_time<=trigger.activation_time)
+   {
+      trigger.reason="Waiting for an M5 pivot formed after M30 activation";
+      return false;
+   }
+
+   if(V28_M5_PivotConsumed(symbol,want_high,pivot.price,pivot.shift,pivot_size,lookback))
+   {
+      trigger.reason="M5 pivot was broken during confirmation; no late signal";
+      return false;
+   }
+
+   trigger.trigger_level=pivot.price;
+   trigger.state=V28_M5_WATCH_BREAK;
+
+   // Wick-only break starts the post-wick branch; it is not a signal.
+   if(direction==1 && closed_bar.high>pivot.price &&
+      closed_bar.close<=pivot.price)
+   {
+      trigger.state=V28_M5_POST_WICK;
+      trigger.wick_time=closed_bar.time;
+      trigger.wick_extreme=closed_bar.high;
+      trigger.corrective_pivot_time=0;
+      trigger.corrective_pivot_price=0.0;
+      trigger.reason="Bullish wick-only sweep; waiting for a new HL";
+      return false;
+   }
+   if(direction==-1 && closed_bar.low<pivot.price &&
+      closed_bar.close>=pivot.price)
+   {
+      trigger.state=V28_M5_POST_WICK;
+      trigger.wick_time=closed_bar.time;
+      trigger.wick_extreme=closed_bar.low;
+      trigger.corrective_pivot_time=0;
+      trigger.corrective_pivot_price=0.0;
+      trigger.reason="Bearish wick-only sweep; waiting for a new LH";
+      return false;
+   }
+
+   // Direct method: only a close beyond a confirmed, unconsumed pivot.
+   if(direction==1 && closed_bar.close>pivot.price+buffer)
+   {
+      trigger.state=V28_M5_SIGNAL_CONFIRMED;
+      trigger.signal_time=closed_bar.time;
+      trigger.signal_close=closed_bar.close;
+      trigger.reason="Bullish direct M5 close-break confirmed";
+      return true;
+   }
+   if(direction==-1 && closed_bar.close<pivot.price-buffer)
+   {
+      trigger.state=V28_M5_SIGNAL_CONFIRMED;
+      trigger.signal_time=closed_bar.time;
+      trigger.signal_close=closed_bar.close;
+      trigger.reason="Bearish direct M5 close-break confirmed";
+      return true;
+   }
+
+   trigger.reason="Waiting for M5 close beyond the latest confirmed pivot";
+   return false;
+}
+
+// Structural stop: latest relevant confirmed 3/3 swing +/- 0.20 ATR.
+// The caller freezes the returned value at signal confirmation.
+bool V28_BuildStructuralStop(const string symbol,
+                             const int direction,
+                             const datetime signal_time,
+                             const int pivot_size,
+                             const int lookback,
+                             const double atr_m5,
+                             const double atr_margin,
+                             double &stop_loss)
+{
+   stop_loss=0.0;
+   if(symbol=="" || (direction!=1 && direction!=-1) ||
+      signal_time<=0 || pivot_size<1 || atr_m5<=0.0 ||
+      atr_margin<0.0)
+      return false;
+
+   V28_SwingPoint swing;
+   if(!V28_M5_GetLatestPivot(symbol,(direction==-1),
+                             pivot_size,lookback,swing))
+      return false;
+
+   if(swing.confirmation_time>signal_time)
+      return false;
+
+   const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
+   const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+   if(tick_size<=0.0 || digits<0)
+      return false;
+
+   double raw_stop=(direction==1 ?
+      swing.price-atr_margin*atr_m5 :
+      swing.price+atr_margin*atr_m5);
+
+   // Round outward, never inward toward the market.
+   if(direction==1)
+      raw_stop=MathFloor(raw_stop/tick_size)*tick_size;
+   else
+      raw_stop=MathCeil(raw_stop/tick_size)*tick_size;
+
+   stop_loss=NormalizeDouble(raw_stop,digits);
+   return (stop_loss>0.0);
+}
+
+#endif // V28_EA_M5_TRIGGER_ENGINE_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_RiskManagement.mqh                                            |
+//| v28: position sizing, aggregate risk and broker-entry guards     |
+//| Inputs are explicit; this module never sends an order.           |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_RISK_MANAGEMENT_MQH
+#define V28_EA_RISK_MANAGEMENT_MQH
+
+struct V28_RiskDecision
+{
+   bool allowed;
+   double equity;
+   double trade_risk_budget;
+   double aggregate_risk_before;
+   double aggregate_risk_after;
+   double risk_per_lot;
+   double volume;
+   double estimated_risk_money;
+   double required_margin;
+   string reason;
+};
+
+//+------------------------------------------------------------------+
+//| Count only positions owned by this EA across all symbols.        |
+//+------------------------------------------------------------------+
+bool V28_CountOwnedPositions(const ulong magic_number,
+                             int &count_out)
+{
+   count_out=0;
+   if(magic_number==0) return false;
+
+   const int total=PositionsTotal();
+   for(int i=0;i<total;i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0) return false;
+      if((ulong)PositionGetInteger(POSITION_MAGIC)==magic_number)
+         count_out++;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Validate fresh quotes, symbol trade mode and spread.             |
+//+------------------------------------------------------------------+
+bool V28_CheckMarketConditions(const string symbol,
+                               const ENUM_ORDER_TYPE order_type,
+                               const double max_spread_points,
+                               const int max_quote_age_seconds,
+                               string &reason)
+{
+   reason="";
+   if(symbol=="" || max_spread_points<=0.0 ||
+      max_quote_age_seconds<=0)
+   {
+      reason="Invalid market-condition parameters";
+      return false;
+   }
+
+   if(!SymbolSelect(symbol,true))
+   {
+      reason="SymbolSelect failed";
+      return false;
+   }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 ||
+      tick.ask<=0.0 || tick.ask<tick.bid || tick.time<=0)
+   {
+      reason="Quote is missing or invalid";
+      return false;
+   }
+
+   const datetime now=TimeCurrent();
+   if(now<=0 || now-(datetime)tick.time>max_quote_age_seconds)
+   {
+      reason="Quote is stale";
+      return false;
+   }
+
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   if(point<=0.0)
+   {
+      reason="Symbol point size unavailable";
+      return false;
+   }
+
+   const double spread_points=(tick.ask-tick.bid)/point;
+   if(spread_points>max_spread_points)
+   {
+      reason=StringFormat("Spread too high: %.1f points",spread_points);
+      return false;
+   }
+
+   const ENUM_SYMBOL_TRADE_MODE trade_mode=(ENUM_SYMBOL_TRADE_MODE)
+      SymbolInfoInteger(symbol,SYMBOL_TRADE_MODE);
+   if(trade_mode==SYMBOL_TRADE_MODE_DISABLED ||
+      trade_mode==SYMBOL_TRADE_MODE_CLOSEONLY)
+   {
+      reason="Symbol does not allow new positions";
+      return false;
+   }
+
+   if(order_type==ORDER_TYPE_BUY && trade_mode==SYMBOL_TRADE_MODE_SHORTONLY)
+   {
+      reason="Symbol is short-only";
+      return false;
+   }
+   if(order_type==ORDER_TYPE_SELL && trade_mode==SYMBOL_TRADE_MODE_LONGONLY)
+   {
+      reason="Symbol is long-only";
+      return false;
+   }
+
+   reason="Market conditions acceptable";
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Structural SL must respect the broker's minimum stop distance.   |
+//+------------------------------------------------------------------+
+bool V28_CheckBrokerStopDistance(const string symbol,
+                                 const ENUM_ORDER_TYPE order_type,
+                                 const double stop_loss,
+                                 string &reason)
+{
+   reason="";
+   if(stop_loss<=0.0)
+   {
+      reason="Stop loss is missing";
+      return false;
+   }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
+   {
+      reason="No valid quote for stop-distance check";
+      return false;
+   }
+
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   const long stops_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
+   const long freeze_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_FREEZE_LEVEL);
+   if(point<=0.0 || stops_level<0 || freeze_level<0)
+   {
+      reason="Broker stop/freeze-level information unavailable";
+      return false;
+   }
+
+   // Use the stricter distance conservatively. This can reject some
+   // otherwise acceptable orders, but never relaxes broker protection.
+   const double min_distance=(double)MathMax(stops_level,freeze_level)*point;
+   if(order_type==ORDER_TYPE_BUY)
+   {
+      if(stop_loss>=tick.bid || tick.bid-stop_loss<min_distance)
+      {
+         reason="BUY structural SL violates broker stop distance";
+         return false;
+      }
+   }
+   else if(order_type==ORDER_TYPE_SELL)
+   {
+      if(stop_loss<=tick.ask || stop_loss-tick.ask<min_distance)
+      {
+         reason="SELL structural SL violates broker stop distance";
+         return false;
+      }
+   }
+   else
+   {
+      reason="Unsupported market order type";
+      return false;
+   }
+
+   reason="Broker stop distance acceptable";
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Size a position from equity risk and the exact proposed SL.      |
+//| Unknown existing risk or unreliable inventory blocks the trade. |
+//+------------------------------------------------------------------+
+bool V28_CalculateRiskVolume(const string symbol,
+                             const ENUM_ORDER_TYPE order_type,
+                             const double entry_price,
+                             const double stop_loss,
+                             const double risk_percent,
+                             const double aggregate_risk_before,
+                             const double aggregate_cap_percent,
+                             const bool inventory_reliable,
+                             const double max_margin_fraction,
+                             V28_RiskDecision &decision)
+{
+   decision.allowed=false;
+   decision.equity=AccountInfoDouble(ACCOUNT_EQUITY);
+   decision.trade_risk_budget=0.0;
+   decision.aggregate_risk_before=aggregate_risk_before;
+   decision.aggregate_risk_after=aggregate_risk_before;
+   decision.risk_per_lot=0.0;
+   decision.volume=0.0;
+   decision.estimated_risk_money=0.0;
+   decision.required_margin=0.0;
+   decision.reason="Risk sizing not completed";
+
+   if(!inventory_reliable)
+   {
+      decision.reason="EA position inventory is unreliable";
+      return false;
+   }
+
+   if(decision.equity<=0.0 || risk_percent<=0.0 ||
+      aggregate_cap_percent<=0.0 || aggregate_risk_before<0.0 ||
+      max_margin_fraction<=0.0 || max_margin_fraction>1.0 ||
+      entry_price<=0.0 || stop_loss<=0.0 ||
+      (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
+   {
+      decision.reason="Invalid risk inputs or account equity";
+      return false;
+   }
+
+   decision.trade_risk_budget=decision.equity*risk_percent/100.0;
+   const double aggregate_cap=decision.equity*aggregate_cap_percent/100.0;
+   const double remaining_aggregate=aggregate_cap-aggregate_risk_before;
+   if(remaining_aggregate<=0.0)
+   {
+      decision.reason="Aggregate EA risk cap already reached";
+      return false;
+   }
+
+   double one_lot_result=0.0;
+   if(!OrderCalcProfit(order_type,symbol,1.0,entry_price,stop_loss,
+                       one_lot_result))
+   {
+      decision.reason="OrderCalcProfit failed for one lot";
+      return false;
+   }
+
+   const double one_lot_loss=MathMax(0.0,-one_lot_result);
+   if(one_lot_loss<=0.0)
+   {
+      decision.reason="SL does not represent a positive loss";
+      return false;
+   }
+
+   decision.risk_per_lot=one_lot_loss;
+   const double permitted_risk=MathMin(
+      decision.trade_risk_budget,remaining_aggregate);
+   double raw_volume=permitted_risk/one_lot_loss;
+
+   const double min_volume=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MIN);
+   const double max_volume=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MAX);
+   const double volume_step=SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP);
+   if(min_volume<=0.0 || max_volume<min_volume || volume_step<=0.0)
+   {
+      decision.reason="Broker volume constraints unavailable";
+      return false;
+   }
+
+   raw_volume=MathMin(raw_volume,max_volume);
+   double volume=MathFloor(raw_volume/volume_step+1e-10)*volume_step;
+
+   // Derive decimal precision from the broker's volume step.
+   int volume_digits=0;
+   double step_probe=volume_step;
+   while(volume_digits<8 &&
+         MathAbs(step_probe-MathRound(step_probe))>1e-8)
+   {
+      step_probe*=10.0;
+      volume_digits++;
+   }
+   volume=NormalizeDouble(volume,volume_digits);
+
+   if(volume<min_volume)
+   {
+      decision.reason="Minimum broker volume exceeds allowed risk";
+      return false;
+   }
+
+   double final_profit=0.0;
+   if(!OrderCalcProfit(order_type,symbol,volume,entry_price,stop_loss,
+                       final_profit))
+   {
+      decision.reason="OrderCalcProfit failed for final volume";
+      return false;
+   }
+
+   const double final_risk=MathMax(0.0,-final_profit);
+   if(final_risk<=0.0 || final_risk>permitted_risk+0.01)
+   {
+      decision.reason="Rounded volume exceeds permitted risk";
+      return false;
+   }
+
+   double margin=0.0;
+   if(!OrderCalcMargin(order_type,symbol,volume,entry_price,margin) ||
+      margin<=0.0)
+   {
+      decision.reason="OrderCalcMargin failed";
+      return false;
+   }
+
+   const double free_margin=AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   if(free_margin<=0.0 || margin>free_margin*max_margin_fraction)
+   {
+      decision.reason="Required margin exceeds configured free-margin limit";
+      return false;
+   }
+
+   decision.volume=volume;
+   decision.estimated_risk_money=final_risk;
+   decision.aggregate_risk_after=aggregate_risk_before+final_risk;
+   decision.required_margin=margin;
+   decision.allowed=true;
+   decision.reason="Risk and margin checks passed";
+   return true;
+}
+
+#endif // V28_EA_RISK_MANAGEMENT_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_AccountGuard.mqh                                              |
+//| v28: account identity, Magic Number and hedge/netting safeguards |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_ACCOUNT_GUARD_MQH
+#define V28_EA_ACCOUNT_GUARD_MQH
+
+struct V28_AccountIdentity
+{
+   long login;
+   string server;
+   string currency;
+   ENUM_ACCOUNT_MARGIN_MODE margin_mode;
+   bool hedging;
+   bool reliable;
+   string reason;
+};
+
+// Capture the account identity expected by this EA instance.
+bool V28_ReadAccountIdentity(V28_AccountIdentity &identity)
+{
+   identity.login=AccountInfoInteger(ACCOUNT_LOGIN);
+   identity.server=AccountInfoString(ACCOUNT_SERVER);
+   identity.currency=AccountInfoString(ACCOUNT_CURRENCY);
+   identity.margin_mode=(ENUM_ACCOUNT_MARGIN_MODE)
+      AccountInfoInteger(ACCOUNT_MARGIN_MODE);
+   identity.hedging=(identity.margin_mode==ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
+   identity.reliable=(identity.login>0 && identity.server!="" &&
+                      identity.currency!="");
+   identity.reason=(identity.reliable ?
+      "Account identity read successfully" :
+      "Account identity unavailable");
+   return identity.reliable;
+}
+
+// Check the permanent Magic Number against active account history.
+// Any prior use is treated as a possible collision and blocks trading
+// until the owner has explicitly reviewed it.
+bool V28_CheckMagicNumberAvailable(const ulong magic_number,
+                                   string &reason)
+{
+   reason="";
+   if(magic_number==0)
+   {
+      reason="Magic Number cannot be zero";
+      return false;
+   }
+
+   const long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login<=0)
+   {
+      reason="Account login unavailable for Magic Number validation";
+      return false;
+   }
+   const string approval_key=StringFormat(
+      "V29.MAGIC.OK.%I64d.%I64u",login,magic_number);
+   if(GlobalVariableCheck(approval_key))
+   {
+      if(GlobalVariableGet(approval_key)==1.0)
+      {
+         reason="Magic Number was previously checked and approved on this terminal";
+         return true;
+      }
+      reason="Magic Number approval record is invalid";
+      return false;
+   }
+
+   const datetime now=TimeCurrent();
+   if(now<=0 || !HistorySelect(0,now))
+   {
+      reason="Cannot inspect account history for Magic Number collision";
+      return false;
+   }
+
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0)
+      {
+         reason="History deal unreadable during Magic Number check";
+         return false;
+      }
+      if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==magic_number)
+      {
+         reason=StringFormat(
+            "Potential Magic Number collision found in deal %I64u",deal);
+         return false;
+      }
+   }
+
+   for(int i=0;i<OrdersTotal();i++)
+   {
+      const ulong order=OrderGetTicket(i);
+      if(order==0)
+      {
+         reason="Active order unreadable during Magic Number check";
+         return false;
+      }
+      if((ulong)OrderGetInteger(ORDER_MAGIC)==magic_number)
+      {
+         reason=StringFormat(
+            "Potential Magic Number collision found in active order %I64u",
+            order);
+         return false;
+      }
+   }
+
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+      {
+         reason="Position unreadable during Magic Number check";
+         return false;
+      }
+      if((ulong)PositionGetInteger(POSITION_MAGIC)==magic_number)
+      {
+         reason=StringFormat(
+            "Potential Magic Number collision found in position %I64u",
+            ticket);
+         return false;
+      }
+   }
+
+   // Persist the initial clean check so the EA can restart after its
+   // own first trades without mistaking its historical deals for a
+   // collision. The key is scoped to account login + Magic Number.
+   if(GlobalVariableSet(approval_key,1.0)==0)
+   {
+      reason="Could not persist Magic Number approval";
+      return false;
+   }
+   GlobalVariableFlush();
+   reason="No prior or active use found; Magic Number approved on this terminal";
+   return true;
+}
+
+// Netting accounts can merge manual/other-EA trades into the same
+// symbol position. Until fully tested, any existing position or order
+// on that symbol blocks a new EA entry in netting mode.
+bool V28_CheckAccountModeForEntry(const V28_AccountIdentity &identity,
+                                  const string symbol,
+                                  const int direction,
+                                  string &reason)
+{
+   reason="";
+   if(!identity.reliable || symbol=="" ||
+      (direction!=1 && direction!=-1))
+   {
+      reason="Invalid account-mode check inputs";
+      return false;
+   }
+
+   if(identity.hedging)
+   {
+      reason="Hedging account: independent positions are supported";
+      return true;
+   }
+
+   if(identity.margin_mode!=ACCOUNT_MARGIN_MODE_RETAIL_NETTING &&
+      identity.margin_mode!=ACCOUNT_MARGIN_MODE_EXCHANGE)
+   {
+      reason="Unknown account margin mode; block new entries";
+      return false;
+   }
+
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+      {
+         reason="Cannot read positions on netting account";
+         return false;
+      }
+      if(PositionGetString(POSITION_SYMBOL)==symbol)
+      {
+         reason="Netting mode: existing position on symbol blocks new entry";
+         return false;
+      }
+   }
+
+   for(int i=0;i<OrdersTotal();i++)
+   {
+      const ulong ticket=OrderGetTicket(i);
+      if(ticket==0)
+      {
+         reason="Cannot read active orders on netting account";
+         return false;
+      }
+      if(OrderGetString(ORDER_SYMBOL)==symbol)
+      {
+         reason="Netting mode: active order on symbol blocks new entry";
+         return false;
+      }
+   }
+
+   reason="Netting account clear for this symbol";
+   return true;
+}
+
+#endif // V28_EA_ACCOUNT_GUARD_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_NewsFilter.mqh                                                |
+//| v28: MT5 economic-calendar filter for EUR and USD events         |
+//| This module blocks entries; it never closes existing positions.  |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_NEWS_FILTER_MQH
+#define V28_EA_NEWS_FILTER_MQH
+
+enum V28_NewsMode
+{
+   V28_NEWS_NORMAL=0,
+   V28_NEWS_MODE_NEWS=1,
+   V28_NEWS_DANGER=2
+};
+
+struct V28_NewsDecision
+{
+   V28_NewsMode mode;
+   bool calendar_reliable;
+   bool allow_new_entry;
+   datetime next_event_time;
+   string next_event_name;
+   string reason;
+};
+
+//+------------------------------------------------------------------+
+//| Read high and medium importance events for the EURUSD currencies|
+//| Calendar timestamps use trade-server time.                       |
+//+------------------------------------------------------------------+
+bool V28_GetNewsDecision(const int lead_minutes,
+                         const int post_minutes,
+                         V28_NewsDecision &decision)
+{
+   decision.mode=V28_NEWS_NORMAL;
+   decision.calendar_reliable=false;
+   decision.allow_new_entry=false;
+   decision.next_event_time=0;
+   decision.next_event_name="";
+   decision.reason="Calendar not checked";
+
+   if(lead_minutes<0 || post_minutes<0)
+   {
+      decision.mode=V28_NEWS_DANGER;
+      decision.reason="Invalid news-window configuration";
+      return false;
+   }
+
+   const datetime now=TimeTradeServer();
+   if(now<=0)
+   {
+      decision.mode=V28_NEWS_DANGER;
+      decision.reason="Trade-server time unavailable";
+      return false;
+   }
+
+   MqlCalendarValue values[];
+   // Include events approaching within the lead window and events that
+   // occurred within the post-event protection window.
+   const datetime from_time=now-post_minutes*60;
+   const datetime to_time=now+lead_minutes*60;
+
+   ResetLastError();
+   const int count=CalendarValueHistory(values,from_time,to_time,NULL,"EUR");
+   if(count<0)
+   {
+      decision.mode=V28_NEWS_DANGER;
+      decision.reason=StringFormat(
+         "EUR calendar query failed; block entries (error %d)",GetLastError());
+      return false;
+   }
+
+   MqlCalendarValue usd_values[];
+   ResetLastError();
+   const int usd_count=CalendarValueHistory(
+      usd_values,from_time,to_time,NULL,"USD");
+   if(usd_count<0)
+   {
+      decision.mode=V28_NEWS_DANGER;
+      decision.reason=StringFormat(
+         "USD calendar query failed; block entries (error %d)",GetLastError());
+      return false;
+   }
+
+   decision.calendar_reliable=true;
+   decision.allow_new_entry=true;
+
+   for(int pass=0;pass<2;pass++)
+   {
+      const int total=(pass==0 ? count : usd_count);
+      for(int i=0;i<total;i++)
+      {
+         ulong event_id=0;
+         datetime event_time=0;
+         if(pass==0)
+         {
+            event_id=values[i].event_id;
+            event_time=values[i].time;
+         }
+         else
+         {
+            event_id=usd_values[i].event_id;
+            event_time=usd_values[i].time;
+         }
+
+         MqlCalendarEvent event;
+         if(!CalendarEventById(event_id,event))
+         {
+            decision.mode=V28_NEWS_DANGER;
+            decision.allow_new_entry=false;
+            decision.reason="Calendar event details unavailable; block entries";
+            decision.calendar_reliable=false;
+            return false;
+         }
+
+         if(event.importance==CALENDAR_IMPORTANCE_LOW)
+            continue;
+
+         
+         if(event_time<=0) continue;
+
+         if(decision.next_event_time==0 ||
+            MathAbs((double)(event_time-now))<
+            MathAbs((double)(decision.next_event_time-now)))
+         {
+            decision.next_event_time=event_time;
+            decision.next_event_name=event.name;
+         }
+
+         if(event.importance==CALENDAR_IMPORTANCE_HIGH)
+         {
+            decision.mode=V28_NEWS_MODE_NEWS;
+            decision.allow_new_entry=false;
+            decision.reason="High-impact EUR/USD event window";
+         }
+         else if(event.importance==CALENDAR_IMPORTANCE_MODERATE &&
+                 decision.mode!=V28_NEWS_DANGER)
+         {
+            decision.mode=V28_NEWS_DANGER;
+            decision.allow_new_entry=false;
+            decision.reason="Medium-impact EUR/USD event: danger mode";
+         }
+      }
+   }
+
+   if(decision.mode==V28_NEWS_NORMAL)
+   {
+      decision.allow_new_entry=true;
+      decision.reason="No high- or medium-impact EUR/USD event in configured window";
+   }
+
+   return true;
+}
+
+#endif // V28_EA_NEWS_FILTER_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_OptionalFVG.mqh                                               |
+//| v28: optional fair-value-gap confluence; structure remains base  |
+//| No order block logic is included or required.                    |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_OPTIONAL_FVG_MQH
+#define V28_EA_OPTIONAL_FVG_MQH
+struct V28_FVGZone
+{
+   bool found;
+   int direction;
+   ENUM_TIMEFRAMES timeframe;
+   datetime formation_time;
+   double lower_price;
+   double upper_price;
+   double size_points;
+   bool unmitigated;
+};
+
+// Find the latest unmitigated 3-candle FVG in the requested direction.
+// All three candles must be closed. A later touch of the far boundary
+// marks the gap mitigated for this simple baseline definition.
+bool V28_FindLatestFVG(const string symbol,
+                       const ENUM_TIMEFRAMES timeframe,
+                       const int direction,
+                       const int lookback,
+                       const double minimum_gap_atr,
+                       const int atr_period,
+                       V28_FVGZone &zone)
+{
+   zone.found=false;
+   zone.direction=direction;
+   zone.timeframe=timeframe;
+   zone.formation_time=0;
+   zone.lower_price=0.0;
+   zone.upper_price=0.0;
+   zone.size_points=0.0;
+   zone.unmitigated=false;
+
+   if(symbol=="" || (direction!=1 && direction!=-1) ||
+      lookback<10 || minimum_gap_atr<0.0 || atr_period<2)
+      return false;
+
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
+      return false;
+
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   if(point<=0.0) return false;
+
+   const int atr_handle=iATR(symbol,timeframe,atr_period);
+   if(atr_handle==INVALID_HANDLE) return false;
+   double atr[];
+   ArraySetAsSeries(atr,true);
+   const int atr_copied=CopyBuffer(atr_handle,0,1,1,atr);
+   IndicatorRelease(atr_handle);
+   if(atr_copied!=1 || atr[0]<=0.0) return false;
+
+   // shift 1 is the newest closed candle; shift+2 is the oldest
+   // candle in the three-candle pattern.
+   for(int shift=1;shift<=ArraySize(rates)-3;shift++)
+   {
+      double lower=0.0;
+      double upper=0.0;
+      bool matches=false;
+
+      if(direction==1 && rates[shift].low>rates[shift+2].high)
+      {
+         lower=rates[shift+2].high;
+         upper=rates[shift].low;
+         matches=true;
+      }
+      else if(direction==-1 && rates[shift].high<rates[shift+2].low)
+      {
+         lower=rates[shift].high;
+         upper=rates[shift+2].low;
+         matches=true;
+      }
+
+      if(!matches || upper<=lower ||
+         upper-lower<minimum_gap_atr*atr[0])
+         continue;
+
+      bool mitigated=false;
+      for(int newer=1;newer<shift;newer++)
+      {
+         if(direction==1 && rates[newer].low<=lower)
+         {
+            mitigated=true;
+            break;
+         }
+         if(direction==-1 && rates[newer].high>=upper)
+         {
+            mitigated=true;
+            break;
+         }
+      }
+      if(mitigated) continue;
+
+      zone.found=true;
+      zone.formation_time=rates[shift].time;
+      zone.lower_price=lower;
+      zone.upper_price=upper;
+      zone.size_points=(upper-lower)/point;
+      zone.unmitigated=true;
+      return true;
+   }
+   return false;
+}
+
+// Disabled by default: the strategy can run on structure alone.
+// When enabled, the signal must have a directional unmitigated FVG.
+bool V28_PassOptionalFVG(const bool enabled,
+                         const string symbol,
+                         const ENUM_TIMEFRAMES timeframe,
+                         const int direction,
+                         const int lookback,
+                         const double minimum_gap_atr,
+                         const int atr_period,
+                         V28_FVGZone &zone)
+{
+   if(!enabled)
+   {
+      zone.found=false;
+      zone.unmitigated=false;
+      return true;
+   }
+
+   return V28_FindLatestFVG(symbol,timeframe,direction,lookback,
+                            minimum_gap_atr,atr_period,zone);
+}
+
+#endif // V28_EA_OPTIONAL_FVG_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_SignalQueue.mqh                                               |
+//| v28: deterministic sequential priority for confirmed candidates  |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_SIGNAL_QUEUE_MQH
+#define V28_EA_SIGNAL_QUEUE_MQH
+
+enum V28_CandidateStatus
+{
+   V28_CANDIDATE_NEW=0,
+   V28_CANDIDATE_PROCESSING=1,
+   V28_CANDIDATE_EXECUTED=2,
+   V28_CANDIDATE_REJECTED=3,
+   V28_CANDIDATE_STALE=4
+};
+
+struct V28_SignalCandidate
+{
+   string symbol;
+   int direction;
+   ulong setup_id;
+   datetime confirmation_time;
+   datetime expiry_time;
+   V28_CandidateStatus status;
+   string rejection_reason;
+};
+
+//+------------------------------------------------------------------+
+//| Priority: oldest confirmation, then symbol A-Z, then setup ID.  |
+//+------------------------------------------------------------------+
+bool V28_CandidateComesBefore(const V28_SignalCandidate &a,
+                              const V28_SignalCandidate &b)
+{
+   if(a.confirmation_time!=b.confirmation_time)
+      return (a.confirmation_time<b.confirmation_time);
+
+   if(a.symbol!=b.symbol)
+      return (StringCompare(a.symbol,b.symbol,false)<0);
+
+   return (a.setup_id<b.setup_id);
+}
+
+//+------------------------------------------------------------------+
+//| Stable insertion sort. No simultaneous order sends are allowed. |
+//+------------------------------------------------------------------+
+void V28_SortSignalCandidates(V28_SignalCandidate &candidates[])
+{
+   const int total=ArraySize(candidates);
+   for(int i=1;i<total;i++)
+   {
+      V28_SignalCandidate key=candidates[i];
+      int j=i-1;
+      while(j>=0 && V28_CandidateComesBefore(key,candidates[j]))
+      {
+         candidates[j+1]=candidates[j];
+         j--;
+      }
+      candidates[j+1]=key;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Remove expired or malformed candidates before processing.       |
+//+------------------------------------------------------------------+
+void V28_MarkInvalidCandidates(V28_SignalCandidate &candidates[],
+                               const datetime now)
+{
+   for(int i=0;i<ArraySize(candidates);i++)
+   {
+      if(candidates[i].status!=V28_CANDIDATE_NEW)
+         continue;
+
+      if(candidates[i].symbol=="" || candidates[i].setup_id==0 ||
+         (candidates[i].direction!=1 && candidates[i].direction!=-1) ||
+         candidates[i].confirmation_time<=0 ||
+         candidates[i].expiry_time<=candidates[i].confirmation_time)
+      {
+         candidates[i].status=V28_CANDIDATE_REJECTED;
+         candidates[i].rejection_reason="Malformed signal candidate";
+         continue;
+      }
+
+      if(now<=0 || now>candidates[i].expiry_time)
+      {
+         candidates[i].status=V28_CANDIDATE_STALE;
+         candidates[i].rejection_reason="Signal expired before processing";
+      }
+   }
+}
+
+#endif // V28_EA_SIGNAL_QUEUE_MQH
+
+
+//+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
+//| EA_TradeExecution.mqh                                            |
+//| v28: guarded market execution and missing-SL emergency handling  |
+//| Depends on EA_TradeReconciliation.mqh and EA_RiskManagement.mqh. |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_TRADE_EXECUTION_MQH
+#define V28_EA_TRADE_EXECUTION_MQH
+
+
+
+struct V28_TradeExecutionResult
+{
+   bool request_checked;
+   bool request_sent;
+   bool execution_reliable;
+   bool protection_confirmed;
+   bool emergency_close_confirmed;
+   bool block_new_entries;
+   uint retcode;
+   ulong order_ticket;
+   ulong deal_ticket;
+   ulong position_ticket;
+   double filled_volume;
+   double average_fill_price;
+   string reason;
+};
+
+// Select a filling policy supported by this symbol.
+bool V28_SelectFillingPolicy(const string symbol,
+                             ENUM_ORDER_TYPE_FILLING &filling)
+{
+   const long flags=SymbolInfoInteger(symbol,SYMBOL_FILLING_MODE);
+   if((flags & SYMBOL_FILLING_FOK)==SYMBOL_FILLING_FOK)
+   {
+      filling=ORDER_FILLING_FOK;
+      return true;
+   }
+   if((flags & SYMBOL_FILLING_IOC)==SYMBOL_FILLING_IOC)
+   {
+      filling=ORDER_FILLING_IOC;
+      return true;
+   }
+
+   const ENUM_SYMBOL_TRADE_EXECUTION execution=
+      (ENUM_SYMBOL_TRADE_EXECUTION)SymbolInfoInteger(
+         symbol,SYMBOL_TRADE_EXEMODE);
+   if(execution!=SYMBOL_TRADE_EXECUTION_MARKET)
+   {
+      filling=ORDER_FILLING_RETURN;
+      return true;
+   }
+   return false;
+}
+
+// Try to attach the intended server-side SL. If that fails, submit a
+// full close and verify the position is actually gone.
+bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
+                                 const string symbol,
+                                 const ulong magic_number,
+                                 const double intended_sl,
+                                 const int deviation_points,
+                                 V28_TradeExecutionResult &outcome)
+{
+   outcome.protection_confirmed=false;
+   outcome.emergency_close_confirmed=false;
+
+   if(position_ticket==0 || !PositionSelectByTicket(position_ticket))
+   {
+      outcome.reason="Filled position cannot be selected; execution state uncertain";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   const ENUM_POSITION_TYPE position_type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const double current_tp=PositionGetDouble(POSITION_TP);
+   double observed_sl=0.0;
+
+   if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+                                  observed_sl))
+   {
+      outcome.protection_confirmed=true;
+      outcome.reason="Server-side SL verified on live position";
+      return true;
+   }
+
+   const ENUM_ORDER_TYPE side=(position_type==POSITION_TYPE_BUY ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   string stop_reason;
+   if(!V28_CheckBrokerStopDistance(symbol,side,intended_sl,stop_reason))
+   {
+      outcome.reason="Cannot safely attach structural SL: "+stop_reason;
+   }
+   else
+   {
+      MqlTradeRequest modify_request;
+      MqlTradeResult modify_result;
+      ZeroMemory(modify_request);
+      ZeroMemory(modify_result);
+
+      modify_request.action=TRADE_ACTION_SLTP;
+      modify_request.position=position_ticket;
+      modify_request.symbol=symbol;
+      modify_request.magic=magic_number;
+      modify_request.sl=intended_sl;
+      modify_request.tp=current_tp;
+
+      ResetLastError();
+      if(OrderSend(modify_request,modify_result) &&
+         (modify_result.retcode==TRADE_RETCODE_DONE ||
+          modify_result.retcode==TRADE_RETCODE_NO_CHANGES))
+      {
+         if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+                                        observed_sl))
+         {
+            outcome.protection_confirmed=true;
+            outcome.reason="Missing SL repaired and verified on server";
+            return true;
+         }
+      }
+      outcome.reason=StringFormat(
+         "SL repair failed or unverified; retcode=%u error=%d",
+         modify_result.retcode,GetLastError());
+   }
+
+   // Emergency close: never leave an unprotected position intentionally.
+   if(!PositionSelectByTicket(position_ticket))
+   {
+      outcome.emergency_close_confirmed=true;
+      outcome.block_new_entries=false;
+      outcome.reason="Position no longer exists after protection attempt";
+      return true;
+   }
+
+   const double volume=PositionGetDouble(POSITION_VOLUME);
+   const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   MqlTick tick;
+   ENUM_ORDER_TYPE_FILLING filling;
+   if(volume<=0.0 || !SymbolInfoTick(symbol,tick) ||
+      tick.bid<=0.0 || tick.ask<=0.0 ||
+      !V28_SelectFillingPolicy(symbol,filling))
+   {
+      outcome.reason+="; emergency close prerequisites unavailable";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   MqlTradeRequest close_request;
+   MqlTradeResult close_result;
+   ZeroMemory(close_request);
+   ZeroMemory(close_result);
+
+   close_request.action=TRADE_ACTION_DEAL;
+   close_request.position=position_ticket;
+   close_request.symbol=symbol;
+   close_request.magic=magic_number;
+   close_request.volume=volume;
+   close_request.type=(live_type==POSITION_TYPE_BUY ?
+      ORDER_TYPE_SELL : ORDER_TYPE_BUY);
+   close_request.price=(live_type==POSITION_TYPE_BUY ?
+      tick.bid : tick.ask);
+   close_request.deviation=(ulong)MathMax(0,deviation_points);
+   close_request.type_filling=filling;
+   close_request.type_time=ORDER_TIME_GTC;
+   close_request.comment="V29 emergency close";
+
+   ResetLastError();
+   const bool close_sent=OrderSend(close_request,close_result);
+   outcome.retcode=close_result.retcode;
+
+   // Re-read actual account state. A successful send is not enough.
+   if(!PositionSelectByTicket(position_ticket))
+   {
+      outcome.emergency_close_confirmed=true;
+      outcome.block_new_entries=false;
+      outcome.reason="Unprotected position emergency-closed and absence verified";
+      return true;
+   }
+
+   double remaining_sl=0.0;
+   if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+                                  remaining_sl))
+   {
+      outcome.protection_confirmed=true;
+      outcome.reason="Emergency close was incomplete, but remaining position is protected";
+      return true;
+   }
+
+   outcome.block_new_entries=true;
+   outcome.reason=StringFormat(
+      "CRITICAL: position remains without verified SL; close_sent=%s retcode=%u error=%d. "
+      "New entries must remain blocked.",
+      (close_sent ? "true" : "false"),close_result.retcode,GetLastError());
+   Print(outcome.reason);
+   return false;
+}
+
+// Send a market order only after all upstream checks and while the
+// caller owns the shared entry lock. This function never releases it.
+// Close a position by ticket and verify that the server removed it.
+// Used only when the actual fill exceeds the pre-authorized risk budget.
+bool V28_ForceClosePosition(const ulong position_ticket,
+                            const string symbol,
+                            const ulong magic_number,
+                            const int deviation_points,
+                            string &reason)
+{
+   reason="";
+   if(position_ticket==0 || !PositionSelectByTicket(position_ticket) ||
+      PositionGetString(POSITION_SYMBOL)!=symbol ||
+      (ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+   {
+      reason="Position identity unavailable for emergency risk close";
+      return false;
+   }
+
+   const double volume=PositionGetDouble(POSITION_VOLUME);
+   const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   MqlTick tick;
+   ENUM_ORDER_TYPE_FILLING filling;
+   if(volume<=0.0 || !SymbolInfoTick(symbol,tick) ||
+      tick.bid<=0.0 || tick.ask<=0.0 ||
+      !V28_SelectFillingPolicy(symbol,filling))
+   {
+      reason="Emergency risk close prerequisites unavailable";
+      return false;
+   }
+
+   MqlTradeRequest request;
+   MqlTradeResult result;
+   ZeroMemory(request);
+   ZeroMemory(result);
+   request.action=TRADE_ACTION_DEAL;
+   request.position=position_ticket;
+   request.symbol=symbol;
+   request.magic=magic_number;
+   request.volume=volume;
+   request.type=(type==POSITION_TYPE_BUY ? ORDER_TYPE_SELL : ORDER_TYPE_BUY);
+   request.price=(type==POSITION_TYPE_BUY ? tick.bid : tick.ask);
+   request.deviation=(ulong)MathMax(0,deviation_points);
+   request.type_filling=filling;
+   request.type_time=ORDER_TIME_GTC;
+   request.comment="V29 risk-overrun close";
+
+   ResetLastError();
+   const bool sent=OrderSend(request,result);
+   if(!PositionSelectByTicket(position_ticket))
+   {
+      reason="Risk-overrun position closed; absence verified";
+      return true;
+   }
+
+   reason=StringFormat(
+      "Risk-overrun emergency close not confirmed; sent=%s retcode=%u error=%d",
+      (sent ? "true" : "false"),result.retcode,GetLastError());
+   return false;
+}
+
+bool V28_SendProtectedMarketOrder(const string symbol,
+                                  const ENUM_ORDER_TYPE order_type,
+                                  const double volume,
+                                  const double stop_loss,
+                                  const double take_profit,
+                                  const double worst_fill_price,
+                                  const double max_risk_money,
+                                  const ulong magic_number,
+                                  const int deviation_points,
+                                  const ulong setup_id,
+                                  V28_TradeExecutionResult &outcome)
+{
+   outcome.request_checked=false;
+   outcome.request_sent=false;
+   outcome.execution_reliable=false;
+   outcome.protection_confirmed=false;
+   outcome.emergency_close_confirmed=false;
+   outcome.block_new_entries=false;
+   outcome.retcode=0;
+   outcome.order_ticket=0;
+   outcome.deal_ticket=0;
+   outcome.position_ticket=0;
+   outcome.filled_volume=0.0;
+   outcome.average_fill_price=0.0;
+   outcome.reason="Execution not started";
+
+   if(symbol=="" || volume<=0.0 || stop_loss<=0.0 ||
+      magic_number==0 || setup_id==0 || max_risk_money<=0.0 ||
+      (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
+   {
+      outcome.reason="Invalid order parameters";
+      return false;
+   }
+
+   string stop_reason;
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
+   {
+      outcome.reason="No valid quote at order submission";
+      return false;
+   }
+
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   const double allowed_deviation=(double)MathMax(0,deviation_points);
+   if(point<=0.0 || worst_fill_price<=0.0 ||
+      (order_type==ORDER_TYPE_BUY &&
+       tick.ask+allowed_deviation*point>worst_fill_price+point*0.1) ||
+      (order_type==ORDER_TYPE_SELL &&
+       tick.bid-allowed_deviation*point<worst_fill_price-point*0.1))
+   {
+      outcome.reason="Quote moved beyond the risk-sized worst-fill price; no late entry";
+      return false;
+   }
+
+   ENUM_ORDER_TYPE_FILLING filling;
+   if(!V28_SelectFillingPolicy(symbol,filling))
+   {
+      outcome.reason="No supported filling policy for this symbol";
+      return false;
+   }
+
+   // Validate broker distance against the same fresh quote used to build
+   // the request, then OrderCheck and OrderSend use that unchanged price.
+   if(!V28_CheckBrokerStopDistance(symbol,order_type,stop_loss,stop_reason))
+   {
+      outcome.reason=stop_reason;
+      return false;
+   }
+
+   MqlTradeRequest request;
+   MqlTradeCheckResult check;
+   MqlTradeResult result;
+   ZeroMemory(request);
+   ZeroMemory(check);
+   ZeroMemory(result);
+
+   request.action=TRADE_ACTION_DEAL;
+   request.symbol=symbol;
+   request.magic=magic_number;
+   request.volume=volume;
+   request.type=order_type;
+   request.price=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   request.sl=stop_loss;
+   request.tp=take_profit;
+   request.deviation=(ulong)MathMax(0,deviation_points);
+   request.type_filling=filling;
+   request.type_time=ORDER_TIME_GTC;
+   request.comment=StringFormat("V29 S%I64u",setup_id);
+
+   ResetLastError();
+   if(!OrderCheck(request,check) ||
+      check.retcode!=TRADE_RETCODE_DONE)
+   {
+      outcome.reason=StringFormat(
+         "OrderCheck rejected request: retcode=%u comment=%s error=%d",
+         check.retcode,check.comment,GetLastError());
+      outcome.retcode=check.retcode;
+      return false;
+   }
+   outcome.request_checked=true;
+
+   // Keep the exact checked quote in the request. Refreshing it after
+   // OrderCheck would invalidate the check and reset the deviation anchor.
+   // From this point onward, a transport failure may leave the server
+   // outcome uncertain; keep the global entry gate closed until reconciled.
+   outcome.block_new_entries=true;
+   ResetLastError();
+   const bool sent=OrderSend(request,result);
+   outcome.request_sent=sent;
+   outcome.retcode=result.retcode;
+   outcome.order_ticket=result.order;
+   outcome.deal_ticket=result.deal;
+
+   if(!sent || (result.retcode!=TRADE_RETCODE_DONE &&
+                result.retcode!=TRADE_RETCODE_DONE_PARTIAL &&
+                result.retcode!=TRADE_RETCODE_PLACED))
+   {
+      // A clear server rejection is safe to retry only with a fresh
+      // signal. Timeout/connection failures remain uncertain.
+      if(sent && result.retcode!=TRADE_RETCODE_TIMEOUT &&
+         result.retcode!=TRADE_RETCODE_CONNECTION)
+         outcome.block_new_entries=false;
+      outcome.reason=StringFormat(
+         "OrderSend not accepted: retcode=%u comment=%s error=%d",
+         result.retcode,result.comment,GetLastError());
+      return false;
+   }
+
+   V28_ExecutionSnapshot execution;
+   if(!V28_ReconcileOrder(result.order,result.deal,symbol,
+                          magic_number,execution) ||
+      !execution.reliable)
+   {
+      outcome.reason="Execution reconciliation uncertain: "+execution.reason;
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   outcome.execution_reliable=true;
+   outcome.filled_volume=execution.filled_volume;
+   outcome.average_fill_price=execution.average_fill_price;
+
+   if(execution.state==V28_EXEC_REJECTED ||
+      execution.state==V28_EXEC_CANCELLED ||
+      execution.state==V28_EXEC_PENDING)
+   {
+      outcome.reason="No confirmed market fill: "+execution.reason;
+      outcome.block_new_entries=(execution.state==V28_EXEC_PENDING);
+      return false;
+   }
+
+   if(execution.state!=V28_EXEC_FILLED &&
+      execution.state!=V28_EXEC_PARTIAL)
+   {
+      outcome.reason="Unexpected execution state; entries blocked";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   if(!execution.position_found ||
+      !V28_FindPositionByIdentifier(execution.position_identifier,
+                                    outcome.position_ticket))
+   {
+      outcome.reason="Fill reported but live position cannot be reconciled";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   if(!V28_ProtectOrEmergencyClose(outcome.position_ticket,symbol,
+                                   magic_number,stop_loss,
+                                   deviation_points,outcome))
+   {
+      outcome.block_new_entries=true;
+      return false;
+   }
+
+   // Market/Exchange Execution may ignore request.price and deviation.
+   // Therefore verify the actual server fill against the risk budget after
+   // the position has a confirmed server-side SL.
+   if(!PositionSelectByTicket(outcome.position_ticket))
+   {
+      outcome.reason="Position disappeared before post-fill risk verification";
+      outcome.block_new_entries=true;
+      return false;
+   }
+   const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const ENUM_ORDER_TYPE live_order_type=(live_type==POSITION_TYPE_BUY ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   const double live_volume=PositionGetDouble(POSITION_VOLUME);
+   const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+   double live_pnl_at_sl=0.0;
+   if(live_volume<=0.0 || live_entry<=0.0 ||
+      !OrderCalcProfit(live_order_type,symbol,live_volume,
+                       live_entry,stop_loss,live_pnl_at_sl))
+   {
+      outcome.reason="Actual fill risk could not be calculated; entries blocked";
+      outcome.block_new_entries=true;
+      return false;
+   }
+   const double actual_risk=MathMax(0.0,-live_pnl_at_sl);
+   if(actual_risk>max_risk_money+0.01)
+   {
+      string close_reason;
+      const bool closed=V28_ForceClosePosition(
+         outcome.position_ticket,symbol,magic_number,
+         deviation_points,close_reason);
+      outcome.emergency_close_confirmed=closed;
+      outcome.block_new_entries=true;
+      outcome.reason=StringFormat(
+         "Actual fill risk %.2f exceeds approved budget %.2f. %s",
+         actual_risk,max_risk_money,close_reason);
+      return false;
+   }
+
+   outcome.reason=(execution.state==V28_EXEC_PARTIAL ?
+      "Partial fill reconciled; remaining position protection verified" :
+      "Full fill reconciled; server-side SL protection verified");
+   outcome.block_new_entries=false;
+   return true;
+}
+
+// Run on initialization, ticks and trade-transaction callbacks.
+// Any EA-owned live position without a valid server-side SL is closed.
+// Existing positions with valid SL continue to be managed normally.
+bool V28_SafetySweepUnprotectedPositions(const ulong magic_number,
+                                         const int deviation_points)
+{
+   if(magic_number==0) return false;
+   bool all_safe=true;
+
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+      {
+         all_safe=false;
+         continue;
+      }
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+         continue;
+
+      const string symbol=PositionGetString(POSITION_SYMBOL);
+      double observed_sl=0.0;
+      if(V28_CheckPositionProtection(ticket,symbol,magic_number,observed_sl))
+         continue;
+
+      V28_TradeExecutionResult emergency;
+      emergency.block_new_entries=true;
+      if(!V28_ProtectOrEmergencyClose(ticket,symbol,magic_number,0.0,
+                                      deviation_points,emergency))
+      {
+         all_safe=false;
+         PrintFormat("V29 SAFETY SWEEP FAILED | ticket=%I64u | %s",
+                     ticket,emergency.reason);
+      }
+      else
+      {
+         PrintFormat("V29 SAFETY SWEEP ACTION | ticket=%I64u | %s",
+                     ticket,emergency.reason);
+      }
+   }
+   return all_safe;
+}
+
+#endif // V28_EA_TRADE_EXECUTION_MQH
+
+
+//| EA_PositionManagement.mqh                                        |
+//| v28: TP selection, persistent initial R, break-even and trailing |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_POSITION_MANAGEMENT_MQH
+#define V28_EA_POSITION_MANAGEMENT_MQH
+
+enum V28_TPMode
+{
+   V28_TP_1R=1,
+   V28_TP_1_5R=2,
+   V28_TP_2R=3,
+   V28_TP_STRUCTURAL=4
+};
+
+struct V28_PositionPlan
+{
+   ulong position_identifier;
+   string symbol;
+   int direction;
+   double initial_entry;
+   double initial_sl;
+   double initial_tp;
+   double initial_volume;
+   double initial_risk_distance;
+   int tp_mode;
+   double be_trigger_r;
+   bool trailing_enabled;
+   double trailing_atr_multiple;
+   long revision;
+};
+
+// Compute target from initial risk or a confirmed opposite M30 swing.
+bool V28_ComputeTakeProfit(const string symbol,
+                           const int direction,
+                           const double entry,
+                           const double stop_loss,
+                           const V28_TPMode mode,
+                           const double structural_target,
+                           const double minimum_structural_distance_r,
+                           double &take_profit)
+{
+   take_profit=0.0;
+   if(symbol=="" || (direction!=1 && direction!=-1) ||
+      entry<=0.0 || stop_loss<=0.0 ||
+      minimum_structural_distance_r<0.0)
+      return false;
+
+   const double risk_distance=(direction==1 ?
+      entry-stop_loss : stop_loss-entry);
+   if(risk_distance<=0.0) return false;
+
+   double raw_target=0.0;
+   if(mode==V28_TP_1R)
+      raw_target=(direction==1 ? entry+risk_distance : entry-risk_distance);
+   else if(mode==V28_TP_1_5R)
+      raw_target=(direction==1 ? entry+1.5*risk_distance :
+                                 entry-1.5*risk_distance);
+   else if(mode==V28_TP_2R)
+      raw_target=(direction==1 ? entry+2.0*risk_distance :
+                                 entry-2.0*risk_distance);
+   else if(mode==V28_TP_STRUCTURAL)
+   {
+      if(structural_target<=0.0) return false;
+      const double target_distance=(direction==1 ?
+         structural_target-entry : entry-structural_target);
+      if(target_distance<=0.0 ||
+         target_distance<minimum_structural_distance_r*risk_distance)
+         return false;
+      raw_target=structural_target;
+   }
+   else return false;
+
+   const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
+   const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+   if(tick_size<=0.0 || digits<0) return false;
+
+   // Round outward from entry so the target is not made closer.
+   if(direction==1)
+      raw_target=MathCeil(raw_target/tick_size)*tick_size;
+   else
+      raw_target=MathFloor(raw_target/tick_size)*tick_size;
+
+   take_profit=NormalizeDouble(raw_target,digits);
+   return (direction==1 ? take_profit>entry : take_profit<entry);
+}
+
+string V28_PositionPlanKey(const ulong magic_number,
+                           const ulong position_identifier,
+                           const string field)
+{
+   return StringFormat("V29.PLAN.%I64u.%I64u.%s",
+                       magic_number,position_identifier,field);
+}
+
+// Persist the original risk reference. Do not derive R from a moved SL.
+bool V28_SavePositionPlan(const ulong magic_number,
+                          const V28_PositionPlan &plan)
+{
+   if(magic_number==0 || plan.position_identifier==0 ||
+      plan.symbol=="" || (plan.direction!=1 && plan.direction!=-1) ||
+      plan.initial_entry<=0.0 || plan.initial_sl<=0.0 ||
+      plan.initial_volume<=0.0 || plan.initial_risk_distance<=0.0 ||
+      plan.be_trigger_r<0.0 || plan.trailing_atr_multiple<0.0)
+      return false;
+
+   const string base=V28_PositionPlanKey(
+      magic_number,plan.position_identifier,"P");
+   const string revision_key=base+".rev";
+
+   if(GlobalVariableSet(revision_key,0.0)==0) return false;
+   if(GlobalVariableSet(base+".entry",plan.initial_entry)==0) return false;
+   if(GlobalVariableSet(base+".sl",plan.initial_sl)==0) return false;
+   if(GlobalVariableSet(base+".tp",plan.initial_tp)==0) return false;
+   if(GlobalVariableSet(base+".volume",plan.initial_volume)==0) return false;
+   if(GlobalVariableSet(base+".risk",plan.initial_risk_distance)==0) return false;
+   if(GlobalVariableSet(base+".dir",(double)plan.direction)==0) return false;
+   if(GlobalVariableSet(base+".mode",(double)plan.tp_mode)==0) return false;
+   if(GlobalVariableSet(base+".be",plan.be_trigger_r)==0) return false;
+   if(GlobalVariableSet(base+".trail",(plan.trailing_enabled ? 1.0 : 0.0))==0)
+      return false;
+   if(GlobalVariableSet(base+".atr",plan.trailing_atr_multiple)==0) return false;
+   if(GlobalVariableSet(revision_key,(double)TimeLocal())==0) return false;
+
+   GlobalVariableFlush();
+   return true;
+}
+
+bool V28_LoadPositionPlan(const ulong magic_number,
+                          const ulong position_identifier,
+                          const string symbol,
+                          V28_PositionPlan &plan)
+{
+   const string base=V28_PositionPlanKey(
+      magic_number,position_identifier,"P");
+   const string keys[11]=
+   {
+      base+".entry",base+".sl",base+".tp",base+".volume",
+      base+".risk",base+".dir",base+".mode",base+".be",
+      base+".trail",base+".atr",base+".rev"
+   };
+   for(int i=0;i<ArraySize(keys);i++)
+      if(!GlobalVariableCheck(keys[i])) return false;
+
+   plan.position_identifier=position_identifier;
+   plan.symbol=symbol;
+   plan.initial_entry=GlobalVariableGet(base+".entry");
+   plan.initial_sl=GlobalVariableGet(base+".sl");
+   plan.initial_tp=GlobalVariableGet(base+".tp");
+   plan.initial_volume=GlobalVariableGet(base+".volume");
+   plan.initial_risk_distance=GlobalVariableGet(base+".risk");
+   plan.direction=(int)GlobalVariableGet(base+".dir");
+   plan.tp_mode=(int)GlobalVariableGet(base+".mode");
+   plan.be_trigger_r=GlobalVariableGet(base+".be");
+   plan.trailing_enabled=(GlobalVariableGet(base+".trail")>0.5);
+   plan.trailing_atr_multiple=GlobalVariableGet(base+".atr");
+   plan.revision=(long)GlobalVariableGet(base+".rev");
+
+   if(plan.revision<=0 || plan.initial_entry<=0.0 ||
+      plan.initial_sl<=0.0 || plan.initial_volume<=0.0 ||
+      plan.initial_risk_distance<=0.0 ||
+      (plan.direction!=1 && plan.direction!=-1))
+      return false;
+   return true;
+}
+
+// Modify only in the protective direction. Never widen the SL.
+bool V28_ModifyPositionSL(const ulong ticket,
+                          const string symbol,
+                          const ulong magic_number,
+                          const double new_sl)
+{
+   if(ticket==0 || new_sl<=0.0 || !PositionSelectByTicket(ticket))
+      return false;
+   if(PositionGetString(POSITION_SYMBOL)!=symbol ||
+      (ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+      return false;
+
+   const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const double current_sl=PositionGetDouble(POSITION_SL);
+   if(type==POSITION_TYPE_BUY && current_sl>0.0 && new_sl<=current_sl)
+      return false;
+   if(type==POSITION_TYPE_SELL && current_sl>0.0 && new_sl>=current_sl)
+      return false;
+
+   MqlTradeRequest request;
+   MqlTradeResult result;
+   ZeroMemory(request);
+   ZeroMemory(result);
+   request.action=TRADE_ACTION_SLTP;
+   request.position=ticket;
+   request.symbol=symbol;
+   request.magic=magic_number;
+   request.sl=new_sl;
+   request.tp=PositionGetDouble(POSITION_TP);
+
+   ResetLastError();
+   if(!OrderSend(request,result) ||
+      (result.retcode!=TRADE_RETCODE_DONE &&
+       result.retcode!=TRADE_RETCODE_NO_CHANGES))
+   {
+      PrintFormat("V29 SL MODIFY FAILED | ticket=%I64u | retcode=%u | error=%d",
+                  ticket,result.retcode,GetLastError());
+      return false;
+   }
+
+   if(!PositionSelectByTicket(ticket)) return false;
+   const double verified=PositionGetDouble(POSITION_SL);
+   if(type==POSITION_TYPE_BUY) return (verified>=new_sl);
+   return (verified<=new_sl && verified>0.0);
+}
+
+// Manage BE and optional ATR trailing using closed M5 ATR only.
+bool V28_ManagePosition(const ulong ticket,
+                        const ulong magic_number,
+                        const int atr_period_value,
+                        string &reason)
+{
+   reason="";
+   if(ticket==0 || !PositionSelectByTicket(ticket))
+   {
+      reason="Position cannot be selected";
+      return false;
+   }
+
+   const string symbol=PositionGetString(POSITION_SYMBOL);
+   if((ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+   {
+      reason="Position is not owned by this EA";
+      return false;
+   }
+
+   const ulong identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   V28_PositionPlan plan;
+   if(!V28_LoadPositionPlan(magic_number,identifier,symbol,plan))
+   {
+      reason="Initial risk plan missing or corrupt; no automatic SL movement";
+      return false;
+   }
+
+   const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
+      PositionGetInteger(POSITION_TYPE);
+   const double current_sl=PositionGetDouble(POSITION_SL);
+   const double entry=plan.initial_entry;
+   const double risk=plan.initial_risk_distance;
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
+   {
+      reason="No valid quote for position management";
+      return false;
+   }
+
+   const bool be_reached=(type==POSITION_TYPE_BUY ?
+      tick.bid>=entry+plan.be_trigger_r*risk :
+      tick.ask<=entry-plan.be_trigger_r*risk);
+
+   double candidate_sl=0.0;
+   bool should_modify=false;
+
+   if(be_reached)
+   {
+      if(type==POSITION_TYPE_BUY && current_sl<entry)
+      {
+         candidate_sl=entry;
+         should_modify=true;
+      }
+      else if(type==POSITION_TYPE_SELL &&
+              (current_sl<=0.0 || current_sl>entry))
+      {
+         candidate_sl=entry;
+         should_modify=true;
+      }
+   }
+
+   if(be_reached && plan.trailing_enabled)
+   {
+      const int handle=iATR(symbol,PERIOD_M5,(int)atr_period_value);
+      if(handle==INVALID_HANDLE)
+      {
+         reason="ATR handle unavailable; existing SL retained";
+         return false;
+      }
+      double atr[];
+      ArraySetAsSeries(atr,true);
+      const int copied=CopyBuffer(handle,0,1,1,atr);
+      IndicatorRelease(handle);
+      if(copied!=1 || atr[0]<=0.0)
+      {
+         reason="Closed M5 ATR unavailable; existing SL retained";
+         return false;
+      }
+
+      const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
+      const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+      if(tick_size<=0.0 || digits<0)
+      {
+         reason="Symbol precision unavailable";
+         return false;
+      }
+
+      double trail=(type==POSITION_TYPE_BUY ?
+         tick.bid-plan.trailing_atr_multiple*atr[0] :
+         tick.ask+plan.trailing_atr_multiple*atr[0]);
+
+      if(type==POSITION_TYPE_BUY)
+         trail=MathFloor(trail/tick_size)*tick_size;
+      else
+         trail=MathCeil(trail/tick_size)*tick_size;
+      trail=NormalizeDouble(trail,digits);
+
+      if(type==POSITION_TYPE_BUY && trail>=entry &&
+         (current_sl<=0.0 || trail>current_sl))
+      {
+         candidate_sl=trail;
+         should_modify=true;
+      }
+      if(type==POSITION_TYPE_SELL && trail<=entry &&
+         (current_sl<=0.0 || trail<current_sl))
+      {
+         candidate_sl=trail;
+         should_modify=true;
+      }
+   }
+
+   if(!should_modify)
+   {
+      reason="No BE or trailing adjustment required";
+      return true;
+   }
+
+   if(!V28_ModifyPositionSL(ticket,symbol,magic_number,candidate_sl))
+   {
+      reason="SL adjustment failed; existing server-side SL remains in place";
+      return false;
+   }
+
+   reason="Protective SL advanced; it was not widened";
+   return true;
+}
+
+#endif // V28_EA_POSITION_MANAGEMENT_MQH
+
+
+//+------------------------------------------------------------------+
+//| EA_LossStreakControl.mqh                                         |
+//| v28: three consecutive net losing closed positions pause logic  |
+//+------------------------------------------------------------------+
+#ifndef V28_EA_LOSS_STREAK_CONTROL_MQH
+#define V28_EA_LOSS_STREAK_CONTROL_MQH
+
+struct V28_ClosedPositionResult
+{
+   ulong identifier;
+   datetime last_exit_time;
+   double net_result;
+};
+
+string V28_LossPauseKey(const ulong magic_number)
+{
+   return StringFormat("V29.LOSS.PAUSE.%I64d.%I64u",
+      AccountInfoInteger(ACCOUNT_LOGIN),magic_number);
+}
+
+// Return true if the position identifier is still open on the account.
+bool V28_IsPositionIdentifierOpen(const ulong identifier)
+{
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0) return true; // unreadable state => fail closed
+      if((ulong)PositionGetInteger(POSITION_IDENTIFIER)==identifier)
+         return true;
+   }
+   return false;
+}
+
+// Calculate the current consecutive loss streak from fully closed
+// positions. Net result includes profit, swap, commission and fees.
+bool V28_GetConsecutiveLossStreak(const ulong magic_number,
+                                  const int lookback_days,
+                                  int &streak,
+                                  string &reason)
+{
+   streak=0;
+   reason="";
+   if(magic_number==0 || lookback_days<1)
+   {
+      reason="Invalid loss-streak query parameters";
+      return false;
+   }
+
+   const datetime now=TimeCurrent();
+   // Read full history so entry commissions are not omitted when a
+   // position was opened before the lookback window but closed recently.
+   if(now<=0 || !HistorySelect(0,now))
+   {
+      reason="Cannot read full trade history for loss-streak calculation";
+      return false;
+   }
+
+   V28_ClosedPositionResult closed[];
+   const int total=HistoryDealsTotal();
+
+   for(int i=0;i<total;i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0)
+      {
+         reason="Unreadable deal in loss-streak history";
+         return false;
+      }
+
+      if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=magic_number)
+         continue;
+
+      const ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)
+         HistoryDealGetInteger(deal,DEAL_ENTRY);
+      if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY &&
+         entry!=DEAL_ENTRY_INOUT)
+         continue;
+
+      const ulong position_id=(ulong)HistoryDealGetInteger(
+         deal,DEAL_POSITION_ID);
+      if(position_id==0) continue;
+
+      int index=-1;
+      for(int j=0;j<ArraySize(closed);j++)
+      {
+         if(closed[j].identifier==position_id)
+         {
+            index=j;
+            break;
+         }
+      }
+
+      if(index<0)
+      {
+         index=ArraySize(closed);
+         if(ArrayResize(closed,index+1)!=index+1)
+         {
+            reason="Unable to allocate loss-streak history";
+            return false;
+         }
+         closed[index].identifier=position_id;
+         closed[index].last_exit_time=0;
+         closed[index].net_result=0.0;
+      }
+
+      closed[index].net_result+=
+         HistoryDealGetDouble(deal,DEAL_PROFIT)+
+         HistoryDealGetDouble(deal,DEAL_SWAP)+
+         HistoryDealGetDouble(deal,DEAL_COMMISSION)+
+         HistoryDealGetDouble(deal,DEAL_FEE);
+
+      const datetime deal_time=(datetime)HistoryDealGetInteger(
+         deal,DEAL_TIME);
+      if(deal_time>closed[index].last_exit_time)
+         closed[index].last_exit_time=deal_time;
+   }
+
+   // Add entry commissions and other costs for each closed position.
+   for(int j=0;j<ArraySize(closed);j++)
+   {
+      if(V28_IsPositionIdentifierOpen(closed[j].identifier))
+      {
+         // Still-open positions are not a completed result.
+         closed[j].last_exit_time=0;
+         continue;
+      }
+
+      for(int i=0;i<total;i++)
+      {
+         const ulong deal=HistoryDealGetTicket(i);
+         if(deal==0) continue;
+         if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=magic_number ||
+            (ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)!=
+               closed[j].identifier)
+            continue;
+
+         const ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)
+            HistoryDealGetInteger(deal,DEAL_ENTRY);
+         if(entry==DEAL_ENTRY_IN)
+         {
+            // Entry commission/fee was already excluded from exit-only
+            // collection; include it once in the final net result.
+            closed[j].net_result+=
+               HistoryDealGetDouble(deal,DEAL_COMMISSION)+
+               HistoryDealGetDouble(deal,DEAL_FEE);
+         }
+      }
+   }
+
+   // Only closures inside the configured lookback window count toward
+   // the current streak; full history above is used to include all costs.
+   const datetime cutoff=now-(datetime)(lookback_days*86400);
+   for(int j=0;j<ArraySize(closed);j++)
+      if(closed[j].last_exit_time>0 && closed[j].last_exit_time<cutoff)
+         closed[j].last_exit_time=0;
+
+   // Sort newest fully closed positions first.
+   for(int i=0;i<ArraySize(closed);i++)
+   {
+      for(int j=i+1;j<ArraySize(closed);j++)
+      {
+         if(closed[j].last_exit_time>closed[i].last_exit_time)
+         {
+            V28_ClosedPositionResult temp=closed[i];
+            closed[i]=closed[j];
+            closed[j]=temp;
+         }
+      }
+   }
+
+   for(int i=0;i<ArraySize(closed);i++)
+   {
+      if(closed[i].last_exit_time==0) continue;
+      if(closed[i].net_result<0.0)
+         streak++;
+      else if(closed[i].net_result>0.0)
+         break;
+      else
+         break;
+   }
+
+   reason=StringFormat("Current consecutive net loss streak: %d",streak);
+   return true;
+}
+
+// A three-loss pause is released only when a fresh valid signal arrives.
+// The signal is consumed once; all other entry controls still apply.
+bool V28_AllowNewSignalAfterLossPause(const ulong magic_number,
+                                      const int pause_after_losses,
+                                      const int lookback_days,
+                                      const bool fresh_valid_signal,
+                                      string &reason)
+{
+   reason="";
+   if(!fresh_valid_signal)
+   {
+      reason="No fresh valid signal; loss-pause state unchanged";
+      return false;
+   }
+
+   int streak=0;
+   string streak_reason;
+   if(!V28_GetConsecutiveLossStreak(magic_number,lookback_days,
+                                    streak,streak_reason))
+   {
+      reason=streak_reason;
+      return false;
+   }
+
+   const string key=V28_LossPauseKey(magic_number);
+   if(streak>=pause_after_losses)
+   {
+      // A new valid signal is the only event allowed to release the pause.
+      if(GlobalVariableSet(key,0.0)==0)
+      {
+         reason="Could not persist loss-pause release";
+         return false;
+      }
+      GlobalVariableFlush();
+      reason=streak_reason+"; fresh signal releases pause for this attempt";
+      return true;
+   }
+
+   if(GlobalVariableCheck(key) && GlobalVariableGet(key)>0.5)
+   {
+      GlobalVariableSet(key,0.0);
+      GlobalVariableFlush();
+   }
+
+   reason=streak_reason+"; no loss pause active";
+   return true;
+}
+
+// Call after a fully closed EA position. Three losses set the pause flag.
+bool V28_RefreshLossPause(const ulong magic_number,
+                          const int pause_after_losses,
+                          const int lookback_days,
+                          string &reason)
+{
+   int streak=0;
+   if(!V28_GetConsecutiveLossStreak(magic_number,lookback_days,
+                                    streak,reason))
+      return false;
+
+   const string key=V28_LossPauseKey(magic_number);
+   if(streak>=pause_after_losses)
+   {
+      if(GlobalVariableSet(key,1.0)==0)
+      {
+         reason="Could not persist three-loss pause";
+         return false;
+      }
+      GlobalVariableFlush();
+      reason=StringFormat("%s; pause new entries until a fresh valid signal",reason);
+   }
+   return true;
+}
+
+#endif // V28_EA_LOSS_STREAK_CONTROL_MQH
+
+
+input string InpSymbol="EURUSD";
+input bool   InpEnableNewEntries=false;
+input double InpRiskPercent=0.50;
+input double InpAggregateRiskCapPercent=1.00;
+input int    InpMaxOpenPositions=1;
+input double InpMaxSpreadPoints=25.0;
+input int    InpMaxQuoteAgeSeconds=10;
+input double InpMaxMarginFraction=0.50;
+input int    InpMaxDeviationPoints=10;
+
+input int    InpH4PivotLeft=3;
+input int    InpH4PivotRight=3;
+input int    InpH1PivotSize=3;
+input int    InpM30PivotSize=3;
+input int    InpM5PivotSize=3;
+input int    InpStructureLookback=240;
+
+input int    InpH1CorrectionEndMethod=1;
+input double InpH1EndBufferATR=0.10;
+input double InpM30BOSBufferATR=0.10;
+input int    InpM30RetestExpiryBars=8;
+input double InpM30RetestToleranceATR=0.10;
+input int    InpM30RetestConfirmationMode=1;
+input double InpM30InvalidationBufferATR=0.00;
+input int    InpM30PostWickExpiryBars=8;
+input double InpM5BreakBufferATR=0.10;
+input double InpM5SL_ATR_Margin=0.20;
+
+input bool   InpUseOptionalFVG=false;
+input double InpFVGMinimumGapATR=0.10;
+input ENUM_TIMEFRAMES InpFVGTimeframe=PERIOD_M30;
+
+input int    InpNewsLeadMinutes=30;
+input int    InpNewsPostMinutes=30;
+input int    InpLossPauseAfter=3;
+input int    InpHistoryLookbackDays=365;
+
+input V28_TPMode InpTakeProfitMode=V28_TP_1R;
+input double InpBreakEvenTriggerR=1.0;
+input bool   InpEnableATRTrailing=false;
+input double InpTrailingATRMultiple=1.0;
+
+V28_AccountIdentity g_account;
+V28_H1Correction g_h1;
+V28_M30Setup g_m30;
+V28_M5Trigger g_m5;
+V28_MarketBias g_h4_bias=V28_BIAS_NEUTRAL;
+
+datetime g_last_h1_closed_bar=0;
+datetime g_last_m30_closed_bar=0;
+datetime g_last_m5_closed_bar=0;
+bool g_block_new_entries=false;
+bool g_magic_approved=false;
+int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+datetime g_restored_activation_time=0;
+int g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
+
+void V28_BlockNewEntries(const string reason)
+{
+   g_block_new_entries=true;
+   if(!V28_SetGlobalEntryBlock(reason))
+      Print("V29 CRITICAL: could not persist global entry block: "+reason);
+}
+
+//+------------------------------------------------------------------+
+//| Data helpers                                                     |
+//+------------------------------------------------------------------+
+bool V28_GetOneClosedBar(const string symbol,
+                         const ENUM_TIMEFRAMES timeframe,
+                         MqlRates &bar)
+{
+   MqlRates rates[];
+   ArraySetAsSeries(rates,true);
+   if(CopyRates(symbol,timeframe,1,1,rates)!=1)
+      return false;
+   bar=rates[0];
+   return (bar.time>0 && bar.high>0.0 && bar.low>0.0);
+}
+
+bool V28_GetClosedATR(const string symbol,
+                      const ENUM_TIMEFRAMES timeframe,
+                      const int period,
+                      double &value)
+{
+   value=0.0;
+   if(period<2) return false;
+   const int handle=iATR(symbol,timeframe,period);
+   if(handle==INVALID_HANDLE) return false;
+   double buffer[];
+   ArraySetAsSeries(buffer,true);
+   const int copied=CopyBuffer(handle,0,1,1,buffer);
+   IndicatorRelease(handle);
+   if(copied!=1 || buffer[0]<=0.0) return false;
+   value=buffer[0];
+   return true;
+}
+
+bool V28_GetStructuralTarget(const int direction,
+                              const datetime signal_time,
+                              const double entry,
+                              double &target)
+{
+   target=0.0;
+   if((direction!=1 && direction!=-1) || signal_time<=0 || entry<=0.0)
+      return false;
+
+   V28_SwingPoint target_pivot;
+   const bool want_high=(direction==1);
+   if(!V28_FindPivotBefore(InpSymbol,PERIOD_M30,want_high,
+                           signal_time,InpM30PivotSize,InpM30PivotSize,
+                           InpStructureLookback,target_pivot))
+      return false;
+
+   // Only a confirmed opposite M30 swing beyond entry is a valid target.
+   if(target_pivot.confirmation_time>signal_time)
+      return false;
+   if(direction==1 && target_pivot.price<=entry)
+      return false;
+   if(direction==-1 && target_pivot.price>=entry)
+      return false;
+
+   target=target_pivot.price;
+   return true;
+}
+
+bool V28_BuildOwnedInventory(double &risk_money,int &count)
+{
+   risk_money=0.0;
+   count=0;
+   const int total=PositionsTotal();
+   for(int i=0;i<total;i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0) return false;
+      if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER)
+         continue;
+
+      const string symbol=PositionGetString(POSITION_SYMBOL);
+      const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
+         PositionGetInteger(POSITION_TYPE);
+      const double volume=PositionGetDouble(POSITION_VOLUME);
+      const double entry=PositionGetDouble(POSITION_PRICE_OPEN);
+      const double sl=PositionGetDouble(POSITION_SL);
+      if(symbol=="" || volume<=0.0 || entry<=0.0 || sl<=0.0)
+         return false;
+
+      ENUM_ORDER_TYPE order_type;
+      if(type==POSITION_TYPE_BUY) order_type=ORDER_TYPE_BUY;
+      else if(type==POSITION_TYPE_SELL) order_type=ORDER_TYPE_SELL;
+      else return false;
+
+      double pnl_at_sl=0.0;
+      if(!OrderCalcProfit(order_type,symbol,volume,entry,sl,pnl_at_sl))
+         return false;
+      risk_money+=MathMax(0.0,-pnl_at_sl);
+      count++;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| M30 setup persistence                                            |
+//+------------------------------------------------------------------+
+bool V28_SaveCurrentM30Setup()
+{
+   if(g_m30.setup_id==0) return false;
+
+   V28_PersistedSetup p;
+   p.symbol=g_m30.symbol;
+   p.setup_id=g_m30.setup_id;
+   p.direction=g_m30.direction;
+   p.created_at=(g_m30.bos_confirmation_time>0 ?
+      g_m30.bos_confirmation_time : g_m30.wick_time);
+   p.timer_start_time=g_m30.timer_start_time;
+   p.first_retest_at=g_m30.first_retest_time;
+   p.confirmation_time=g_m30.confirmation_time;
+   p.expires_at=g_m30.expiry_time;
+   p.wick_time=g_m30.wick_time;
+   p.bos_level=g_m30.bos_level;
+   p.protected_level=(g_m30.protected_swing>0.0 ?
+      g_m30.protected_swing : g_m30.bos_level);
+   p.wick_extreme=g_m30.wick_extreme;
+   p.retest_zone_low=g_m30.retest_zone_low;
+   p.retest_zone_high=g_m30.retest_zone_high;
+   p.retest_confirmation_mode=g_m30.retest_confirmation_mode;
+   p.entry_status=g_setup_entry_status;
+
+   if(g_m30.phase==V28_M30_POST_WICK) p.state=V28_STATE_POST_WICK;
+   else if(g_m30.phase==V28_M30_WAIT_RETEST) p.state=V28_STATE_WAITING_RETEST;
+   else if(g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM) p.state=V28_STATE_WAITING_RETEST;
+   else if(g_m30.phase==V28_M30_CONFIRMED) p.state=V28_STATE_WAITING_M5;
+   else if(g_m30.phase==V28_M30_INVALID) p.state=V28_STATE_CANCELLED;
+   else if(g_m30.phase==V28_M30_EXPIRED) p.state=V28_STATE_EXPIRED;
+   else return false;
+
+   const bool saved=V28_SaveSetup(p);
+   if(!saved)
+      V28_BlockNewEntries("M30 setup persistence failed");
+   return saved;
+}
+
+bool V28_RestoreM30Setup()
+{
+   V28_PersistedSetup p;
+   if(!V28_LoadSetup(InpSymbol,p))
+      return false;
+
+   V28_ResetM30Setup(g_m30,InpSymbol);
+   g_m30.setup_id=p.setup_id;
+   g_m30.direction=p.direction;
+   // The persisted setup direction is the last non-neutral H4 bias
+   // associated with it; use it to detect an opposite H4 bias after restart.
+   g_last_non_neutral_h4_bias=p.direction;
+   g_m30.bos_confirmation_time=(p.state==V28_STATE_POST_WICK ? 0 : p.created_at);
+   g_m30.timer_start_time=p.timer_start_time;
+   g_m30.first_retest_time=p.first_retest_at;
+   // A persisted WAITING_RETEST/WAITING_M5 state with a first-contact
+   // timestamp can only have been written after an on-time first touch.
+   g_m30.first_contact_on_time=(p.first_retest_at>0 &&
+      (p.state==V28_STATE_WAITING_RETEST ||
+       p.state==V28_STATE_WAITING_M5));
+   g_m30.confirmation_time=p.confirmation_time;
+   g_m30.expiry_time=p.expires_at;
+   g_m30.wick_time=p.wick_time;
+   g_m30.bos_level=p.bos_level;
+   g_m30.protected_swing=p.protected_level;
+   g_m30.wick_extreme=p.wick_extreme;
+   g_m30.retest_zone_low=p.retest_zone_low;
+   g_m30.retest_zone_high=p.retest_zone_high;
+   g_m30.retest_confirmation_mode=p.retest_confirmation_mode;
+   g_setup_entry_status=p.entry_status;
+   if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+   {
+      // The previous terminal session may have stopped during OrderSend.
+      // Without definitive server reconciliation, fail closed after restart.
+      V28_BlockNewEntries("Execution or account state uncertain");
+      Print("V29 CRITICAL: restored IN_PROGRESS execution marker. New entries blocked pending manual account-history reconciliation.");
+   }
+
+   if(p.state==V28_STATE_POST_WICK) g_m30.phase=V28_M30_POST_WICK;
+   else if(p.state==V28_STATE_WAITING_RETEST)
+      g_m30.phase=(p.first_retest_at>0 ?
+         V28_M30_WAIT_RETEST_CONFIRM : V28_M30_WAIT_RETEST);
+   else if(p.state==V28_STATE_WAITING_M5)
+      g_m30.phase=V28_M30_CONFIRMED;
+   else if(p.state==V28_STATE_CANCELLED) g_m30.phase=V28_M30_INVALID;
+   else if(p.state==V28_STATE_EXPIRED) g_m30.phase=V28_M30_EXPIRED;
+
+   // After restart, require fresh M5 structure from now onward.
+   g_restored_activation_time=TimeCurrent();
+   PrintFormat("V29 restored M30 setup | id=%I64u | phase=%d | entry_status=%d",
+               g_m30.setup_id,(int)g_m30.phase,g_setup_entry_status);
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| H4/H1 structure processing                                       |
+//+------------------------------------------------------------------+
+void V28_ProcessNewH1Bar()
+{
+   MqlRates h1bar;
+   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_H1,h1bar))
+   {
+      Print("V28: closed H1 data unavailable; no new setup validation.");
+      return;
+   }
+
+   V28_StructureSnapshot h4;
+   if(!V28_GetH4Bias(InpSymbol,InpH4PivotLeft,InpH4PivotRight,
+                     InpStructureLookback,h4) || !h4.reliable)
+   {
+      g_h4_bias=V28_BIAS_NEUTRAL;
+      Print("V28: H4 structure unavailable; new validations paused.");
+      return;
+   }
+
+   // Remember the last directional H4 bias across neutral pauses.
+   // A later opposite bias must invalidate the old M30/M5 setup even
+   // when the transition passed through one or more neutral readings.
+   if(h4.bias!=V28_BIAS_NEUTRAL)
+   {
+      if(g_last_non_neutral_h4_bias!=V28_BIAS_NEUTRAL &&
+         h4.bias!=g_last_non_neutral_h4_bias)
+      {
+         if(g_m30.setup_id>0)
+         {
+            g_m30.phase=V28_M30_INVALID;
+            g_m30.reason="Cancelled after opposite confirmed H4 direction";
+            if(!V28_SaveCurrentM30Setup())
+               V28_BlockNewEntries("Could not persist H4-invalidated setup");
+         }
+         if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+            V28_BlockNewEntries("H4 direction changed while execution state is in progress");
+
+         V28_ResetM30Setup(g_m30,InpSymbol);
+         V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+         if(g_setup_entry_status!=V28_ENTRY_EXECUTED)
+            g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         Print("V28: opposite H4 direction confirmed; previous M30/M5 setup cancelled and persisted.");
+      }
+      g_last_non_neutral_h4_bias=h4.bias;
+   }
+
+   g_h4_bias=h4.bias;
+   double atr_h1=0.0;
+   if(!V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1))
+   {
+      Print("V28: H1 ATR unavailable; correction engine paused.");
+      return;
+   }
+
+   // Convert the MqlRates bar-open timestamp to its actual close time.
+   // Pivot confirmation timestamps are measured at the close of the
+   // final right-side candle, so this avoids a one-hour late H1 decision.
+   MqlRates h1_closed=h1bar;
+   h1_closed.time+=PeriodSeconds(PERIOD_H1);
+
+   if(!V28_ProcessH1Correction(
+      InpSymbol,g_h4_bias,h1_closed,InpH1PivotSize,InpStructureLookback,
+      InpH1CorrectionEndMethod,InpH1EndBufferATR,atr_h1,g_h1))
+   {
+      PrintFormat("V29 H1 | bias=%d | phase=%d | %s",
+                  (int)g_h4_bias,(int)g_h1.phase,g_h1.reason);
+   }
+   else
+   {
+      PrintFormat("V29 H1 correction ended | %s",g_h1.reason);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| M30 BOS, post-wick and retest processing                          |
+//+------------------------------------------------------------------+
+bool V28_StartM30FromClosedBar(const MqlRates &bar,
+                               const double atr_m30,
+                               const int direction)
+{
+   const bool bullish=(direction>0);
+   V28_SwingPoint latest,previous;
+   if(!V28_GetLastTwoPivots(InpSymbol,PERIOD_M30,bullish,
+                            InpM30PivotSize,InpM30PivotSize,
+                            InpStructureLookback,latest,previous))
+      return false;
+   if(latest.confirmation_time>bar.time+PeriodSeconds(PERIOD_M30))
+      return false;
+
+   const double buffer=InpM30BOSBufferATR*atr_m30;
+   const double previous_close=iClose(InpSymbol,PERIOD_M30,2);
+   if(previous_close<=0.0) return false;
+
+   const bool direct=(bullish ?
+      (previous_close<=latest.price+buffer && bar.close>latest.price+buffer) :
+      (previous_close>=latest.price-buffer && bar.close<latest.price-buffer));
+   if(direct)
+   {
+      V28_SwingPoint protected_point;
+      if(!V28_FindPivotBefore(InpSymbol,PERIOD_M30,!bullish,bar.time,
+                              InpM30PivotSize,InpM30PivotSize,
+                              InpStructureLookback,protected_point))
+         return false;
+      if(protected_point.confirmation_time>bar.time+PeriodSeconds(PERIOD_M30))
+         return false;
+
+      const bool started=V28_StartDirectM30Setup(
+         InpSymbol,direction,latest.price,protected_point.price,
+         bar.time+PeriodSeconds(PERIOD_M30),InpM30RetestExpiryBars,
+         InpM30RetestToleranceATR*atr_m30,
+         InpM30RetestConfirmationMode,g_m30);
+      if(started)
+      {
+         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                            g_m30.direction,g_m30.bos_confirmation_time);
+         V28_SaveCurrentM30Setup();
+         PrintFormat("V29 new M30 BOS setup | id=%I64u | direction=%d",
+                     g_m30.setup_id,g_m30.direction);
+      }
+      return started;
+   }
+
+   const bool wick_only=(bullish ?
+      (previous_close<=latest.price && bar.high>latest.price && bar.close<=latest.price) :
+      (previous_close>=latest.price && bar.low<latest.price && bar.close>=latest.price));
+   if(wick_only &&
+      (g_m30.phase==V28_M30_IDLE || g_m30.phase==V28_M30_INVALID ||
+       g_m30.phase==V28_M30_EXPIRED))
+   {
+      const double extreme=(bullish ? bar.high : bar.low);
+      if(V28_StartM30PostWick(InpSymbol,direction,latest.price,extreme,
+                              bar.time+PeriodSeconds(PERIOD_M30),
+                              InpM30PostWickExpiryBars,g_m30))
+      {
+         g_m30.setup_id=V28_MakeSetupId(InpSymbol,g_m30.wick_time);
+         g_m30.retest_zone_low=g_m30.bos_level;
+         g_m30.retest_zone_high=g_m30.bos_level;
+         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         V28_SaveCurrentM30Setup();
+         PrintFormat("V29 M30 wick-only branch | id=%I64u",g_m30.setup_id);
+         return true;
+      }
+   }
+   return false;
+}
+void V28_ProcessNewM30Bar()
+{
+   MqlRates bar;
+   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M30,bar))
+      return;
+
+   double atr_m30=0.0;
+   if(!V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30))
+      return;
+
+   // Keep monitoring the protected M30 swing after retest confirmation.
+   // A later M30 close through that swing must cancel the pending M5 trigger.
+   if(g_m30.phase==V28_M30_CONFIRMED &&
+      g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+   {
+      const double invalidation_distance=
+         InpM30InvalidationBufferATR*atr_m30;
+      const bool invalidated=(g_m30.direction==1 ?
+         bar.close<g_m30.protected_swing-invalidation_distance :
+         bar.close>g_m30.protected_swing+invalidation_distance);
+      if(invalidated)
+      {
+         g_m30.phase=V28_M30_INVALID;
+         g_m30.reason="Protected M30 swing invalidated after retest confirmation";
+         g_setup_entry_status=V28_ENTRY_REJECTED;
+         V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+         V28_SaveCurrentM30Setup();
+         Print("V28: M30 protected swing invalidated; pending M5 entry cancelled.");
+         return;
+      }
+   }
+
+   // H4/H1 are context only. Detect bullish and bearish M30 setups independently.
+   if(V28_StartM30FromClosedBar(bar,atr_m30,1))
+      return;
+   if(V28_StartM30FromClosedBar(bar,atr_m30,-1))
+      return;
+
+   if(g_m30.phase==V28_M30_POST_WICK)
+   {
+      if(V28_TryConfirmPostWick(
+         InpSymbol,InpM30PivotSize,InpM30PivotSize,
+         InpStructureLookback,InpM30RetestExpiryBars,
+         InpM30RetestToleranceATR*atr_m30,
+         InpM30RetestConfirmationMode,
+         bar.time+PeriodSeconds(PERIOD_M30),bar.close,g_m30))
+      {
+         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                            g_m30.direction,g_m30.bos_confirmation_time);
+         V28_SaveCurrentM30Setup();
+         PrintFormat("V29 post-wick M30 BOS confirmed | id=%I64u",
+                     g_m30.setup_id);
+      }
+      else
+      {
+         if(g_m30.phase==V28_M30_EXPIRED)
+            V28_SaveCurrentM30Setup();
+      }
+      return;
+   }
+
+   if(g_m30.phase==V28_M30_WAIT_RETEST ||
+      g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM)
+   {
+      if(V28_ProcessM30Retest(InpSymbol,bar,atr_m30,
+                              InpM30InvalidationBufferATR,g_m30))
+      {
+         V28_SaveCurrentM30Setup();
+         PrintFormat("V29 M30 retest confirmed | setup=%I64u",
+                     g_m30.setup_id);
+      }
+      else
+      {
+         V28_SaveCurrentM30Setup();
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Tick-level first retest contact                                  |
+//+------------------------------------------------------------------+
+void V28_CheckIntrabarRetest()
+{
+   if(g_m30.phase!=V28_M30_WAIT_RETEST ||
+      g_m30.first_retest_time>0)
+      return;
+
+   MqlTick tick;
+   if(!SymbolInfoTick(InpSymbol,tick) || tick.time<=0)
+      return;
+
+   const double price=(g_m30.direction==1 ? tick.bid : tick.ask);
+   if(price<g_m30.retest_zone_low || price>g_m30.retest_zone_high)
+   {
+      if(tick.time>g_m30.expiry_time)
+      {
+         g_m30.phase=V28_M30_EXPIRED;
+         g_m30.reason="No tick-level retest before expiry";
+         V28_SaveCurrentM30Setup();
+      }
+      return;
+   }
+
+   if(tick.time<=g_m30.expiry_time)
+   {
+      g_m30.first_retest_time=tick.time;
+      g_m30.first_contact_on_time=true;
+      g_m30.phase=V28_M30_WAIT_RETEST_CONFIRM;
+      g_m30.reason="First retest contact captured from live tick";
+      V28_SaveCurrentM30Setup();
+      PrintFormat("V29 first retest contact | setup=%I64u | time=%s",
+                  g_m30.setup_id,TimeToString(tick.time,TIME_DATE|TIME_SECONDS));
+   }
+   else
+   {
+      g_m30.phase=V28_M30_EXPIRED;
+      g_m30.reason="First tick-level retest occurred after expiry";
+      V28_SaveCurrentM30Setup();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Entry validation, sizing, execution and persistence              |
+//+------------------------------------------------------------------+
+bool V28_ExecuteConfirmedSignal(const double atr_m5)
+{
+   if(!InpEnableNewEntries)
+   {
+      // Keep the confirmed signal pending. If the user enables entries
+      // later, OnTick can process it while it is still fresh.
+      return false;
+   }
+
+   if(g_block_new_entries || V28_IsGlobalEntryBlocked() || g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
+      return false;
+
+   if(g_account.login<=0 ||
+      (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
+         !=ACCOUNT_TRADE_MODE_DEMO)
+   {
+      Print("V29 SAFETY: entries are permitted on demo accounts only.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   if(g_m30.phase!=V28_M30_CONFIRMED ||
+      g_m30.setup_id==0 ||
+      g_m5.state!=V28_M5_SIGNAL_CONFIRMED)
+      return false;
+
+   const datetime now=TimeCurrent();
+   if(now<=0 || g_m5.signal_time<=0 ||
+      now-g_m5.signal_time>PeriodSeconds(PERIOD_M5) ||
+      g_m30.expiry_time<=0 ||
+      g_m30.first_retest_time==0 ||
+      !g_m30.first_contact_on_time)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      Print("V29 entry rejected: setup/retest timing is not reliable.");
+      return false;
+   }
+
+   string loss_reason;
+   V28_RefreshLossPause(EA_MAGIC_NUMBER,InpLossPauseAfter,
+                        InpHistoryLookbackDays,loss_reason);
+   if(!V28_AllowNewSignalAfterLossPause(
+      EA_MAGIC_NUMBER,InpLossPauseAfter,InpHistoryLookbackDays,true,
+      loss_reason))
+   {
+      Print("V29 entry blocked by loss-streak control: "+loss_reason);
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   V28_NewsDecision news;
+   if(!V28_GetNewsDecision(InpNewsLeadMinutes,InpNewsPostMinutes,news) ||
+      !news.calendar_reliable || !news.allow_new_entry)
+   {
+      Print("V29 entry blocked by news filter: "+news.reason);
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   const ENUM_ORDER_TYPE order_type=(g_m30.direction==1 ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   string reason;
+   if(!V28_CheckMarketConditions(InpSymbol,order_type,
+                                 InpMaxSpreadPoints,
+                                 InpMaxQuoteAgeSeconds,reason))
+   {
+      Print("V29 entry blocked by market conditions: "+reason);
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   if(!V28_CheckAccountModeForEntry(g_account,InpSymbol,
+                                    g_m30.direction,reason))
+   {
+      Print("V29 entry blocked by account mode: "+reason);
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   int owned_count=0;
+   double aggregate_risk=0.0;
+   if(!V28_BuildOwnedInventory(aggregate_risk,owned_count))
+   {
+      Print("V29 entry blocked: EA position inventory/risk is unknown.");
+      V28_BlockNewEntries("Execution or account state uncertain");
+      return false;
+   }
+   if(owned_count>=InpMaxOpenPositions)
+   {
+      Print("V29 entry blocked: global EA position cap reached.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   double stop_loss=0.0;
+   if(!V28_BuildStructuralStop(InpSymbol,g_m30.direction,
+                               g_m5.signal_time,InpM5PivotSize,
+                               InpStructureLookback,atr_m5,
+                               InpM5SL_ATR_Margin,stop_loss))
+   {
+      Print("V29 entry rejected: structural M5 stop unavailable.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   V28_FVGZone fvg;
+   if(!V28_PassOptionalFVG(InpUseOptionalFVG,InpSymbol,
+                           InpFVGTimeframe,g_m30.direction,
+                           InpStructureLookback,InpFVGMinimumGapATR,
+                           14,fvg))
+   {
+      Print("V29 entry rejected: optional FVG filter did not pass.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(InpSymbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+   const double entry=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
+   const double point=SymbolInfoDouble(InpSymbol,SYMBOL_POINT);
+   if(point<=0.0)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+   // Size and target from the worst fill permitted by the deviation limit.
+   const double risk_entry=(order_type==ORDER_TYPE_BUY ?
+      entry+InpMaxDeviationPoints*point :
+      entry-InpMaxDeviationPoints*point);
+   if(risk_entry<=0.0)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   double structural_target=0.0;
+   if(InpTakeProfitMode==V28_TP_STRUCTURAL &&
+      !V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
+                               risk_entry,structural_target))
+   {
+      Print("V29 entry rejected: no confirmed M30 structural target beyond entry.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   double take_profit=0.0;
+   if(!V28_ComputeTakeProfit(InpSymbol,g_m30.direction,risk_entry,stop_loss,
+                             InpTakeProfitMode,structural_target,1.0,take_profit))
+   {
+      Print("V29 entry rejected: take-profit calculation failed.");
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   V28_RiskDecision risk;
+   if(!V28_CalculateRiskVolume(
+      InpSymbol,order_type,risk_entry,stop_loss,InpRiskPercent,
+      aggregate_risk,InpAggregateRiskCapPercent,true,
+      InpMaxMarginFraction,risk) || !risk.allowed)
+   {
+      Print("V29 entry blocked by risk sizing: "+risk.reason);
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      return false;
+   }
+
+   if(!V28_TryAcquireEntryLock(30))
+   {
+      Print("V29 entry blocked: global entry lock unavailable.");
+      return false;
+   }
+
+   // Re-read the durable setup record only after acquiring the shared lock.
+   // This prevents a second EA instance with stale RAM state from submitting
+   // the same setup after a lease takeover or terminal scheduling delay.
+   V28_PersistedSetup persisted_setup;
+   if(!V28_LoadSetup(InpSymbol,persisted_setup) ||
+      persisted_setup.setup_id!=g_m30.setup_id ||
+      persisted_setup.direction!=g_m30.direction)
+   {
+      V28_BlockNewEntries("Persisted M30 setup missing or inconsistent under entry lock");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   if(persisted_setup.state!=V28_STATE_WAITING_M5)
+   {
+      // Do not rewrite the persisted record from stale local RAM: it may
+      // contain a cancellation/expiry written by another EA instance.
+      g_m30.phase=V28_M30_INVALID;
+      g_m5.state=V28_M5_CANCELLED;
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   if(persisted_setup.entry_status!=V28_ENTRY_UNPROCESSED)
+   {
+      g_setup_entry_status=persisted_setup.entry_status;
+      if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+         V28_BlockNewEntries("Another instance has an unresolved IN_PROGRESS setup");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+
+   // H4 is contextual only in V29; no directional veto is applied here.
+
+   // Recheck the last fully closed M30 candle against the persisted
+   // protected swing, even if this EA instance missed the latest tick/bar.
+   MqlRates locked_m30_bar;
+   double locked_m30_atr=0.0;
+   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M30,locked_m30_bar) ||
+      !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,locked_m30_atr))
+   {
+      V28_BlockNewEntries("M30 data unavailable during final locked validation");
+      V28_ReleaseEntryLock();
+      return false;
+   }
+   const double locked_invalidation=
+      InpM30InvalidationBufferATR*locked_m30_atr;
+   const bool locked_m30_invalid=(persisted_setup.direction==V28_SETUP_BUY ?
+      locked_m30_bar.close<persisted_setup.protected_level-locked_invalidation :
+      locked_m30_bar.close>persisted_setup.protected_level+locked_invalidation);
+   if(locked_m30_invalid)
+   {
+      persisted_setup.state=V28_STATE_CANCELLED;
+      persisted_setup.entry_status=V28_ENTRY_REJECTED;
+      if(!V28_SaveSetup(persisted_setup))
+         V28_BlockNewEntries("Could not persist M30-invalidated setup under entry lock");
+      g_m30.phase=V28_M30_INVALID;
+      g_m5.state=V28_M5_CANCELLED;
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_ReleaseEntryLock();
+      return false;
+   }
+
+   bool success=false;
+   g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+   if(!V28_SaveCurrentM30Setup())
+   {
+      // Never submit an order if the anti-duplicate state cannot be
+      // durably written before the request reaches the trade server.
+      V28_BlockNewEntries("Execution or account state uncertain");
+      Print("V29 CRITICAL: could not persist IN_PROGRESS setup state; order not sent.");
+      if(!V28_ReleaseEntryLock())
+         V28_BlockNewEntries("Execution or account state uncertain");
+      return false;
+   }
+
+   // Recheck the core conditions after acquiring the shared lock.
+   int rechecked_count=0;
+   double rechecked_risk=0.0;
+   if(!V28_BuildOwnedInventory(rechecked_risk,rechecked_count) ||
+      rechecked_count>=InpMaxOpenPositions)
+   {
+      reason="Final position inventory/cap recheck failed under entry lock";
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+   }
+   else if(!V28_CheckMarketConditions(InpSymbol,order_type,
+                                      InpMaxSpreadPoints,
+                                      InpMaxQuoteAgeSeconds,reason) ||
+           !V28_CheckAccountModeForEntry(g_account,InpSymbol,
+                                         g_m30.direction,reason))
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      V28_SaveCurrentM30Setup();
+      Print("V29 final locked recheck failed: "+reason);
+   }
+   else
+   {
+      V28_NewsDecision final_news;
+      MqlTick final_tick;
+      ZeroMemory(final_tick);
+      V28_RiskDecision final_risk;
+      double final_tp=0.0;
+      const bool final_news_ok=V28_GetNewsDecision(
+         InpNewsLeadMinutes,InpNewsPostMinutes,final_news) &&
+         final_news.calendar_reliable && final_news.allow_new_entry;
+      const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
+         final_tick.bid>0.0 && final_tick.ask>0.0;
+      const bool final_market_ok=V28_CheckMarketConditions(
+         InpSymbol,order_type,InpMaxSpreadPoints,
+         InpMaxQuoteAgeSeconds,reason);
+      const double final_entry=(order_type==ORDER_TYPE_BUY ?
+         final_tick.ask : final_tick.bid);
+      const double final_risk_entry=(order_type==ORDER_TYPE_BUY ?
+         final_entry+InpMaxDeviationPoints*point :
+         final_entry-InpMaxDeviationPoints*point);
+      double final_structural_target=0.0;
+      const bool final_target_ok=(InpTakeProfitMode!=V28_TP_STRUCTURAL ||
+         V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
+                                  final_risk_entry,final_structural_target));
+
+      if(!final_news_ok || !final_quote_ok || !final_market_ok ||
+         final_risk_entry<=0.0 || !final_target_ok ||
+         !V28_CalculateRiskVolume(
+            InpSymbol,order_type,final_risk_entry,stop_loss,InpRiskPercent,
+            rechecked_risk,InpAggregateRiskCapPercent,true,
+            InpMaxMarginFraction,final_risk) ||
+         !final_risk.allowed ||
+         !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_risk_entry,
+                                stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
+      {
+         reason=(!final_news_ok ? "Final news check blocked entry" :
+                 (!final_quote_ok ? "Final quote unavailable" :
+                  "Final risk/TP recalculation failed"));
+         g_setup_entry_status=V28_ENTRY_REJECTED;
+         V28_SaveCurrentM30Setup();
+         Print("V29 final locked checks failed: "+reason);
+      }
+      else if(!V28_RenewEntryLock(30))
+      {
+         reason="Entry lock ownership lost before order submission";
+         g_setup_entry_status=V28_ENTRY_REJECTED;
+         V28_SaveCurrentM30Setup();
+      }
+      else
+      {
+      V28_TradeExecutionResult execution;
+      success=V28_SendProtectedMarketOrder(
+         InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
+         final_risk_entry,final_risk.estimated_risk_money,
+         EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,execution);
+
+      if(success && execution.position_ticket>0 &&
+         PositionSelectByTicket(execution.position_ticket))
+      {
+         V28_PositionPlan plan;
+         plan.position_identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+         plan.symbol=PositionGetString(POSITION_SYMBOL);
+         plan.direction=(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY ? 1 : -1);
+         plan.initial_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+         plan.initial_sl=PositionGetDouble(POSITION_SL);
+         plan.initial_tp=PositionGetDouble(POSITION_TP);
+         plan.initial_volume=PositionGetDouble(POSITION_VOLUME);
+         plan.initial_risk_distance=MathAbs(plan.initial_entry-plan.initial_sl);
+         plan.tp_mode=(int)InpTakeProfitMode;
+         plan.be_trigger_r=InpBreakEvenTriggerR;
+         plan.trailing_enabled=InpEnableATRTrailing;
+         plan.trailing_atr_multiple=InpTrailingATRMultiple;
+         plan.revision=(long)TimeLocal();
+
+         if(plan.position_identifier==0 || plan.initial_sl<=0.0 ||
+            plan.initial_risk_distance<=0.0 ||
+            !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
+         {
+            V28_BlockNewEntries("Execution or account state uncertain");
+            Print("V29 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
+         }
+         g_setup_entry_status=V28_ENTRY_EXECUTED;
+         if(!V28_SaveCurrentM30Setup())
+         {
+            V28_BlockNewEntries("Execution or account state uncertain");
+            Print("V29 CRITICAL: executed position found, but final setup status could not be persisted. New entries blocked.");
+         }
+         Print("V29 execution: "+execution.reason);
+      }
+      else
+      {
+         // IN_PROGRESS is reserved for genuinely uncertain server state.
+         // A confirmed rejection is terminal for this setup, not a phantom
+         // pending execution that would block the EA after every restart.
+         g_setup_entry_status=(execution.block_new_entries ?
+            V28_ENTRY_IN_PROGRESS : V28_ENTRY_REJECTED);
+         V28_SaveCurrentM30Setup();
+         if(execution.block_new_entries)
+            V28_BlockNewEntries("Execution or account state uncertain");
+         Print("V29 execution failed/uncertain: "+execution.reason);
+      }
+      }
+   }
+
+   if(!V28_ReleaseEntryLock())
+   {
+      V28_BlockNewEntries("Execution or account state uncertain");
+      Print("V29 CRITICAL: shared entry lock could not be released; new entries blocked.");
+   }
+   return success;
+}
+
+//+------------------------------------------------------------------+
+//| M5 signal processing                                             |
+//+------------------------------------------------------------------+
+void V28_ProcessNewM5Bar()
+{
+   if(g_m30.phase!=V28_M30_CONFIRMED ||
+      g_m30.direction!=(int)g_h4_bias ||
+      g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
+      return;
+
+   MqlRates bar;
+   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M5,bar))
+      return;
+   double atr_m5=0.0;
+   if(!V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5))
+      return;
+
+   datetime activation=g_m30.confirmation_time;
+   // A restored setup must not reuse an M5 pivot that formed while the
+   // terminal was offline. Require the pivot to be confirmed after the
+   // later of the original M30 activation and this terminal restart.
+   if(g_restored_activation_time>activation)
+      activation=g_restored_activation_time;
+   if(activation<=0) activation=TimeCurrent();
+
+   if(V28_ProcessM5Trigger(
+      InpSymbol,g_m30.setup_id,g_m30.direction,activation,bar,
+      InpM5PivotSize,InpStructureLookback,atr_m5,
+      InpM5BreakBufferATR,g_m5))
+   {
+      PrintFormat("V29 M5 signal confirmed | setup=%I64u | time=%s",
+                  g_m30.setup_id,
+                  TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES));
+      V28_ExecuteConfirmedSignal(atr_m5);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Position management                                              |
+//+------------------------------------------------------------------+
+void V28_ManageAllOwnedPositions()
+{
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+      {
+         V28_BlockNewEntries("Execution or account state uncertain");
+         continue;
+      }
+      if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER)
+         continue;
+
+      string reason;
+      if(!V28_ManagePosition(ticket,EA_MAGIC_NUMBER,14,reason))
+      {
+         PrintFormat("V29 position management warning | ticket=%I64u | %s",
+                     ticket,reason);
+         V28_BlockNewEntries("Execution or account state uncertain");
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Expert lifecycle                                                 |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(InpSymbol=="" ||
+      InpRiskPercent<=0.0 ||
+      InpAggregateRiskCapPercent<=0.0 ||
+      InpMaxOpenPositions<1 ||
+      InpMaxSpreadPoints<=0.0 ||
+      InpMaxQuoteAgeSeconds<1 ||
+      InpMaxMarginFraction<=0.0 ||
+      InpMaxMarginFraction>1.0 ||
+      InpMaxDeviationPoints<0 ||
+      InpH4PivotLeft<1 || InpH4PivotRight<1 ||
+      InpH1PivotSize<1 || InpM30PivotSize<1 || InpM5PivotSize<1 ||
+      InpStructureLookback<60 ||
+      (InpH1CorrectionEndMethod!=1 && InpH1CorrectionEndMethod!=2) ||
+      InpM30RetestExpiryBars<1 ||
+      InpM30RetestToleranceATR<0.0 ||
+      (InpM30RetestConfirmationMode!=1 &&
+       InpM30RetestConfirmationMode!=2) ||
+      InpM30PostWickExpiryBars<1 ||
+      InpM5SL_ATR_Margin<0.0 ||
+      InpNewsLeadMinutes<0 || InpNewsPostMinutes<0 ||
+      InpLossPauseAfter<1 || InpHistoryLookbackDays<1 ||
+      InpBreakEvenTriggerR<0.0 || InpTrailingATRMultiple<0.0)
+   {
+      Print("V29 INIT FAILED: one or more input parameters are invalid.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
+   if(!SymbolSelect(InpSymbol,true))
+   {
+      Print("V29 INIT FAILED: cannot select "+InpSymbol);
+      return INIT_FAILED;
+   }
+
+   if(!V28_ReadAccountIdentity(g_account))
+   {
+      Print("V29 INIT FAILED: account identity unavailable.");
+      return INIT_FAILED;
+   }
+
+   string magic_reason;
+   if(!V28_CheckMagicNumberAvailable(EA_MAGIC_NUMBER,magic_reason))
+   {
+      Print("V29 INIT FAILED: "+magic_reason);
+      return INIT_FAILED;
+   }
+   g_magic_approved=true;
+
+   if(!V28_InitEntryLock(EA_MAGIC_NUMBER))
+   {
+      Print("V29 INIT FAILED: shared entry lock unavailable.");
+      return INIT_FAILED;
+   }
+   if(V28_IsGlobalEntryBlocked())
+   {
+      g_block_new_entries=true;
+      Print("V29 SAFETY: persistent global entry block is active; existing positions will still be managed.");
+   }
+
+   V28_ResetH1Correction(g_h1,InpSymbol,V28_BIAS_NEUTRAL);
+   V28_ResetM30Setup(g_m30,InpSymbol);
+   V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+   V28_RestoreM30Setup();
+
+   g_last_h1_closed_bar=iTime(InpSymbol,PERIOD_H1,1);
+   g_last_m30_closed_bar=iTime(InpSymbol,PERIOD_M30,1);
+   g_last_m5_closed_bar=iTime(InpSymbol,PERIOD_M5,1);
+
+   if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
+                                           InpMaxDeviationPoints))
+      V28_BlockNewEntries("Execution or account state uncertain");
+
+   EventSetTimer(1);
+   PrintFormat("V29 initialized | account=%I64d | server=%s | demo_only=%s | entries_enabled=%s | magic=%I64u",
+      g_account.login,g_account.server,
+      (AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO ? "YES" : "NO"),
+      (InpEnableNewEntries ? "YES" : "NO"),EA_MAGIC_NUMBER);
+   Print("V29 integrated build loaded. Compilation and demo validation are still required.");
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   if(g_v28_lock_owned)
+      V28_ReleaseEntryLock();
+}
+
+void OnTick()
+{
+   if(_Symbol!=InpSymbol)
+      return;
+
+   V28_CheckIntrabarRetest();
+
+   const datetime m30_time=iTime(InpSymbol,PERIOD_M30,1);
+   if(m30_time>0 && m30_time!=g_last_m30_closed_bar)
+   {
+      g_last_m30_closed_bar=m30_time;
+      V28_ProcessNewM30Bar();
+   }
+
+   const datetime m5_time=iTime(InpSymbol,PERIOD_M5,1);
+   if(m5_time>0 && m5_time!=g_last_m5_closed_bar)
+   {
+      g_last_m5_closed_bar=m5_time;
+      V28_ProcessNewM5Bar();
+   }
+
+   if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
+                                            InpMaxDeviationPoints))
+      V28_BlockNewEntries("Execution or account state uncertain");
+
+   // If a signal was confirmed while entries were disabled, process it
+   // only after the user explicitly enables demo entries and while fresh.
+   if(InpEnableNewEntries &&
+      g_m5.state==V28_M5_SIGNAL_CONFIRMED &&
+      g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+   {
+      double atr_pending=0.0;
+      if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending))
+         V28_ExecuteConfirmedSignal(atr_pending);
+   }
+
+   V28_ManageAllOwnedPositions();
+}
+
+void OnTimer()
+{
+   if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
+                                            InpMaxDeviationPoints))
+      V28_BlockNewEntries("Execution or account state uncertain");
+   V28_ManageAllOwnedPositions();
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   // Rebuild actual account state after every server-side trade event.
+   double risk=0.0;
+   int count=0;
+   if(!V28_BuildOwnedInventory(risk,count))
+      V28_BlockNewEntries("Execution or account state uncertain");
+}
+//+------------------------------------------------------------------+
