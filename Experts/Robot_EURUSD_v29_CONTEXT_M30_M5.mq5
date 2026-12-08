@@ -4979,6 +4979,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       MqlTick final_tick;
       ZeroMemory(final_tick);
       V28_RiskDecision final_risk;
+      final_risk.reason="Final risk calculation not completed";
       double final_tp=0.0;
       const bool final_news_ok=V28_GetNewsDecision(
          InpNewsLeadMinutes,InpNewsPostMinutes,final_news) &&
