@@ -5034,7 +5034,6 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 void V28_ProcessNewM5Bar()
 {
    if(g_m30.phase!=V28_M30_CONFIRMED ||
-      g_m30.direction!=(int)g_h4_bias ||
       g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
       return;
 
