@@ -4437,7 +4437,8 @@ void V28_ProcessNewH1Bar()
 //+------------------------------------------------------------------+
 bool V28_StartM30FromClosedBar(const MqlRates &bar,
                                const double atr_m30,
-                               const int direction)
+                               const int direction,
+                               const bool allow_wick_only)
 {
    const bool bullish=(direction>0);
    V28_SwingPoint latest,previous;
@@ -4481,6 +4482,10 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
       }
       return started;
    }
+
+   // Confirmed close-BOS checks in both directions run before wick-only events.
+   if(!allow_wick_only)
+      return false;
 
    const bool wick_only=(bullish ?
       (previous_close<=latest.price && bar.high>latest.price && bar.close<=latest.price) :
@@ -4537,10 +4542,15 @@ void V28_ProcessNewM30Bar()
       }
    }
 
-   // H4/H1 are context only. Detect bullish and bearish M30 setups independently.
-   if(V28_StartM30FromClosedBar(bar,atr_m30,1))
+   // Prioritize confirmed candle-close BOS in both directions.
+   if(V28_StartM30FromClosedBar(bar,atr_m30,1,false))
       return;
-   if(V28_StartM30FromClosedBar(bar,atr_m30,-1))
+   if(V28_StartM30FromClosedBar(bar,atr_m30,-1,false))
+      return;
+   // Consider wick-only events only after both close-BOS checks.
+   if(V28_StartM30FromClosedBar(bar,atr_m30,1,true))
+      return;
+   if(V28_StartM30FromClosedBar(bar,atr_m30,-1,true))
       return;
 
    if(g_m30.phase==V28_M30_POST_WICK)
