@@ -4184,6 +4184,8 @@ bool g_magic_approved=false;
 int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
 datetime g_restored_activation_time=0;
 int g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
+datetime g_last_entry_wait_log=0;
+string g_last_entry_wait_reason="";
 
 void V28_BlockNewEntries(const string reason)
 {
@@ -4329,6 +4331,34 @@ bool V28_SaveCurrentM30Setup()
    if(!saved)
       V28_BlockNewEntries("M30 setup persistence failed");
    return saved;
+}
+
+void V28_LogTemporaryEntryBlock(const string reason)
+{
+   const datetime now=TimeCurrent();
+   if(reason!=g_last_entry_wait_reason ||
+      now<=0 || g_last_entry_wait_log<=0 ||
+      now-g_last_entry_wait_log>=60)
+   {
+      Print("V29 entry waiting (signal remains eligible): "+reason);
+      g_last_entry_wait_reason=reason;
+      g_last_entry_wait_log=now;
+   }
+}
+
+// Call only after acquiring the shared entry lock and before any order
+// request has been sent. Preserve the signal for retry if this save works.
+bool V28_KeepSignalPendingForRetry(const string reason)
+{
+   g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+   if(!V28_SaveCurrentM30Setup())
+   {
+      V28_BlockNewEntries("Could not persist retryable M5 signal state");
+      Print("V29 CRITICAL: retryable signal state could not be persisted.");
+      return false;
+   }
+   V28_LogTemporaryEntryBlock(reason);
+   return true;
 }
 
 bool V28_RestoreM30Setup()
@@ -4721,9 +4751,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       EA_MAGIC_NUMBER,InpLossPauseAfter,InpHistoryLookbackDays,true,
       loss_reason))
    {
-      Print("V29 entry blocked by loss-streak control: "+loss_reason);
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Loss-streak history/pause check: "+loss_reason);
       return false;
    }
 
@@ -4731,9 +4759,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(!V28_GetNewsDecision(InpNewsLeadMinutes,InpNewsPostMinutes,news) ||
       !news.calendar_reliable || !news.allow_new_entry)
    {
-      Print("V29 entry blocked by news filter: "+news.reason);
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("News filter: "+news.reason);
       return false;
    }
 
@@ -4744,18 +4770,14 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                                  InpMaxSpreadPoints,
                                  InpMaxQuoteAgeSeconds,reason))
    {
-      Print("V29 entry blocked by market conditions: "+reason);
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Market conditions: "+reason);
       return false;
    }
 
    if(!V28_CheckAccountModeForEntry(g_account,InpSymbol,
                                     g_m30.direction,reason))
    {
-      Print("V29 entry blocked by account mode: "+reason);
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Account mode/position conflict: "+reason);
       return false;
    }
 
@@ -4769,9 +4791,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
    if(owned_count>=InpMaxOpenPositions)
    {
-      Print("V29 entry blocked: global EA position cap reached.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Global EA position cap reached.");
       return false;
    }
 
@@ -4781,9 +4801,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                                InpStructureLookback,atr_m5,
                                InpM5SL_ATR_Margin,stop_loss))
    {
-      Print("V29 entry rejected: structural M5 stop unavailable.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Structural M5 stop/data not available yet.");
       return false;
    }
 
@@ -4802,16 +4820,14 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    MqlTick tick;
    if(!SymbolInfoTick(InpSymbol,tick) || tick.bid<=0.0 || tick.ask<=0.0)
    {
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("No valid live quote; retrying while signal is fresh.");
       return false;
    }
    const double entry=(order_type==ORDER_TYPE_BUY ? tick.ask : tick.bid);
    const double point=SymbolInfoDouble(InpSymbol,SYMBOL_POINT);
    if(point<=0.0)
    {
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Symbol point size unavailable; retrying.");
       return false;
    }
    // Size and target from the worst fill permitted by the deviation limit.
@@ -4820,8 +4836,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       entry-InpMaxDeviationPoints*point);
    if(risk_entry<=0.0)
    {
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Risk-sized entry price is invalid; retrying.");
       return false;
    }
 
@@ -4852,9 +4867,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       aggregate_risk,InpAggregateRiskCapPercent,true,
       InpMaxMarginFraction,risk) || !risk.allowed)
    {
-      Print("V29 entry blocked by risk sizing: "+risk.reason);
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_LogTemporaryEntryBlock("Risk sizing temporarily unavailable: "+risk.reason);
       return false;
    }
 
@@ -4942,12 +4955,15 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    // Recheck the core conditions after acquiring the shared lock.
    int rechecked_count=0;
    double rechecked_risk=0.0;
-   if(!V28_BuildOwnedInventory(rechecked_risk,rechecked_count) ||
-      rechecked_count>=InpMaxOpenPositions)
+   if(!V28_BuildOwnedInventory(rechecked_risk,rechecked_count))
    {
-      reason="Final position inventory/cap recheck failed under entry lock";
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V28_BlockNewEntries("Final position inventory/risk is unknown under entry lock");
+      reason="Final position inventory/risk recheck is unreliable";
+   }
+   else if(rechecked_count>=InpMaxOpenPositions)
+   {
+      reason="Global EA position cap reached during final locked recheck";
+      V28_KeepSignalPendingForRetry(reason);
    }
    else if(!V28_CheckMarketConditions(InpSymbol,order_type,
                                       InpMaxSpreadPoints,
@@ -4955,9 +4971,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
            !V28_CheckAccountModeForEntry(g_account,InpSymbol,
                                          g_m30.direction,reason))
    {
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
-      Print("V29 final locked recheck failed: "+reason);
+      V28_KeepSignalPendingForRetry("Final locked market/account check: "+reason);
    }
    else
    {
@@ -4984,22 +4998,30 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
                                   final_risk_entry,final_structural_target));
 
-      if(!final_news_ok || !final_quote_ok || !final_market_ok ||
-         final_risk_entry<=0.0 || !final_target_ok ||
-         !V28_CalculateRiskVolume(
+      const bool final_risk_ok=(final_risk_entry>0.0 &&
+         V28_CalculateRiskVolume(
             InpSymbol,order_type,final_risk_entry,stop_loss,InpRiskPercent,
             rechecked_risk,InpAggregateRiskCapPercent,true,
-            InpMaxMarginFraction,final_risk) ||
-         !final_risk.allowed ||
-         !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_risk_entry,
-                                stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
+            InpMaxMarginFraction,final_risk) && final_risk.allowed);
+
+      if(!final_news_ok || !final_quote_ok || !final_market_ok ||
+         final_risk_entry<=0.0 || !final_risk_ok)
       {
-         reason=(!final_news_ok ? "Final news check blocked entry" :
+         reason=(!final_news_ok ? "Final news check temporarily blocked entry" :
                  (!final_quote_ok ? "Final quote unavailable" :
-                  "Final risk/TP recalculation failed"));
+                  (!final_market_ok ? "Final market conditions blocked entry" :
+                   (!final_risk_ok ? "Final risk sizing unavailable: "+final_risk.reason :
+                    "Final risk-sized entry price is invalid"))));
+         V28_KeepSignalPendingForRetry(reason);
+      }
+      else if(!final_target_ok ||
+              !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_risk_entry,
+                                     stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
+      {
+         reason="Final structural target or take-profit calculation failed";
          g_setup_entry_status=V28_ENTRY_REJECTED;
          V28_SaveCurrentM30Setup();
-         Print("V29 final locked checks failed: "+reason);
+         Print("V29 final permanent signal check failed: "+reason);
       }
       else if(!V28_RenewEntryLock(30))
       {
