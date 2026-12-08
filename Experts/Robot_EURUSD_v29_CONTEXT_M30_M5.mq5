@@ -1090,7 +1090,7 @@ enum V28_H1Phase
 struct V28_H1Correction
 {
    string symbol;
-   V28_MarketBias h4_bias;
+   V28_MarketBias reference_bias;
    V28_H1Phase phase;
    datetime wick_time;
    double wick_extreme;
@@ -1103,10 +1103,10 @@ struct V28_H1Correction
 
 void V28_ResetH1Correction(V28_H1Correction &state,
                            const string symbol,
-                           const V28_MarketBias bias)
+                           const V28_MarketBias reference_bias)
 {
    state.symbol=symbol;
-   state.h4_bias=bias;
+   state.reference_bias=reference_bias;
    state.phase=V28_H1_WAIT_CORRECTION;
    state.wick_time=0;
    state.wick_extreme=0.0;
@@ -1114,13 +1114,13 @@ void V28_ResetH1Correction(V28_H1Correction &state,
    state.choch_time=0;
    state.choch_extreme=0.0;
    state.correction_end_time=0;
-   state.reason="Waiting for H1 correction in H4 direction";
+   state.reason="Waiting for H1 correction relative to its own structure";
 }
 
 // Process one CLOSED H1 candle. correction_end_method:
 // 1 = close beyond latest opposing swing; 2 = CHoCH + confirmed HL/LH
 bool V28_ProcessH1Correction(const string symbol,
-                             const V28_MarketBias h4_bias,
+                             const V28_MarketBias reference_bias,
                              const MqlRates &closed_bar,
                              const int pivot_size,
                              const int lookback,
@@ -1134,15 +1134,15 @@ bool V28_ProcessH1Correction(const string symbol,
       correction_end_method!=2) || end_buffer_atr<0.0 || atr_h1<=0.0)
       return false;
 
-   if(h4_bias==V28_BIAS_NEUTRAL)
+   if(reference_bias==V28_BIAS_NEUTRAL)
    {
       state.phase=V28_H1_PAUSED;
-      state.reason="H4 neutral: pause new H1 validation";
+      state.reason="H1 structure is mixed or neutral; context only";
       return false;
    }
 
-   if(state.symbol!=symbol || state.h4_bias!=h4_bias)
-      V28_ResetH1Correction(state,symbol,h4_bias);
+   if(state.symbol!=symbol || state.reference_bias!=reference_bias)
+      V28_ResetH1Correction(state,symbol,reference_bias);
 
    if(state.phase==V28_H1_PAUSED)
       state.phase=V28_H1_WAIT_CORRECTION;
@@ -1163,7 +1163,7 @@ bool V28_ProcessH1Correction(const string symbol,
       return false;
    }
 
-   const bool bullish=(h4_bias==V28_BIAS_BULLISH);
+   const bool bullish=(reference_bias==V28_BIAS_BULLISH);
    const double end_buffer=end_buffer_atr*atr_h1;
 
    if(state.phase==V28_H1_WAIT_CORRECTION)
@@ -4369,19 +4369,52 @@ void V28_ProcessNewH1Bar()
       return;
    }
 
+   // H4 is refreshed for display/context only. It never controls H1 analysis.
    V28_StructureSnapshot h4;
-   if(!V28_GetH4Bias(InpSymbol,InpH4PivotLeft,InpH4PivotRight,
-                     InpStructureLookback,h4) || !h4.reliable)
-   {
+   if(V28_GetH4Bias(InpSymbol,InpH4PivotLeft,InpH4PivotRight,
+                    InpStructureLookback,h4) && h4.reliable)
+      g_h4_bias=h4.bias;
+   else
       g_h4_bias=V28_BIAS_NEUTRAL;
-      Print("V29 context: H4 structure unavailable; M30/M5 entries are not gated by H4.");
+
+   // H1 derives its own bias from confirmed H1 swing highs and lows.
+   V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
+   const bool have_highs=V28_GetLastTwoPivots(
+      InpSymbol,PERIOD_H1,true,InpH1PivotSize,InpH1PivotSize,
+      InpStructureLookback,latest_high,previous_high);
+   const bool have_lows=V28_GetLastTwoPivots(
+      InpSymbol,PERIOD_H1,false,InpH1PivotSize,InpH1PivotSize,
+      InpStructureLookback,latest_low,previous_low);
+
+   if(!have_highs || !have_lows)
+   {
+      g_h1.phase=V28_H1_PAUSED;
+      g_h1.reason="Insufficient confirmed H1 pivots; context unavailable";
+      PrintFormat("V29 H1 context | H4=%d | H1=unavailable | M30/M5 remains independent",
+                  (int)g_h4_bias);
       return;
    }
 
-   // V29 POLICY: H4 is context only. A change or neutral reading on H4
-   // must never cancel an otherwise valid M30/M5 setup or block entries.
-   // Keep the latest reading for display/diagnostics only.
-   g_h4_bias=h4.bias;
+   const bool higher_high=latest_high.price>previous_high.price;
+   const bool higher_low=latest_low.price>previous_low.price;
+   const bool lower_high=latest_high.price<previous_high.price;
+   const bool lower_low=latest_low.price<previous_low.price;
+
+   V28_MarketBias h1_bias=V28_BIAS_NEUTRAL;
+   if(higher_high && higher_low)
+      h1_bias=V28_BIAS_BULLISH;
+   else if(lower_high && lower_low)
+      h1_bias=V28_BIAS_BEARISH;
+
+   if(h1_bias==V28_BIAS_NEUTRAL)
+   {
+      g_h1.phase=V28_H1_PAUSED;
+      g_h1.reason="H1 structure mixed or neutral; informational context only";
+      PrintFormat("V29 H1 context | H4=%d | H1=neutral | M30/M5 remains independent",
+                  (int)g_h4_bias);
+      return;
+   }
+
    double atr_h1=0.0;
    if(!V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1))
    {
@@ -4389,25 +4422,16 @@ void V28_ProcessNewH1Bar()
       return;
    }
 
-   // Convert the MqlRates bar-open timestamp to its actual close time.
-   // Pivot confirmation timestamps are measured at the close of the
-   // final right-side candle, so this avoids a one-hour late H1 decision.
    MqlRates h1_closed=h1bar;
    h1_closed.time+=PeriodSeconds(PERIOD_H1);
 
-   if(!V28_ProcessH1Correction(
-      InpSymbol,g_h4_bias,h1_closed,InpH1PivotSize,InpStructureLookback,
-      InpH1CorrectionEndMethod,InpH1EndBufferATR,atr_h1,g_h1))
-   {
-      PrintFormat("V29 H1 | bias=%d | phase=%d | %s",
-                  (int)g_h4_bias,(int)g_h1.phase,g_h1.reason);
-   }
-   else
-   {
-      PrintFormat("V29 H1 correction ended | %s",g_h1.reason);
-   }
-}
+   V28_ProcessH1Correction(
+      InpSymbol,h1_bias,h1_closed,InpH1PivotSize,InpStructureLookback,
+      InpH1CorrectionEndMethod,InpH1EndBufferATR,atr_h1,g_h1);
 
+   PrintFormat("V29 H1 context | H4=%d (context only) | H1=%d | phase=%d | %s",
+               (int)g_h4_bias,(int)h1_bias,(int)g_h1.phase,g_h1.reason);
+}
 //+------------------------------------------------------------------+
 //| M30 BOS, post-wick and retest processing                          |
 //+------------------------------------------------------------------+
