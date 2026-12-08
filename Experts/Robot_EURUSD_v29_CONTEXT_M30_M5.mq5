@@ -2136,14 +2136,12 @@ bool V28_CountOwnedPositions(const ulong magic_number,
 //+------------------------------------------------------------------+
 bool V28_CheckMarketConditions(const string symbol,
                                const ENUM_ORDER_TYPE order_type,
-                               const double max_normal_spread_points,
-                               const double max_news_spread_points,
+                               const double max_allowed_spread_points,
                                const int max_quote_age_seconds,
                                string &reason)
 {
    reason="";
-   if(symbol=="" || max_normal_spread_points<=0.0 ||
-      max_news_spread_points<max_normal_spread_points ||
+   if(symbol=="" || max_allowed_spread_points<=0.0 ||
       max_quote_age_seconds<=0)
    {
       reason="Invalid market-condition parameters";
@@ -2165,9 +2163,12 @@ bool V28_CheckMarketConditions(const string symbol,
    }
 
    const datetime now=TimeCurrent();
-   if(now<=0 || now-(datetime)tick.time>max_quote_age_seconds)
+   const long quote_age_seconds=(long)(now-(datetime)tick.time);
+   if(now<=0 || quote_age_seconds<0 ||
+      quote_age_seconds>max_quote_age_seconds)
    {
-      reason="Quote is stale";
+      reason=StringFormat("Quote is stale or clock-inconsistent (%I64d s; max %d s)",
+                          quote_age_seconds,max_quote_age_seconds);
       return false;
    }
 
@@ -2179,19 +2180,11 @@ bool V28_CheckMarketConditions(const string symbol,
    }
 
    const double spread_points=(tick.ask-tick.bid)/point;
-   // Three spread tiers: NORMAL (<= normal ceiling), NEWS/elevated
-   // (between ceilings), and DANGER (above the hard ceiling).
-   // The independent economic-calendar filter still controls news-event risk.
-   if(spread_points>max_news_spread_points)
+   if(spread_points>max_allowed_spread_points)
    {
-      reason=StringFormat("DANGER spread: %.1f points (hard ceiling %.1f)",
-                          spread_points,max_news_spread_points);
+      reason=StringFormat("Spread %.1f points exceeds the active mode ceiling %.1f",
+                          spread_points,max_allowed_spread_points);
       return false;
-   }
-   if(spread_points>max_normal_spread_points)
-   {
-      // Elevated/NEWS spread tier: permitted only below the hard ceiling.
-      // This tier is based on spread size, not a claim that a news event exists.
    }
 
    const ENUM_SYMBOL_TRADE_MODE trade_mode=(ENUM_SYMBOL_TRADE_MODE)
@@ -2658,14 +2651,14 @@ bool V28_GetNewsDecision(const int lead_minutes,
 {
    decision.mode=V28_NEWS_NORMAL;
    decision.calendar_reliable=false;
-   decision.allow_new_entry=false;
+   decision.allow_new_entry=true;
    decision.next_event_time=0;
    decision.next_event_name="";
-   decision.reason="Calendar not checked";
+   decision.reason="Calendar unavailable; continue in NORMAL mode";
 
    if(lead_minutes<0 || post_minutes<0)
    {
-      decision.mode=V28_NEWS_DANGER;
+      decision.allow_new_entry=false;
       decision.reason="Invalid news-window configuration";
       return false;
    }
@@ -2673,14 +2666,11 @@ bool V28_GetNewsDecision(const int lead_minutes,
    const datetime now=TimeTradeServer();
    if(now<=0)
    {
-      decision.mode=V28_NEWS_DANGER;
-      decision.reason="Trade-server time unavailable";
-      return false;
+      Print("V29 calendar unavailable: trade-server time unavailable; NORMAL mode retained.");
+      return true;
    }
 
    MqlCalendarValue values[];
-   // Include events approaching within the lead window and events that
-   // occurred within the post-event protection window.
    const datetime from_time=now-post_minutes*60;
    const datetime to_time=now+lead_minutes*60;
 
@@ -2688,10 +2678,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
    const int count=CalendarValueHistory(values,from_time,to_time,NULL,"EUR");
    if(count<0)
    {
-      decision.mode=V28_NEWS_DANGER;
       decision.reason=StringFormat(
-         "EUR calendar query failed; block entries (error %d)",GetLastError());
-      return false;
+         "EUR calendar unavailable (error %d); NORMAL mode retained",GetLastError());
+      Print("V29 "+decision.reason);
+      return true;
    }
 
    MqlCalendarValue usd_values[];
@@ -2700,48 +2690,38 @@ bool V28_GetNewsDecision(const int lead_minutes,
       usd_values,from_time,to_time,NULL,"USD");
    if(usd_count<0)
    {
-      decision.mode=V28_NEWS_DANGER;
       decision.reason=StringFormat(
-         "USD calendar query failed; block entries (error %d)",GetLastError());
-      return false;
+         "USD calendar unavailable (error %d); NORMAL mode retained",GetLastError());
+      Print("V29 "+decision.reason);
+      return true;
    }
 
    decision.calendar_reliable=true;
    decision.allow_new_entry=true;
+   decision.reason="No medium/high-impact EUR/USD event in configured window";
 
    for(int pass=0;pass<2;pass++)
    {
       const int total=(pass==0 ? count : usd_count);
       for(int i=0;i<total;i++)
       {
-         ulong event_id=0;
-         datetime event_time=0;
-         if(pass==0)
-         {
-            event_id=values[i].event_id;
-            event_time=values[i].time;
-         }
-         else
-         {
-            event_id=usd_values[i].event_id;
-            event_time=usd_values[i].time;
-         }
+         const ulong event_id=(pass==0 ? values[i].event_id : usd_values[i].event_id);
+         const datetime event_time=(pass==0 ? values[i].time : usd_values[i].time);
+         if(event_time<=0) continue;
 
          MqlCalendarEvent event;
          if(!CalendarEventById(event_id,event))
          {
-            decision.mode=V28_NEWS_DANGER;
-            decision.allow_new_entry=false;
-            decision.reason="Calendar event details unavailable; block entries";
             decision.calendar_reliable=false;
-            return false;
+            decision.mode=V28_NEWS_NORMAL;
+            decision.allow_new_entry=true;
+            decision.reason="Calendar event details unavailable; NORMAL mode retained";
+            Print("V29 "+decision.reason);
+            return true;
          }
 
          if(event.importance==CALENDAR_IMPORTANCE_LOW)
             continue;
-
-         
-         if(event_time<=0) continue;
 
          if(decision.next_event_time==0 ||
             MathAbs((double)(event_time-now))<
@@ -2753,24 +2733,18 @@ bool V28_GetNewsDecision(const int lead_minutes,
 
          if(event.importance==CALENDAR_IMPORTANCE_HIGH)
          {
-            decision.mode=V28_NEWS_MODE_NEWS;
-            decision.allow_new_entry=false;
-            decision.reason="High-impact EUR/USD event window";
-         }
-         else if(event.importance==CALENDAR_IMPORTANCE_MODERATE &&
-                 decision.mode!=V28_NEWS_DANGER)
-         {
             decision.mode=V28_NEWS_DANGER;
             decision.allow_new_entry=false;
-            decision.reason="Medium-impact EUR/USD event: danger mode";
+            decision.reason="High-impact EUR/USD event: DANGER mode";
+         }
+         else if(event.importance==CALENDAR_IMPORTANCE_MODERATE &&
+                 decision.mode==V28_NEWS_NORMAL)
+         {
+            decision.mode=V28_NEWS_MODE_NEWS;
+            decision.allow_new_entry=true;
+            decision.reason="Medium-impact EUR/USD event: NEWS mode";
          }
       }
-   }
-
-   if(decision.mode==V28_NEWS_NORMAL)
-   {
-      decision.allow_new_entry=true;
-      decision.reason="No high- or medium-impact EUR/USD event in configured window";
    }
 
    return true;
@@ -4149,7 +4123,7 @@ input int    InpMaxOpenPositions=1;
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=10.0;
 input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
-input int    InpMaxQuoteAgeSeconds=10;
+input int    InpMaxQuoteAgeSeconds=3; // provisional freshness ceiling; validate on demo
 input double InpMaxMarginFraction=0.50;
 input int    InpMaxDeviationPoints=10;
 
@@ -4827,7 +4801,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_NewsDecision news;
    if(!V28_GetNewsDecision(InpNewsLeadMinutes,InpNewsPostMinutes,news) ||
-      !news.calendar_reliable || !news.allow_new_entry)
+      !news.allow_new_entry)
    {
       V28_LogTemporaryEntryBlock("News filter: "+news.reason);
       return false;
@@ -4835,10 +4809,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    const ENUM_ORDER_TYPE order_type=(g_m30.direction==1 ?
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   const double active_spread_limit=(news.mode==V28_NEWS_MODE_NEWS ?
+      InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
    string reason;
    if(!V28_CheckMarketConditions(InpSymbol,order_type,
-                                 InpMaxSpreadNormalPoints,
-                                 InpMaxSpreadNewsPoints,
+                                 active_spread_limit,
                                  InpMaxQuoteAgeSeconds,reason))
    {
       V28_LogTemporaryEntryBlock("Market conditions: "+reason);
@@ -5037,8 +5012,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       V28_KeepSignalPendingForRetry(reason);
    }
    else if(!V28_CheckMarketConditions(InpSymbol,order_type,
-                                      InpMaxSpreadNormalPoints,
-                                 InpMaxSpreadNewsPoints,
+                                      InpMaxSpreadNewsPoints,
                                       InpMaxQuoteAgeSeconds,reason) ||
            !V28_CheckAccountModeForEntry(g_account,InpSymbol,
                                          g_m30.direction,reason))
@@ -5055,12 +5029,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       double final_tp=0.0;
       const bool final_news_ok=V28_GetNewsDecision(
          InpNewsLeadMinutes,InpNewsPostMinutes,final_news) &&
-         final_news.calendar_reliable && final_news.allow_new_entry;
+         final_news.allow_new_entry;
+      const double final_spread_limit=(final_news.mode==V28_NEWS_MODE_NEWS ?
+         InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
       const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
          final_tick.bid>0.0 && final_tick.ask>0.0;
       const bool final_market_ok=V28_CheckMarketConditions(
-         InpSymbol,order_type,InpMaxSpreadNormalPoints,
-                                 InpMaxSpreadNewsPoints,
+         InpSymbol,order_type,final_spread_limit,
          InpMaxQuoteAgeSeconds,reason);
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
