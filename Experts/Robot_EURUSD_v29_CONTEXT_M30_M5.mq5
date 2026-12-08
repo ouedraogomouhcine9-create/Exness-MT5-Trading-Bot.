@@ -220,7 +220,7 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
       setup.entry_status>V28_ENTRY_EXPIRED)
       return false;
 
-   const string base=V28_SetupKey(setup.symbol,"S");
+   const string base=V28_SetupKey(setup.symbol,(setup.direction==V28_SETUP_BUY ? "B" : "L"));
    const string revision_key=base+".rev";
    // Use a sub-second revision token so two writes in the same second
    // cannot publish the same commit marker.
@@ -254,11 +254,11 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
    return true;
 }
 
-bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
+bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &setup)
 {
-   if(symbol=="") return false;
+   if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL)) return false;
 
-   const string base=V28_SetupKey(symbol,"S");
+   const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
    const string keys[17]=
    {
       base+".id",base+".dir",base+".created",base+".timer",
@@ -275,6 +275,7 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    setup.symbol=symbol;
    setup.setup_id=(ulong)GlobalVariableGet(base+".id");
    setup.direction=(int)GlobalVariableGet(base+".dir");
+   if(setup.direction!=direction) return false;
    setup.created_at=(datetime)GlobalVariableGet(base+".created");
    setup.timer_start_time=(datetime)GlobalVariableGet(base+".timer");
    setup.first_retest_at=(datetime)GlobalVariableGet(base+".retest");
@@ -314,13 +315,14 @@ bool V28_LoadSetup(const string symbol,V28_PersistedSetup &setup)
    return true;
 }
 
-bool V28_UpdateSetupEntryStatus(const string symbol,const int new_status)
+bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const int new_status)
 {
-   if(symbol=="" || new_status<V28_ENTRY_UNPROCESSED ||
+   if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) ||
+      new_status<V28_ENTRY_UNPROCESSED ||
       new_status>V28_ENTRY_EXPIRED)
       return false;
 
-   const string base=V28_SetupKey(symbol,"S");
+   const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
    const string revision_key=base+".rev";
    if(!GlobalVariableCheck(revision_key) ||
       !GlobalVariableCheck(base+".id"))
@@ -1483,7 +1485,7 @@ bool V28_StartDirectM30Setup(const string symbol,
       return false;
 
    setup.symbol=symbol;
-   setup.setup_id=V28_MakeSetupId(symbol,confirmation_time);
+   setup.setup_id=V28_MakeSetupId(symbol,confirmation_time)+(direction>0 ? 1 : 2);
    setup.direction=direction;
    setup.phase=V28_M30_WAIT_M5_OPTIONAL_RETEST;
    setup.bos_confirmation_time=confirmation_time;
@@ -4174,6 +4176,11 @@ V28_AccountIdentity g_account;
 V28_H1Correction g_h1;
 V28_M30Setup g_m30;
 V28_M5Trigger g_m5;
+V28_M30Setup g_m30_by_direction[2];
+V28_M5Trigger g_m5_by_direction[2];
+int g_entry_status_by_direction[2]={V28_ENTRY_UNPROCESSED,V28_ENTRY_UNPROCESSED};
+datetime g_restored_activation_by_direction[2]={0,0};
+int g_active_setup_direction=0;
 V28_MarketBias g_h4_bias=V28_BIAS_NEUTRAL;
 
 datetime g_last_h1_closed_bar=0;
@@ -4186,6 +4193,35 @@ datetime g_restored_activation_time=0;
 int g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
 datetime g_last_entry_wait_log=0;
 string g_last_entry_wait_reason="";
+
+// The processing engine uses one active context at a time. BUY and SELL
+// retain independent setup, trigger, status and restart-activation state.
+int V28_DirectionIndex(const int direction)
+{
+   return (direction==V28_SETUP_BUY ? 0 : 1);
+}
+
+void V28_ActivateDirection(const int direction)
+{
+   const int index=V28_DirectionIndex(direction);
+   g_m30=g_m30_by_direction[index];
+   g_m5=g_m5_by_direction[index];
+   g_setup_entry_status=g_entry_status_by_direction[index];
+   g_restored_activation_time=g_restored_activation_by_direction[index];
+   g_active_setup_direction=direction;
+}
+
+void V28_StoreActiveDirection()
+{
+   if(g_active_setup_direction!=V28_SETUP_BUY &&
+      g_active_setup_direction!=V28_SETUP_SELL)
+      return;
+   const int index=V28_DirectionIndex(g_active_setup_direction);
+   g_m30_by_direction[index]=g_m30;
+   g_m5_by_direction[index]=g_m5;
+   g_entry_status_by_direction[index]=g_setup_entry_status;
+   g_restored_activation_by_direction[index]=g_restored_activation_time;
+}
 
 void V28_BlockNewEntries(const string reason)
 {
@@ -4361,11 +4397,19 @@ bool V28_KeepSignalPendingForRetry(const string reason)
    return true;
 }
 
-bool V28_RestoreM30Setup()
+bool V28_RestoreM30Setup(const int direction)
 {
+   V28_ActivateDirection(direction);
    V28_PersistedSetup p;
-   if(!V28_LoadSetup(InpSymbol,p))
+   if(!V28_LoadSetup(InpSymbol,direction,p))
+   {
+      V28_ResetM30Setup(g_m30,InpSymbol);
+      V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+      g_restored_activation_time=0;
+      V28_StoreActiveDirection();
       return false;
+   }
 
    V28_ResetM30Setup(g_m30,InpSymbol);
    g_m30.setup_id=p.setup_id;
@@ -4409,8 +4453,10 @@ bool V28_RestoreM30Setup()
 
    // After restart, require fresh M5 structure from now onward.
    g_restored_activation_time=TimeCurrent();
-   PrintFormat("V29 restored M30 setup | id=%I64u | phase=%d | entry_status=%d",
+   PrintFormat("V29 restored %s M30 setup | id=%I64u | phase=%d | entry_status=%d",
+               (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
                g_m30.setup_id,(int)g_m30.phase,g_setup_entry_status);
+   V28_StoreActiveDirection();
    return true;
 }
 
@@ -4497,6 +4543,14 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
                                const int direction,
                                const bool allow_wick_only)
 {
+   if(direction!=g_active_setup_direction)
+      return false;
+   // Do not overwrite an active setup in this direction. The other side
+   // has its own independent context and is still processed on this bar.
+   if(g_m30.phase!=V28_M30_IDLE &&
+      g_m30.phase!=V28_M30_INVALID &&
+      g_m30.phase!=V28_M30_EXPIRED)
+      return false;
    const bool bullish=(direction>0);
    V28_SwingPoint latest,previous;
    if(!V28_GetLastTwoPivots(InpSymbol,PERIOD_M30,bullish,
@@ -4556,7 +4610,7 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
                               bar.time+PeriodSeconds(PERIOD_M30),
                               InpM30PostWickExpiryBars,g_m30))
       {
-         g_m30.setup_id=V28_MakeSetupId(InpSymbol,g_m30.wick_time);
+         g_m30.setup_id=V28_MakeSetupId(InpSymbol,g_m30.wick_time)+(direction>0 ? 1 : 2);
          g_m30.retest_zone_low=g_m30.bos_level;
          g_m30.retest_zone_high=g_m30.bos_level;
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
@@ -4881,7 +4935,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    // This prevents a second EA instance with stale RAM state from submitting
    // the same setup after a lease takeover or terminal scheduling delay.
    V28_PersistedSetup persisted_setup;
-   if(!V28_LoadSetup(InpSymbol,persisted_setup) ||
+   if(!V28_LoadSetup(InpSymbol,g_m30.direction,persisted_setup) ||
       persisted_setup.setup_id!=g_m30.setup_id ||
       persisted_setup.direction!=g_m30.direction)
    {
@@ -5224,7 +5278,16 @@ int OnInit()
    V28_ResetH1Correction(g_h1,InpSymbol,V28_BIAS_NEUTRAL);
    V28_ResetM30Setup(g_m30,InpSymbol);
    V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
-   V28_RestoreM30Setup();
+   for(int side=0;side<2;side++)
+   {
+      V28_ResetM30Setup(g_m30_by_direction[side],InpSymbol);
+      V28_ResetM5Trigger(g_m5_by_direction[side],InpSymbol,0,0,0);
+      g_entry_status_by_direction[side]=V28_ENTRY_UNPROCESSED;
+      g_restored_activation_by_direction[side]=0;
+   }
+   V28_RestoreM30Setup(V28_SETUP_BUY);
+   V28_RestoreM30Setup(V28_SETUP_SELL);
+   V28_ActivateDirection(V28_SETUP_BUY);
 
    g_last_h1_closed_bar=iTime(InpSymbol,PERIOD_H1,1);
    g_last_m30_closed_bar=iTime(InpSymbol,PERIOD_M30,1);
@@ -5255,36 +5318,46 @@ void OnTick()
    if(_Symbol!=InpSymbol)
       return;
 
-   V28_CheckIntrabarRetest();
-
    const datetime m30_time=iTime(InpSymbol,PERIOD_M30,1);
-   if(m30_time>0 && m30_time!=g_last_m30_closed_bar)
-   {
+   const bool new_m30_bar=(m30_time>0 && m30_time!=g_last_m30_closed_bar);
+   if(new_m30_bar)
       g_last_m30_closed_bar=m30_time;
-      V28_ProcessNewM30Bar();
-   }
 
    const datetime m5_time=iTime(InpSymbol,PERIOD_M5,1);
-   if(m5_time>0 && m5_time!=g_last_m5_closed_bar)
-   {
+   const bool new_m5_bar=(m5_time>0 && m5_time!=g_last_m5_closed_bar);
+   if(new_m5_bar)
       g_last_m5_closed_bar=m5_time;
-      V28_ProcessNewM5Bar();
+
+   // Run both directional contexts independently. The shared entry mutex
+   // serializes only account-wide validation and the actual order request.
+   for(int side=0;side<2;side++)
+   {
+      const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
+      V28_ActivateDirection(direction);
+
+      V28_CheckIntrabarRetest();
+      if(new_m30_bar)
+         V28_ProcessNewM30Bar();
+      if(new_m5_bar)
+         V28_ProcessNewM5Bar();
+
+      // Retry pending fresh signals on later ticks without waiting for a
+      // new M5 candle; a temporary BUY block does not affect the SELL side.
+      if(InpEnableNewEntries &&
+         g_m5.state==V28_M5_SIGNAL_CONFIRMED &&
+         g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+      {
+         double atr_pending=0.0;
+         if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending))
+            V28_ExecuteConfirmedSignal(atr_pending);
+      }
+
+      V28_StoreActiveDirection();
    }
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
       V28_BlockNewEntries("Execution or account state uncertain");
-
-   // If a signal was confirmed while entries were disabled, process it
-   // only after the user explicitly enables demo entries and while fresh.
-   if(InpEnableNewEntries &&
-      g_m5.state==V28_M5_SIGNAL_CONFIRMED &&
-      g_setup_entry_status==V28_ENTRY_UNPROCESSED)
-   {
-      double atr_pending=0.0;
-      if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending))
-         V28_ExecuteConfirmedSignal(atr_pending);
-   }
 
    V28_ManageAllOwnedPositions();
 }
