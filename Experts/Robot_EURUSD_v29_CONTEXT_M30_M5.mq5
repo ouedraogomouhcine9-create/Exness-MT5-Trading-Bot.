@@ -1858,12 +1858,13 @@ bool V28_ProcessM5Trigger(const string symbol,
                           const int lookback,
                           const double atr_m5,
                           const double break_buffer_atr,
+                          const int expiry_bars,
                           V28_M5Trigger &trigger)
 {
    if(symbol=="" || active_m30_setup_id==0 ||
       (direction!=1 && direction!=-1) ||
       pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
-      break_buffer_atr<0.0)
+      break_buffer_atr<0.0 || expiry_bars<1)
       return false;
 
    if(trigger.m30_setup_id!=active_m30_setup_id ||
@@ -1881,6 +1882,17 @@ bool V28_ProcessM5Trigger(const string symbol,
       closed_bar.time<=trigger.last_processed_bar)
       return false;
    trigger.last_processed_bar=closed_bar.time;
+
+   // Expiry is a maximum waiting window, never a minimum candle count.
+   // A valid M5 signal may trigger on any closed candle before this limit.
+   const datetime expiry_time=trigger.activation_time+
+      (datetime)(expiry_bars*PeriodSeconds(PERIOD_M5));
+   if(trigger.activation_time>0 && closed_bar.time>=expiry_time)
+   {
+      trigger.state=V28_M5_CANCELLED;
+      trigger.reason="M5 trigger expired before a valid entry signal";
+      return false;
+   }
 
    const double buffer=break_buffer_atr*atr_m5;
 
@@ -4128,6 +4140,13 @@ enum V29_M30RetestToleranceMode
    V29_RETEST_TOLERANCE_020_ATR=2  // 0.20 ATR — zone plus large
 };
 
+enum V29_M5TriggerExpiryMode
+{
+   V29_M5_EXPIRY_024_BARS=0, // 24 bougies M5 = 2 heures, valeur par défaut
+   V29_M5_EXPIRY_012_BARS=1, // 12 bougies M5 = 1 heure
+   V29_M5_EXPIRY_036_BARS=2  // 36 bougies M5 = 3 heures
+};
+
 input string InpSymbol="EURUSD";
 input bool   InpEnableNewEntries=false;
 input double InpRiskPercent=0.50;
@@ -4160,6 +4179,10 @@ input double InpM30RetestToleranceATR_020=0.20; // zone large : ±0.20 ATR
 input int    InpM30RetestConfirmationMode=1;
 input double InpM30InvalidationBufferATR=0.00;
 input int    InpM30PostWickExpiryBars=8;
+input V29_M5TriggerExpiryMode InpM5TriggerExpiryMode=V29_M5_EXPIRY_024_BARS;
+input int    InpM5TriggerExpiryBars_012=12;
+input int    InpM5TriggerExpiryBars_024=24;
+input int    InpM5TriggerExpiryBars_036=36;
 input double InpM5BreakBufferATR=0.10;
 input double InpM5SL_ATR_Margin=0.20;
 
@@ -5197,7 +5220,12 @@ void V28_ProcessNewM5Bar()
    if(V28_ProcessM5Trigger(
       InpSymbol,g_m30.setup_id,g_m30.direction,activation,bar,
       InpM5PivotSize,InpStructureLookback,atr_m5,
-      InpM5BreakBufferATR,g_m5))
+      InpM5BreakBufferATR,
+      (InpM5TriggerExpiryMode==V29_M5_EXPIRY_012_BARS ?
+         InpM5TriggerExpiryBars_012 :
+       (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
+         InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
+      g_m5))
    {
       PrintFormat("V29 M5 signal confirmed | setup=%I64u | time=%s",
                   g_m30.setup_id,
@@ -5255,10 +5283,21 @@ int OnInit()
       InpM30BOSBufferATR_010<0.0 || InpM30BOSBufferATR_005<0.0 ||
       (InpH1CorrectionEndMethod!=1 && InpH1CorrectionEndMethod!=2) ||
       InpM30RetestExpiryBars<1 ||
-      InpM30RetestToleranceATR<0.0 ||
+      (InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_010_ATR &&
+       InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_005_ATR &&
+       InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_020_ATR) ||
+      InpM30RetestToleranceATR_005<0.0 ||
+      InpM30RetestToleranceATR_010<0.0 ||
+      InpM30RetestToleranceATR_020<0.0 ||
       (InpM30RetestConfirmationMode!=1 &&
        InpM30RetestConfirmationMode!=2) ||
       InpM30PostWickExpiryBars<1 ||
+      (InpM5TriggerExpiryMode!=V29_M5_EXPIRY_024_BARS &&
+       InpM5TriggerExpiryMode!=V29_M5_EXPIRY_012_BARS &&
+       InpM5TriggerExpiryMode!=V29_M5_EXPIRY_036_BARS) ||
+      InpM5TriggerExpiryBars_012<1 ||
+      InpM5TriggerExpiryBars_024<1 ||
+      InpM5TriggerExpiryBars_036<1 ||
       InpM5SL_ATR_Margin<0.0 ||
       InpNewsLeadMinutes<0 || InpNewsPostMinutes<0 ||
       InpLossPauseAfter<1 || InpHistoryLookbackDays<1 ||
