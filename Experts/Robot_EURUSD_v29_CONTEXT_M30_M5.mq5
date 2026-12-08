@@ -2136,12 +2136,14 @@ bool V28_CountOwnedPositions(const ulong magic_number,
 //+------------------------------------------------------------------+
 bool V28_CheckMarketConditions(const string symbol,
                                const ENUM_ORDER_TYPE order_type,
-                               const double max_spread_points,
+                               const double max_normal_spread_points,
+                               const double max_news_spread_points,
                                const int max_quote_age_seconds,
                                string &reason)
 {
    reason="";
-   if(symbol=="" || max_spread_points<=0.0 ||
+   if(symbol=="" || max_normal_spread_points<=0.0 ||
+      max_news_spread_points<max_normal_spread_points ||
       max_quote_age_seconds<=0)
    {
       reason="Invalid market-condition parameters";
@@ -2177,10 +2179,19 @@ bool V28_CheckMarketConditions(const string symbol,
    }
 
    const double spread_points=(tick.ask-tick.bid)/point;
-   if(spread_points>max_spread_points)
+   // Three spread tiers: NORMAL (<= normal ceiling), NEWS/elevated
+   // (between ceilings), and DANGER (above the hard ceiling).
+   // The independent economic-calendar filter still controls news-event risk.
+   if(spread_points>max_news_spread_points)
    {
-      reason=StringFormat("Spread too high: %.1f points",spread_points);
+      reason=StringFormat("DANGER spread: %.1f points (hard ceiling %.1f)",
+                          spread_points,max_news_spread_points);
       return false;
+   }
+   if(spread_points>max_normal_spread_points)
+   {
+      // Elevated/NEWS spread tier: permitted only below the hard ceiling.
+      // This tier is based on spread size, not a claim that a news event exists.
    }
 
    const ENUM_SYMBOL_TRADE_MODE trade_mode=(ENUM_SYMBOL_TRADE_MODE)
@@ -4135,7 +4146,9 @@ input bool   InpEnableNewEntries=false;
 input double InpRiskPercent=0.50;
 input double InpAggregateRiskCapPercent=1.00;
 input int    InpMaxOpenPositions=1;
-input double InpMaxSpreadPoints=25.0;
+// EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
+input double InpMaxSpreadNormalPoints=10.0;
+input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
 input int    InpMaxQuoteAgeSeconds=10;
 input double InpMaxMarginFraction=0.50;
 input int    InpMaxDeviationPoints=10;
@@ -4824,7 +4837,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
    string reason;
    if(!V28_CheckMarketConditions(InpSymbol,order_type,
-                                 InpMaxSpreadPoints,
+                                 InpMaxSpreadNormalPoints,
+                                 InpMaxSpreadNewsPoints,
                                  InpMaxQuoteAgeSeconds,reason))
    {
       V28_LogTemporaryEntryBlock("Market conditions: "+reason);
@@ -5023,7 +5037,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       V28_KeepSignalPendingForRetry(reason);
    }
    else if(!V28_CheckMarketConditions(InpSymbol,order_type,
-                                      InpMaxSpreadPoints,
+                                      InpMaxSpreadNormalPoints,
+                                 InpMaxSpreadNewsPoints,
                                       InpMaxQuoteAgeSeconds,reason) ||
            !V28_CheckAccountModeForEntry(g_account,InpSymbol,
                                          g_m30.direction,reason))
@@ -5044,7 +5059,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
          final_tick.bid>0.0 && final_tick.ask>0.0;
       const bool final_market_ok=V28_CheckMarketConditions(
-         InpSymbol,order_type,InpMaxSpreadPoints,
+         InpSymbol,order_type,InpMaxSpreadNormalPoints,
+                                 InpMaxSpreadNewsPoints,
          InpMaxQuoteAgeSeconds,reason);
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
@@ -5224,7 +5240,8 @@ int OnInit()
       InpRiskPercent<=0.0 ||
       InpAggregateRiskCapPercent<=0.0 ||
       InpMaxOpenPositions<1 ||
-      InpMaxSpreadPoints<=0.0 ||
+      InpMaxSpreadNormalPoints<=0.0 ||
+      InpMaxSpreadNewsPoints<InpMaxSpreadNormalPoints ||
       InpMaxQuoteAgeSeconds<1 ||
       InpMaxMarginFraction<=0.0 ||
       InpMaxMarginFraction>1.0 ||
