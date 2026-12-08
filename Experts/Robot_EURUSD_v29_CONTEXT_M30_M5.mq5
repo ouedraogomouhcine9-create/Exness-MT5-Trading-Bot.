@@ -4545,9 +4545,12 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
 {
    if(direction!=g_active_setup_direction)
       return false;
-   // Do not overwrite an active setup in this direction. The other side
-   // has its own independent context and is still processed on this bar.
-   if(g_m30.phase!=V28_M30_IDLE &&
+   // Do not overwrite a setup that is still awaiting execution or whose
+   // order outcome is unresolved. Completed/rejected setups may be replaced
+   // by a later BOS in the same direction.
+   if((g_setup_entry_status==V28_ENTRY_UNPROCESSED ||
+       g_setup_entry_status==V28_ENTRY_IN_PROGRESS) &&
+      g_m30.phase!=V28_M30_IDLE &&
       g_m30.phase!=V28_M30_INVALID &&
       g_m30.phase!=V28_M30_EXPIRED)
       return false;
