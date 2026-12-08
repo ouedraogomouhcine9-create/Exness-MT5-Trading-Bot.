@@ -4313,9 +4313,8 @@ bool V28_RestoreM30Setup()
    V28_ResetM30Setup(g_m30,InpSymbol);
    g_m30.setup_id=p.setup_id;
    g_m30.direction=p.direction;
-   // The persisted setup direction is the last non-neutral H4 bias
-   // associated with it; use it to detect an opposite H4 bias after restart.
-   g_last_non_neutral_h4_bias=p.direction;
+   // Restore the setup independently of H4. H4 is context only in V29.
+   g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
    g_m30.bos_confirmation_time=(p.state==V28_STATE_POST_WICK ? 0 : p.created_at);
    g_m30.timer_start_time=p.timer_start_time;
    g_m30.first_retest_time=p.first_retest_at;
@@ -4359,14 +4358,14 @@ bool V28_RestoreM30Setup()
 }
 
 //+------------------------------------------------------------------+
-//| H4/H1 structure processing                                       |
+//| H4/H1 context processing (never an entry gate in V29)             |
 //+------------------------------------------------------------------+
 void V28_ProcessNewH1Bar()
 {
    MqlRates h1bar;
    if(!V28_GetOneClosedBar(InpSymbol,PERIOD_H1,h1bar))
    {
-      Print("V28: closed H1 data unavailable; no new setup validation.");
+      Print("V29 context: closed H1 data unavailable; M30/M5 setup processing remains independent.");
       return;
    }
 
@@ -4375,42 +4374,18 @@ void V28_ProcessNewH1Bar()
                      InpStructureLookback,h4) || !h4.reliable)
    {
       g_h4_bias=V28_BIAS_NEUTRAL;
-      Print("V28: H4 structure unavailable; new validations paused.");
+      Print("V29 context: H4 structure unavailable; M30/M5 entries are not gated by H4.");
       return;
    }
 
-   // Remember the last directional H4 bias across neutral pauses.
-   // A later opposite bias must invalidate the old M30/M5 setup even
-   // when the transition passed through one or more neutral readings.
-   if(h4.bias!=V28_BIAS_NEUTRAL)
-   {
-      if(g_last_non_neutral_h4_bias!=V28_BIAS_NEUTRAL &&
-         h4.bias!=g_last_non_neutral_h4_bias)
-      {
-         if(g_m30.setup_id>0)
-         {
-            g_m30.phase=V28_M30_INVALID;
-            g_m30.reason="Cancelled after opposite confirmed H4 direction";
-            if(!V28_SaveCurrentM30Setup())
-               V28_BlockNewEntries("Could not persist H4-invalidated setup");
-         }
-         if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
-            V28_BlockNewEntries("H4 direction changed while execution state is in progress");
-
-         V28_ResetM30Setup(g_m30,InpSymbol);
-         V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
-         if(g_setup_entry_status!=V28_ENTRY_EXECUTED)
-            g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-         Print("V28: opposite H4 direction confirmed; previous M30/M5 setup cancelled and persisted.");
-      }
-      g_last_non_neutral_h4_bias=h4.bias;
-   }
-
+   // V29 POLICY: H4 is context only. A change or neutral reading on H4
+   // must never cancel an otherwise valid M30/M5 setup or block entries.
+   // Keep the latest reading for display/diagnostics only.
    g_h4_bias=h4.bias;
    double atr_h1=0.0;
    if(!V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1))
    {
-      Print("V28: H1 ATR unavailable; correction engine paused.");
+      Print("V29 context: H1 ATR unavailable; H1 context update skipped; M30/M5 remains active.");
       return;
    }
 
