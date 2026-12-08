@@ -1645,6 +1645,15 @@ bool V28_ProcessM30Retest(const string symbol,
 
    if(setup.first_retest_time==0)
    {
+      // Once the optional retest window expires, a late touch is ignored;
+      // the confirmed M30 BOS remains eligible for a fresh M5 trigger.
+      if(setup.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST &&
+         closed_bar.time+PeriodSeconds(PERIOD_M30)>setup.expiry_time)
+      {
+         setup.reason="Optional retest window elapsed; M5 monitoring remains active";
+         return false;
+      }
+
       // The retest zone is frozen when BOS is confirmed. The caller
       // supplies exact-touch / 0.10 ATR / 0.20 ATR tolerance then.
       const bool touched=(closed_bar.low<=setup.retest_zone_high &&
