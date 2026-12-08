@@ -1326,7 +1326,8 @@ enum V28_M30Phase
    V28_M30_WAIT_RETEST_CONFIRM=3,
    V28_M30_CONFIRMED=4,
    V28_M30_INVALID=5,
-   V28_M30_EXPIRED=6
+   V28_M30_EXPIRED=6,
+   V28_M30_WAIT_M5_OPTIONAL_RETEST=7
 };
 
 struct V28_M30Setup
@@ -1484,7 +1485,7 @@ bool V28_StartDirectM30Setup(const string symbol,
    setup.symbol=symbol;
    setup.setup_id=V28_MakeSetupId(symbol,confirmation_time);
    setup.direction=direction;
-   setup.phase=V28_M30_WAIT_RETEST;
+   setup.phase=V28_M30_WAIT_M5_OPTIONAL_RETEST;
    setup.bos_confirmation_time=confirmation_time;
    setup.timer_start_time=confirmation_time;
    setup.first_retest_time=0;
@@ -1499,7 +1500,7 @@ bool V28_StartDirectM30Setup(const string symbol,
    setup.retest_zone_high=bos_level+retest_tolerance_price;
    setup.retest_confirmation_mode=retest_confirmation_mode;
    setup.first_contact_on_time=false;
-   setup.reason="Direct M30 close BOS; waiting for mandatory retest";
+   setup.reason="M30 close BOS confirmed; M5 active, retest optional";
    return true;
 }
 
@@ -1612,7 +1613,8 @@ bool V28_ProcessM30Retest(const string symbol,
 {
    if(setup.symbol!=symbol ||
       (setup.phase!=V28_M30_WAIT_RETEST &&
-       setup.phase!=V28_M30_WAIT_RETEST_CONFIRM))
+       setup.phase!=V28_M30_WAIT_RETEST_CONFIRM &&
+       setup.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST))
       return false;
 
    if(atr_value<=0.0 || protected_invalidation_buffer<0.0 ||
@@ -1658,11 +1660,17 @@ bool V28_ProcessM30Retest(const string symbol,
             setup.reason="First retest occurred after expiry";
             return false;
          }
-         setup.phase=V28_M30_WAIT_RETEST_CONFIRM;
-         setup.reason="On-time first retest recorded; awaiting confirmation";
+         if(setup.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST)
+            setup.phase=V28_M30_WAIT_RETEST_CONFIRM;
+         setup.reason="On-time first retest recorded; awaiting M30 confirmation while M5 remains active";
       }
       else if(closed_bar.time+PeriodSeconds(PERIOD_M30)>setup.expiry_time)
       {
+         if(setup.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST)
+         {
+            setup.reason="Optional retest window elapsed; M5 monitoring remains active";
+            return false;
+         }
          setup.phase=V28_M30_EXPIRED;
          setup.reason="No retest before configured expiry";
          return false;
@@ -4293,7 +4301,9 @@ bool V28_SaveCurrentM30Setup()
    if(g_m30.phase==V28_M30_POST_WICK) p.state=V28_STATE_POST_WICK;
    else if(g_m30.phase==V28_M30_WAIT_RETEST) p.state=V28_STATE_WAITING_RETEST;
    else if(g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM) p.state=V28_STATE_WAITING_RETEST;
-   else if(g_m30.phase==V28_M30_CONFIRMED) p.state=V28_STATE_WAITING_M5;
+   else if(g_m30.phase==V28_M30_CONFIRMED ||
+           g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST)
+      p.state=V28_STATE_WAITING_M5;
    else if(g_m30.phase==V28_M30_INVALID) p.state=V28_STATE_CANCELLED;
    else if(g_m30.phase==V28_M30_EXPIRED) p.state=V28_STATE_EXPIRED;
    else return false;
@@ -4522,7 +4532,8 @@ void V28_ProcessNewM30Bar()
 
    // Keep monitoring the protected M30 swing after retest confirmation.
    // A later M30 close through that swing must cancel the pending M5 trigger.
-   if(g_m30.phase==V28_M30_CONFIRMED &&
+   if((g_m30.phase==V28_M30_CONFIRMED ||
+       g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST) &&
       g_setup_entry_status==V28_ENTRY_UNPROCESSED)
    {
       const double invalidation_distance=
@@ -4533,7 +4544,7 @@ void V28_ProcessNewM30Bar()
       if(invalidated)
       {
          g_m30.phase=V28_M30_INVALID;
-         g_m30.reason="Protected M30 swing invalidated after retest confirmation";
+         g_m30.reason="Protected M30 swing invalidated while M5 entry was pending";
          g_setup_entry_status=V28_ENTRY_REJECTED;
          V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
          V28_SaveCurrentM30Setup();
@@ -4578,7 +4589,8 @@ void V28_ProcessNewM30Bar()
    }
 
    if(g_m30.phase==V28_M30_WAIT_RETEST ||
-      g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM)
+      g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM ||
+      g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST)
    {
       if(V28_ProcessM30Retest(InpSymbol,bar,atr_m30,
                               InpM30InvalidationBufferATR,g_m30))
@@ -4599,12 +4611,17 @@ void V28_ProcessNewM30Bar()
 //+------------------------------------------------------------------+
 void V28_CheckIntrabarRetest()
 {
-   if(g_m30.phase!=V28_M30_WAIT_RETEST ||
+   if((g_m30.phase!=V28_M30_WAIT_RETEST &&
+       g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
       g_m30.first_retest_time>0)
       return;
 
    MqlTick tick;
    if(!SymbolInfoTick(InpSymbol,tick) || tick.time<=0)
+      return;
+
+   if(g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST &&
+      tick.time>g_m30.expiry_time)
       return;
 
    const double price=(g_m30.direction==1 ? tick.bid : tick.ask);
@@ -4623,8 +4640,9 @@ void V28_CheckIntrabarRetest()
    {
       g_m30.first_retest_time=tick.time;
       g_m30.first_contact_on_time=true;
-      g_m30.phase=V28_M30_WAIT_RETEST_CONFIRM;
-      g_m30.reason="First retest contact captured from live tick";
+      if(g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST)
+         g_m30.phase=V28_M30_WAIT_RETEST_CONFIRM;
+      g_m30.reason="First retest contact captured from live tick; M5 remains active";
       V28_SaveCurrentM30Setup();
       PrintFormat("V29 first retest contact | setup=%I64u | time=%s",
                   g_m30.setup_id,TimeToString(tick.time,TIME_DATE|TIME_SECONDS));
@@ -4662,7 +4680,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   if(g_m30.phase!=V28_M30_CONFIRMED ||
+   if((g_m30.phase!=V28_M30_CONFIRMED &&
+       g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
       g_m30.setup_id==0 ||
       g_m5.state!=V28_M5_SIGNAL_CONFIRMED)
       return false;
@@ -4670,13 +4689,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    const datetime now=TimeCurrent();
    if(now<=0 || g_m5.signal_time<=0 ||
       now-g_m5.signal_time>PeriodSeconds(PERIOD_M5) ||
-      g_m30.expiry_time<=0 ||
-      g_m30.first_retest_time==0 ||
-      !g_m30.first_contact_on_time)
+      g_m30.bos_confirmation_time<=0)
    {
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
-      Print("V29 entry rejected: setup/retest timing is not reliable.");
+      Print("V29 entry rejected: BOS/M5 signal timing is not reliable.");
       return false;
    }
 
@@ -5042,7 +5059,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 //+------------------------------------------------------------------+
 void V28_ProcessNewM5Bar()
 {
-   if(g_m30.phase!=V28_M30_CONFIRMED ||
+   if((g_m30.phase!=V28_M30_CONFIRMED &&
+       g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
       g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
       return;
 
@@ -5053,7 +5071,8 @@ void V28_ProcessNewM5Bar()
    if(!V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5))
       return;
 
-   datetime activation=g_m30.confirmation_time;
+   datetime activation=(g_m30.confirmation_time>0 ?
+      g_m30.confirmation_time : g_m30.bos_confirmation_time);
    // A restored setup must not reuse an M5 pivot that formed while the
    // terminal was offline. Require the pivot to be confirmed after the
    // later of the original M30 activation and this terminal restart.
