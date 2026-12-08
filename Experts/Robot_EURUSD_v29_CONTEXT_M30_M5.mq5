@@ -4115,6 +4115,12 @@ bool V28_RefreshLossPause(const ulong magic_number,
 #endif // V28_EA_LOSS_STREAK_CONTROL_MQH
 
 
+enum V29_M30BOSBufferMode
+{
+   V29_BOS_BUFFER_010_ATR=0, // 0.10 ATR — option conservatrice par défaut
+   V29_BOS_BUFFER_005_ATR=1  // 0.05 ATR — option plus permissive
+};
+
 input string InpSymbol="EURUSD";
 input bool   InpEnableNewEntries=false;
 input double InpRiskPercent=0.50;
@@ -4136,7 +4142,9 @@ input int    InpStructureLookback=240;
 
 input int    InpH1CorrectionEndMethod=1;
 input double InpH1EndBufferATR=0.10;
-input double InpM30BOSBufferATR=0.10;
+input V29_M30BOSBufferMode InpM30BOSBufferMode=V29_BOS_BUFFER_010_ATR;
+input double InpM30BOSBufferATR_010=0.10; // valeur réglable pour le mode 0.10
+input double InpM30BOSBufferATR_005=0.05; // valeur réglable pour le mode 0.05
 input int    InpM30RetestExpiryBars=8;
 input double InpM30RetestToleranceATR=0.10;
 input int    InpM30RetestConfirmationMode=1;
@@ -4550,7 +4558,9 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
    if(latest.confirmation_time>bar.time+PeriodSeconds(PERIOD_M30))
       return false;
 
-   const double buffer=InpM30BOSBufferATR*atr_m30;
+   const double selected_bos_buffer_atr=(InpM30BOSBufferMode==V29_BOS_BUFFER_010_ATR ?
+      InpM30BOSBufferATR_010 : InpM30BOSBufferATR_005);
+   const double buffer=selected_bos_buffer_atr*atr_m30;
    const double previous_close=iClose(InpSymbol,PERIOD_M30,2);
    if(previous_close<=0.0) return false;
 
@@ -5224,6 +5234,9 @@ int OnInit()
       InpH4PivotLeft<1 || InpH4PivotRight<1 ||
       InpH1PivotSize<1 || InpM30PivotSize<1 || InpM5PivotSize<1 ||
       InpStructureLookback<60 ||
+      (InpM30BOSBufferMode!=V29_BOS_BUFFER_010_ATR &&
+       InpM30BOSBufferMode!=V29_BOS_BUFFER_005_ATR) ||
+      InpM30BOSBufferATR_010<0.0 || InpM30BOSBufferATR_005<0.0 ||
       (InpH1CorrectionEndMethod!=1 && InpH1CorrectionEndMethod!=2) ||
       InpM30RetestExpiryBars<1 ||
       InpM30RetestToleranceATR<0.0 ||
