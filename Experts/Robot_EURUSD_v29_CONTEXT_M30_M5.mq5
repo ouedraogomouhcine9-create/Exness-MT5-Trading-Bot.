@@ -4121,6 +4121,13 @@ enum V29_M30BOSBufferMode
    V29_BOS_BUFFER_005_ATR=1  // 0.05 ATR — option plus permissive
 };
 
+enum V29_M30RetestToleranceMode
+{
+   V29_RETEST_TOLERANCE_010_ATR=0, // 0.10 ATR — valeur intermédiaire par défaut
+   V29_RETEST_TOLERANCE_005_ATR=1, // 0.05 ATR — zone plus stricte
+   V29_RETEST_TOLERANCE_020_ATR=2  // 0.20 ATR — zone plus large
+};
+
 input string InpSymbol="EURUSD";
 input bool   InpEnableNewEntries=false;
 input double InpRiskPercent=0.50;
@@ -4146,7 +4153,10 @@ input V29_M30BOSBufferMode InpM30BOSBufferMode=V29_BOS_BUFFER_010_ATR;
 input double InpM30BOSBufferATR_010=0.10; // valeur réglable pour le mode 0.10
 input double InpM30BOSBufferATR_005=0.05; // valeur réglable pour le mode 0.05
 input int    InpM30RetestExpiryBars=8;
-input double InpM30RetestToleranceATR=0.10;
+input V29_M30RetestToleranceMode InpM30RetestToleranceMode=V29_RETEST_TOLERANCE_010_ATR;
+input double InpM30RetestToleranceATR_005=0.05; // zone étroite : ±0.05 ATR
+input double InpM30RetestToleranceATR_010=0.10; // zone intermédiaire : ±0.10 ATR
+input double InpM30RetestToleranceATR_020=0.20; // zone large : ±0.20 ATR
 input int    InpM30RetestConfirmationMode=1;
 input double InpM30InvalidationBufferATR=0.00;
 input int    InpM30PostWickExpiryBars=8;
@@ -4580,7 +4590,10 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
       const bool started=V28_StartDirectM30Setup(
          InpSymbol,direction,latest.price,protected_point.price,
          bar.time+PeriodSeconds(PERIOD_M30),InpM30RetestExpiryBars,
-         InpM30RetestToleranceATR*atr_m30,
+         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_005_ATR ?
+             InpM30RetestToleranceATR_005 :
+             (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_020_ATR ?
+              InpM30RetestToleranceATR_020 : InpM30RetestToleranceATR_010))*atr_m30,
          InpM30RetestConfirmationMode,g_m30);
       if(started)
       {
@@ -4670,7 +4683,10 @@ void V28_ProcessNewM30Bar()
       if(V28_TryConfirmPostWick(
          InpSymbol,InpM30PivotSize,InpM30PivotSize,
          InpStructureLookback,InpM30RetestExpiryBars,
-         InpM30RetestToleranceATR*atr_m30,
+         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_005_ATR ?
+             InpM30RetestToleranceATR_005 :
+             (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_020_ATR ?
+              InpM30RetestToleranceATR_020 : InpM30RetestToleranceATR_010))*atr_m30,
          InpM30RetestConfirmationMode,
          bar.time+PeriodSeconds(PERIOD_M30),bar.close,g_m30))
       {
