@@ -1970,10 +1970,18 @@ bool V28_ProcessM5Trigger(const string symbol,
       return false;
    }
 
-   // The pivot must be new relative to the M30 setup activation.
+   // The pivot must be confirmed after M30 activation and before
+   // the M5 bar currently being evaluated. Do not use the same candle
+   // that completes the pivot's right-side confirmation as a breakout
+   // or wick-sweep signal.
    if(pivot.confirmation_time<=trigger.activation_time)
    {
       trigger.reason="Waiting for an M5 pivot formed after M30 activation";
+      return false;
+   }
+   if(pivot.confirmation_time>closed_bar.time)
+   {
+      trigger.reason="Waiting for the pivot confirmation candle to finish before evaluating a break";
       return false;
    }
 
