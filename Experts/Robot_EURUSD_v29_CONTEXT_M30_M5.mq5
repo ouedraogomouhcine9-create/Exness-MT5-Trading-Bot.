@@ -1943,7 +1943,7 @@ bool V28_ProcessM5Trigger(const string symbol,
          if(direction==1 && closed_bar.close>trigger.wick_extreme+buffer)
          {
             trigger.state=V28_M5_SIGNAL_CONFIRMED;
-            trigger.signal_time=closed_bar.time;
+            trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
             trigger.signal_close=closed_bar.close;
             trigger.trigger_level=trigger.wick_extreme;
             trigger.reason="Bullish post-wick M5 trigger confirmed";
@@ -1952,7 +1952,7 @@ bool V28_ProcessM5Trigger(const string symbol,
          if(direction==-1 && closed_bar.close<trigger.wick_extreme-buffer)
          {
             trigger.state=V28_M5_SIGNAL_CONFIRMED;
-            trigger.signal_time=closed_bar.time;
+            trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
             trigger.signal_close=closed_bar.close;
             trigger.trigger_level=trigger.wick_extreme;
             trigger.reason="Bearish post-wick M5 trigger confirmed";
@@ -2022,7 +2022,7 @@ bool V28_ProcessM5Trigger(const string symbol,
    if(direction==1 && closed_bar.close>pivot.price+buffer)
    {
       trigger.state=V28_M5_SIGNAL_CONFIRMED;
-      trigger.signal_time=closed_bar.time;
+      trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
       trigger.signal_close=closed_bar.close;
       trigger.reason="Bullish direct M5 close-break confirmed";
       return true;
@@ -2030,7 +2030,7 @@ bool V28_ProcessM5Trigger(const string symbol,
    if(direction==-1 && closed_bar.close<pivot.price-buffer)
    {
       trigger.state=V28_M5_SIGNAL_CONFIRMED;
-      trigger.signal_time=closed_bar.time;
+      trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
       trigger.signal_close=closed_bar.close;
       trigger.reason="Bearish direct M5 close-break confirmed";
       return true;
