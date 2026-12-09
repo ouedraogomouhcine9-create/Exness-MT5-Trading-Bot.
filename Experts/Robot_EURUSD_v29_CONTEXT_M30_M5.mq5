@@ -3518,8 +3518,11 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       outcome.block_new_entries=true;
       return false;
    }
+   const bool live_sl_wrong_side=
+      (live_type==POSITION_TYPE_BUY && stop_loss>=live_entry) ||
+      (live_type==POSITION_TYPE_SELL && stop_loss<=live_entry);
    const double actual_risk=MathMax(0.0,-live_pnl_at_sl);
-   if(actual_risk>max_risk_money+0.01)
+   if(live_sl_wrong_side || actual_risk>max_risk_money+0.01)
    {
       string close_reason;
       const bool closed=V28_ForceClosePosition(
@@ -3528,7 +3531,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       outcome.emergency_close_confirmed=closed;
       outcome.block_new_entries=true;
       outcome.reason=StringFormat(
-         "Actual fill risk %.2f exceeds approved budget %.2f. %s",
+         "Actual fill invalidates SL side or exceeds risk budget (risk %.2f / max %.2f). %s",
          actual_risk,max_risk_money,close_reason);
       return false;
    }
