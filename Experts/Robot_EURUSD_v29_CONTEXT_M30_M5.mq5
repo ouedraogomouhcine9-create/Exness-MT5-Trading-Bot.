@@ -5303,9 +5303,12 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else if(!V28_RenewEntryLock(120))
       {
-         reason="Entry lock ownership lost before order submission";
-         g_setup_entry_status=V28_ENTRY_REJECTED;
-         V28_SaveCurrentM30Setup();
+         // Ownership is already lost: never write the shared setup record here.
+         // Another instance may now own the lease and have newer persisted state.
+         // Keep the durable IN_PROGRESS marker and fail closed for reconciliation.
+         reason="Entry lock ownership lost before order submission; persisted state requires reconciliation";
+         V28_BlockNewEntries(reason);
+         Print("V29 CRITICAL: lock ownership lost before OrderSend; no setup write was attempted without the lock.");
       }
       else
       {
