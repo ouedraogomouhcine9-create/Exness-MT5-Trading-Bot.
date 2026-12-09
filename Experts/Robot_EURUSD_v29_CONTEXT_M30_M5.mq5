@@ -4639,24 +4639,37 @@ datetime V29_LoadBarCursor(const string symbol,
       }
    }
    const datetime latest=iTime(symbol,timeframe,1);
-   if(latest>0)
-   {
-      GlobalVariableSet(key,(double)latest);
-      GlobalVariableFlush();
-   }
-   return latest;
+   if(latest>0 && V29_SaveBarCursor(symbol,timeframe,direction,latest))
+      return latest;
+   // A cursor that was not durably initialized must remain zero so OnTick
+   // can retry initialization; never treat an unsaved candle as processed.
+   return 0;
 }
 
-void V29_SaveBarCursor(const string symbol,
+bool V29_SaveBarCursor(const string symbol,
                        const ENUM_TIMEFRAMES timeframe,
                        const int direction,
                        const datetime bar_time)
 {
-   if(bar_time<=0) return;
+   if(bar_time<=0) return false;
    const string key=V29_BarCursorKey(symbol,timeframe,direction);
+   ResetLastError();
    if(GlobalVariableSet(key,(double)bar_time)==0)
-      PrintFormat("V29 cursor persistence warning | TF=%d | direction=%d | bar=%s",
+   {
+      PrintFormat("V29 cursor persistence FAILED | TF=%d | direction=%d | bar=%s | error=%d",
+                  (int)timeframe,direction,
+                  TimeToString(bar_time,TIME_DATE|TIME_MINUTES),GetLastError());
+      return false;
+   }
+   GlobalVariableFlush();
+   if(!GlobalVariableCheck(key) ||
+      (datetime)GlobalVariableGet(key)!=bar_time)
+   {
+      PrintFormat("V29 cursor persistence verification FAILED | TF=%d | direction=%d | bar=%s",
                   (int)timeframe,direction,TimeToString(bar_time,TIME_DATE|TIME_MINUTES));
+      return false;
+   }
+   return true;
 }
 
 bool V29_GetNextClosedBarAfter(const string symbol,
@@ -5599,8 +5612,10 @@ void OnTick()
    const datetime latest_h1=iTime(InpSymbol,PERIOD_H1,1);
    if(g_last_h1_closed_bar<=0 && latest_h1>0)
    {
-      g_last_h1_closed_bar=latest_h1;
-      V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,latest_h1);
+      if(V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,latest_h1))
+         g_last_h1_closed_bar=latest_h1;
+      else
+         return;
    }
    int h1_processed=0;
    while(latest_h1>g_last_h1_closed_bar && h1_processed<4)
@@ -5620,8 +5635,12 @@ void OnTick()
          break;
       }
       g_v29_analysis_cutoff=0;
+      if(!V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,h1bar.time))
+      {
+         V28_BlockNewEntries("H1 bar cursor could not be persisted");
+         break;
+      }
       g_last_h1_closed_bar=h1bar.time;
-      V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,h1bar.time);
       h1_processed++;
    }
 
@@ -5637,13 +5656,23 @@ void OnTick()
       const datetime latest_m5=iTime(InpSymbol,PERIOD_M5,1);
       if(g_last_m30_closed_bar[side]<=0 && latest_m30>0)
       {
-         g_last_m30_closed_bar[side]=latest_m30;
-         V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,latest_m30);
+         if(V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,latest_m30))
+            g_last_m30_closed_bar[side]=latest_m30;
+         else
+         {
+            V28_BlockNewEntries("M30 initial bar cursor could not be persisted");
+            continue;
+         }
       }
       if(g_last_m5_closed_bar[side]<=0 && latest_m5>0)
       {
-         g_last_m5_closed_bar[side]=latest_m5;
-         V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,latest_m5);
+         if(V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,latest_m5))
+            g_last_m5_closed_bar[side]=latest_m5;
+         else
+         {
+            V28_BlockNewEntries("M5 initial bar cursor could not be persisted");
+            continue;
+         }
       }
 
       while(events_processed<24)
@@ -5687,8 +5716,12 @@ void OnTick()
                }
                g_v29_analysis_cutoff=0;
             }
+            if(!V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,next_m5.time))
+            {
+               V28_BlockNewEntries("M5 bar cursor could not be persisted");
+               break;
+            }
             g_last_m5_closed_bar[side]=next_m5.time;
-            V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,next_m5.time);
          }
          else
          {
@@ -5703,8 +5736,12 @@ void OnTick()
                break;
             }
             g_v29_analysis_cutoff=0;
+            if(!V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,next_m30.time))
+            {
+               V28_BlockNewEntries("M30 bar cursor could not be persisted");
+               break;
+            }
             g_last_m30_closed_bar[side]=next_m30.time;
-            V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,next_m30.time);
          }
          events_processed++;
       }
