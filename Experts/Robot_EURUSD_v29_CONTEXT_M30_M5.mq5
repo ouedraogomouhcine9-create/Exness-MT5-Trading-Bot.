@@ -1094,9 +1094,16 @@ bool V28_IsBearishCloseBreak(const string symbol,
    {
       const int handle=iATR(symbol,timeframe,atr_period);
       if(handle==INVALID_HANDLE) return false;
+      const int atr_shift=(g_v29_analysis_cutoff>0 ?
+         V29_GetAnalysisShift(symbol,timeframe) : 1);
+      if(atr_shift<0)
+      {
+         IndicatorRelease(handle);
+         return false;
+      }
       double atr[];
       ArraySetAsSeries(atr,true);
-      const int copied=CopyBuffer(handle,0,1,1,atr);
+      const int copied=CopyBuffer(handle,0,atr_shift,1,atr);
       IndicatorRelease(handle);
       if(copied!=1 || atr[0]<=0.0) return false;
       threshold-=atr_buffer_multiple*atr[0];
