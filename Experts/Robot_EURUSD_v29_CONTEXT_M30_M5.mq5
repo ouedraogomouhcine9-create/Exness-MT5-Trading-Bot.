@@ -810,8 +810,25 @@ struct V28_StructureSnapshot
    string reason;
 };
 
+// Historical analysis cutoff: zero means live/current analysis.
+datetime g_v29_analysis_cutoff=0;
+
+int V29_GetAnalysisShift(const string symbol,const ENUM_TIMEFRAMES timeframe)
+{
+   if(g_v29_analysis_cutoff<=0) return 1;
+   const datetime lookup_time=g_v29_analysis_cutoff-1;
+   const int shift=iBarShift(symbol,timeframe,lookup_time,false);
+   if(shift<0) return -1;
+   const datetime bar_open=iTime(symbol,timeframe,shift);
+   if(bar_open<=0 || bar_open>lookup_time ||
+      bar_open+PeriodSeconds(timeframe)<g_v29_analysis_cutoff)
+      return -1;
+   return shift;
+}
+
 //+------------------------------------------------------------------+
-//| Read rates as a series: index 0 is the current, still-open bar.  |
+//| Read rates as a series: index 0 is the bar after the analysis    |
+//| cutoff; no candle after the cutoff is used for pivot confirmation.|
 //+------------------------------------------------------------------+
 bool V28_LoadRates(const string symbol,
                    const ENUM_TIMEFRAMES timeframe,
@@ -822,8 +839,15 @@ bool V28_LoadRates(const string symbol,
       return false;
 
    ArraySetAsSeries(rates,true);
+   int start_shift=0;
+   if(g_v29_analysis_cutoff>0)
+   {
+      const int target_shift=V29_GetAnalysisShift(symbol,timeframe);
+      if(target_shift<0) return false;
+      start_shift=MathMax(0,target_shift-1);
+   }
    ResetLastError();
-   const int copied=CopyRates(symbol,timeframe,0,requested_bars,rates);
+   const int copied=CopyRates(symbol,timeframe,start_shift,requested_bars,rates);
    if(copied<requested_bars)
    {
       PrintFormat("V29 DATA ERROR | %s | TF=%d | copied=%d/%d | error=%d",
@@ -4279,8 +4303,8 @@ int g_active_setup_direction=0;
 V28_MarketBias g_h4_bias=V28_BIAS_NEUTRAL;
 
 datetime g_last_h1_closed_bar=0;
-datetime g_last_m30_closed_bar=0;
-datetime g_last_m5_closed_bar=0;
+datetime g_last_m30_closed_bar[2]={0,0};
+datetime g_last_m5_closed_bar[2]={0,0};
 bool g_block_new_entries=false;
 bool g_magic_approved=false;
 int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
@@ -4334,7 +4358,9 @@ bool V28_GetOneClosedBar(const string symbol,
 {
    MqlRates rates[];
    ArraySetAsSeries(rates,true);
-   if(CopyRates(symbol,timeframe,1,1,rates)!=1)
+   const int shift=(g_v29_analysis_cutoff>0 ?
+      V29_GetAnalysisShift(symbol,timeframe) : 1);
+   if(shift<0 || CopyRates(symbol,timeframe,shift,1,rates)!=1)
       return false;
    bar=rates[0];
    return (bar.time>0 && bar.high>0.0 && bar.low>0.0);
@@ -4349,9 +4375,16 @@ bool V28_GetClosedATR(const string symbol,
    if(period<2) return false;
    const int handle=iATR(symbol,timeframe,period);
    if(handle==INVALID_HANDLE) return false;
+   const int shift=(g_v29_analysis_cutoff>0 ?
+      V29_GetAnalysisShift(symbol,timeframe) : 1);
+   if(shift<0)
+   {
+      IndicatorRelease(handle);
+      return false;
+   }
    double buffer[];
    ArraySetAsSeries(buffer,true);
-   const int copied=CopyBuffer(handle,0,1,1,buffer);
+   const int copied=CopyBuffer(handle,0,shift,1,buffer);
    IndicatorRelease(handle);
    if(copied!=1 || buffer[0]<=0.0) return false;
    value=buffer[0];
@@ -4555,17 +4588,78 @@ bool V28_RestoreM30Setup(const int direction)
    return true;
 }
 
+string V29_BarCursorKey(const string symbol,
+                          const ENUM_TIMEFRAMES timeframe,
+                          const int direction)
+{
+   return StringFormat("V29.CUR.%I64d.%u.%d.%d",
+      AccountInfoInteger(ACCOUNT_LOGIN),V28_SymbolHash(symbol),
+      (int)timeframe,direction);
+}
+
+datetime V29_LoadBarCursor(const string symbol,
+                           const ENUM_TIMEFRAMES timeframe,
+                           const int direction)
+{
+   const string key=V29_BarCursorKey(symbol,timeframe,direction);
+   if(GlobalVariableCheck(key))
+   {
+      const datetime saved=(datetime)GlobalVariableGet(key);
+      if(saved>0 && iBarShift(symbol,timeframe,saved,true)>=1)
+         return saved;
+   }
+   const datetime latest=iTime(symbol,timeframe,1);
+   if(latest>0)
+   {
+      GlobalVariableSet(key,(double)latest);
+      GlobalVariableFlush();
+   }
+   return latest;
+}
+
+void V29_SaveBarCursor(const string symbol,
+                       const ENUM_TIMEFRAMES timeframe,
+                       const int direction,
+                       const datetime bar_time)
+{
+   if(bar_time<=0) return;
+   const string key=V29_BarCursorKey(symbol,timeframe,direction);
+   if(GlobalVariableSet(key,(double)bar_time)==0)
+      PrintFormat("V29 cursor persistence warning | TF=%d | direction=%d | bar=%s",
+                  (int)timeframe,direction,TimeToString(bar_time,TIME_DATE|TIME_MINUTES));
+   else
+      GlobalVariableFlush();
+}
+
+bool V29_GetNextClosedBarAfter(const string symbol,
+                               const ENUM_TIMEFRAMES timeframe,
+                               const datetime last_processed,
+                               const datetime latest_closed,
+                               MqlRates &bar)
+{
+   if(last_processed<=0 || latest_closed<=last_processed)
+      return false;
+   const int cursor_shift=iBarShift(symbol,timeframe,last_processed,true);
+   if(cursor_shift<2)
+      return false;
+   const int next_shift=cursor_shift-1;
+   if(next_shift<1)
+      return false;
+   MqlRates rates[];
+   ArraySetAsSeries(rates,true);
+   if(CopyRates(symbol,timeframe,next_shift,1,rates)!=1)
+      return false;
+   bar=rates[0];
+   return (bar.time>last_processed && bar.time<=latest_closed);
+}
+
 //+------------------------------------------------------------------+
 //| H4/H1 context processing (never an entry gate in V29)             |
 //+------------------------------------------------------------------+
-void V28_ProcessNewH1Bar()
+bool V28_ProcessH1Bar(const MqlRates &h1bar,const double atr_h1)
 {
-   MqlRates h1bar;
-   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_H1,h1bar))
-   {
-      Print("V29 context: closed H1 data unavailable; M30/M5 setup processing remains independent.");
-      return;
-   }
+   if(h1bar.time<=0 || atr_h1<=0.0)
+      return false;
 
    // H4 is refreshed for display/context only. It never controls H1 analysis.
    V28_StructureSnapshot h4;
@@ -4575,7 +4669,7 @@ void V28_ProcessNewH1Bar()
    else
       g_h4_bias=V28_BIAS_NEUTRAL;
 
-   // H1 derives its own bias from confirmed H1 swing highs and lows.
+   // H1 derives its own bias from pivots confirmed no later than this bar.
    V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
    const bool have_highs=V28_GetLastTwoPivots(
       InpSymbol,PERIOD_H1,true,InpH1PivotSize,InpH1PivotSize,
@@ -4590,7 +4684,7 @@ void V28_ProcessNewH1Bar()
       g_h1.reason="Insufficient confirmed H1 pivots; context unavailable";
       PrintFormat("V29 H1 context | H4=%d | H1=unavailable | M30/M5 remains independent",
                   (int)g_h4_bias);
-      return;
+      return true;
    }
 
    const bool higher_high=latest_high.price>previous_high.price;
@@ -4610,25 +4704,18 @@ void V28_ProcessNewH1Bar()
       g_h1.reason="H1 structure mixed or neutral; informational context only";
       PrintFormat("V29 H1 context | H4=%d | H1=neutral | M30/M5 remains independent",
                   (int)g_h4_bias);
-      return;
-   }
-
-   double atr_h1=0.0;
-   if(!V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1))
-   {
-      Print("V29 context: H1 ATR unavailable; H1 context update skipped; M30/M5 remains active.");
-      return;
+      return true;
    }
 
    MqlRates h1_closed=h1bar;
    h1_closed.time+=PeriodSeconds(PERIOD_H1);
-
    V28_ProcessH1Correction(
       InpSymbol,h1_bias,h1_closed,InpH1PivotSize,InpStructureLookback,
       InpH1CorrectionEndMethod,InpH1EndBufferATR,atr_h1,g_h1);
 
    PrintFormat("V29 H1 context | H4=%d (context only) | H1=%d | phase=%d | %s",
                (int)g_h4_bias,(int)h1_bias,(int)g_h1.phase,g_h1.reason);
+   return true;
 }
 //+------------------------------------------------------------------+
 //| M30 BOS, post-wick and retest processing                          |
@@ -4661,7 +4748,9 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
    const double selected_bos_buffer_atr=(InpM30BOSBufferMode==V29_BOS_BUFFER_010_ATR ?
       InpM30BOSBufferATR_010 : InpM30BOSBufferATR_005);
    const double buffer=selected_bos_buffer_atr*atr_m30;
-   const double previous_close=iClose(InpSymbol,PERIOD_M30,2);
+   const int analysis_shift=V29_GetAnalysisShift(InpSymbol,PERIOD_M30);
+   if(analysis_shift<0) return false;
+   const double previous_close=iClose(InpSymbol,PERIOD_M30,analysis_shift+1);
    if(previous_close<=0.0) return false;
 
    const bool direct=(bullish ?
@@ -4724,15 +4813,10 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
    }
    return false;
 }
-void V28_ProcessNewM30Bar()
+bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
 {
-   MqlRates bar;
-   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M30,bar))
-      return;
-
-   double atr_m30=0.0;
-   if(!V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30))
-      return;
+   if(bar.time<=0 || atr_m30<=0.0)
+      return false;
 
    // Keep monitoring the protected M30 swing after retest confirmation.
    // A later M30 close through that swing must cancel the pending M5 trigger.
@@ -4811,6 +4895,7 @@ void V28_ProcessNewM30Bar()
          V28_SaveCurrentM30Setup();
       }
    }
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -5263,19 +5348,16 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 //+------------------------------------------------------------------+
 //| M5 signal processing                                             |
 //+------------------------------------------------------------------+
-void V28_ProcessNewM5Bar()
+bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 {
+   if(bar.time<=0)
+      return false;
    if((g_m30.phase!=V28_M30_CONFIRMED &&
        g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
       g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
-      return;
-
-   MqlRates bar;
-   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M5,bar))
-      return;
-   double atr_m5=0.0;
-   if(!V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5))
-      return;
+      return true;
+   if(atr_m5<=0.0)
+      return false;
 
    datetime activation=(g_m30.confirmation_time>0 ?
       g_m30.confirmation_time : g_m30.bos_confirmation_time);
@@ -5301,6 +5383,7 @@ void V28_ProcessNewM5Bar()
                   TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES));
       V28_ExecuteConfirmedSignal(atr_m5);
    }
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -5421,9 +5504,13 @@ int OnInit()
    V28_RestoreM30Setup(V28_SETUP_SELL);
    V28_ActivateDirection(V28_SETUP_BUY);
 
-   g_last_h1_closed_bar=iTime(InpSymbol,PERIOD_H1,1);
-   g_last_m30_closed_bar=iTime(InpSymbol,PERIOD_M30,1);
-   g_last_m5_closed_bar=iTime(InpSymbol,PERIOD_M5,1);
+   g_last_h1_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_H1,0);
+   for(int side=0;side<2;side++)
+   {
+      const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
+      g_last_m30_closed_bar[side]=V29_LoadBarCursor(InpSymbol,PERIOD_M30,direction);
+      g_last_m5_closed_bar[side]=V29_LoadBarCursor(InpSymbol,PERIOD_M5,direction);
+   }
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                            InpMaxDeviationPoints))
@@ -5450,36 +5537,97 @@ void OnTick()
    if(_Symbol!=InpSymbol)
       return;
 
-   const datetime h1_time=iTime(InpSymbol,PERIOD_H1,1);
-   const bool new_h1_bar=(h1_time>0 && h1_time!=g_last_h1_closed_bar);
-   if(new_h1_bar)
+   // Retry H1 bars in chronological order. A cursor advances only after
+   // the historical candle and its aligned ATR are available and analysed.
+   const datetime latest_h1=iTime(InpSymbol,PERIOD_H1,1);
+   int h1_processed=0;
+   while(latest_h1>g_last_h1_closed_bar && h1_processed<4)
    {
-      g_last_h1_closed_bar=h1_time;
-      V28_ProcessNewH1Bar();
+      MqlRates h1bar;
+      if(!V29_GetNextClosedBarAfter(InpSymbol,PERIOD_H1,
+                                    g_last_h1_closed_bar,latest_h1,h1bar))
+         break;
+      g_v29_analysis_cutoff=h1bar.time+PeriodSeconds(PERIOD_H1);
+      double atr_h1=0.0;
+      if(!V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1) ||
+         !V28_ProcessH1Bar(h1bar,atr_h1))
+      {
+         g_v29_analysis_cutoff=0;
+         break;
+      }
+      g_v29_analysis_cutoff=0;
+      g_last_h1_closed_bar=h1bar.time;
+      V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,h1bar.time);
+      h1_processed++;
    }
 
-   const datetime m30_time=iTime(InpSymbol,PERIOD_M30,1);
-   const bool new_m30_bar=(m30_time>0 && m30_time!=g_last_m30_closed_bar);
-   if(new_m30_bar)
-      g_last_m30_closed_bar=m30_time;
-
-   const datetime m5_time=iTime(InpSymbol,PERIOD_M5,1);
-   const bool new_m5_bar=(m5_time>0 && m5_time!=g_last_m5_closed_bar);
-   if(new_m5_bar)
-      g_last_m5_closed_bar=m5_time;
-
-   // Run both directional contexts independently. The shared entry mutex
-   // serializes only account-wide validation and the actual order request.
+   // Process M30 and M5 events on one chronological timeline per direction.
+   // At equal close times, M5 is evaluated first; an M30 BOS cannot use the
+   // M5 candle that closes at the exact same instant as its activation.
    for(int side=0;side<2;side++)
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
       V28_ActivateDirection(direction);
+      int events_processed=0;
+      const datetime latest_m30=iTime(InpSymbol,PERIOD_M30,1);
+      const datetime latest_m5=iTime(InpSymbol,PERIOD_M5,1);
 
+      while(events_processed<24)
+      {
+         MqlRates next_m30,next_m5;
+         const bool have_m30=V29_GetNextClosedBarAfter(
+            InpSymbol,PERIOD_M30,g_last_m30_closed_bar[side],
+            latest_m30,next_m30);
+         const bool have_m5=V29_GetNextClosedBarAfter(
+            InpSymbol,PERIOD_M5,g_last_m5_closed_bar[side],
+            latest_m5,next_m5);
+         if(!have_m30 && !have_m5)
+            break;
+
+         const bool process_m5=(have_m5 &&
+            (!have_m30 ||
+             next_m5.time+PeriodSeconds(PERIOD_M5)<=
+             next_m30.time+PeriodSeconds(PERIOD_M30)));
+
+         if(process_m5)
+         {
+            if((g_m30.phase==V28_M30_CONFIRMED ||
+                g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST) &&
+               g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+            {
+               g_v29_analysis_cutoff=next_m5.time+PeriodSeconds(PERIOD_M5);
+               double atr_m5=0.0;
+               if(!V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
+                  !V28_ProcessM5Bar(next_m5,atr_m5))
+               {
+                  g_v29_analysis_cutoff=0;
+                  break;
+               }
+               g_v29_analysis_cutoff=0;
+            }
+            g_last_m5_closed_bar[side]=next_m5.time;
+            V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,next_m5.time);
+         }
+         else
+         {
+            g_v29_analysis_cutoff=next_m30.time+PeriodSeconds(PERIOD_M30);
+            double atr_m30=0.0;
+            if(!V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30) ||
+               !V28_ProcessM30Bar(next_m30,atr_m30))
+            {
+               g_v29_analysis_cutoff=0;
+               break;
+            }
+            g_v29_analysis_cutoff=0;
+            g_last_m30_closed_bar[side]=next_m30.time;
+            V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,next_m30.time);
+         }
+         events_processed++;
+      }
+
+      // Live tick contact is separate from historical candle replay.
+      g_v29_analysis_cutoff=0;
       V28_CheckIntrabarRetest();
-      if(new_m30_bar)
-         V28_ProcessNewM30Bar();
-      if(new_m5_bar)
-         V28_ProcessNewM5Bar();
 
       // Retry pending fresh signals on later ticks without waiting for a
       // new M5 candle; a temporary BUY block does not affect the SELL side.
@@ -5494,6 +5642,7 @@ void OnTick()
 
       V28_StoreActiveDirection();
    }
+   g_v29_analysis_cutoff=0;
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
