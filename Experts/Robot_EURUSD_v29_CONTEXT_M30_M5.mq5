@@ -4628,7 +4628,7 @@ datetime V29_LoadBarCursor(const string symbol,
       const datetime saved=(datetime)GlobalVariableGet(key);
       if(saved>0)
       {
-         const saved_shift=iBarShift(symbol,timeframe,saved,true);
+         const int saved_shift=iBarShift(symbol,timeframe,saved,true);
          if(saved_shift>=1)
             return saved;
          // Keep the cursor and wait for history; silently jumping to the
