@@ -321,7 +321,8 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
       else
       {
          stale_write=((current.entry_status!=V28_ENTRY_UNPROCESSED &&
-                       setup.entry_status==V28_ENTRY_UNPROCESSED) ||
+                       current.entry_status!=V28_ENTRY_IN_PROGRESS &&
+                       setup.entry_status!=current.entry_status) ||
             (current.entry_status==V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_EXECUTED &&
