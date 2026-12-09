@@ -4612,8 +4612,17 @@ datetime V29_LoadBarCursor(const string symbol,
    if(GlobalVariableCheck(key))
    {
       const datetime saved=(datetime)GlobalVariableGet(key);
-      if(saved>0 && iBarShift(symbol,timeframe,saved,true)>=1)
+      if(saved>0)
+      {
+         const saved_shift=iBarShift(symbol,timeframe,saved,true);
+         if(saved_shift>=1)
+            return saved;
+         // Keep the cursor and wait for history; silently jumping to the
+         // latest candle would permanently discard the unprocessed interval.
+         PrintFormat("V29 cursor history unavailable | TF=%d | saved=%s",
+                     (int)timeframe,TimeToString(saved,TIME_DATE|TIME_MINUTES));
          return saved;
+      }
    }
    const datetime latest=iTime(symbol,timeframe,1);
    if(latest>0)
@@ -5353,6 +5362,31 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 //+------------------------------------------------------------------+
 //| M5 signal processing                                             |
 //+------------------------------------------------------------------+
+bool V29_EnsureSignalFreshForExecution()
+{
+   if(g_m5.signal_time<=0)
+      return false;
+
+   const datetime latest_m5_open=iTime(InpSymbol,PERIOD_M5,1);
+   if(latest_m5_open<=0)
+      return false;
+
+   const datetime latest_m5_close=latest_m5_open+PeriodSeconds(PERIOD_M5);
+   if(g_m5.signal_time==latest_m5_close)
+      return true;
+
+   if(g_m5.signal_time<latest_m5_close)
+   {
+      g_setup_entry_status=V28_ENTRY_REJECTED;
+      g_m5.reason="Historical M5 signal discarded as stale during catch-up";
+      V28_SaveCurrentM30Setup();
+      PrintFormat("V29 stale M5 signal discarded | signal=%s | latest=%s",
+                  TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES),
+                  TimeToString(latest_m5_close,TIME_DATE|TIME_MINUTES));
+   }
+   return false;
+}
+
 bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 {
    if(bar.time<=0)
@@ -5386,7 +5420,8 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
       PrintFormat("V29 M5 signal confirmed | setup=%I64u | time=%s",
                   g_m30.setup_id,
                   TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES));
-      V28_ExecuteConfirmedSignal(atr_m5);
+      if(V29_EnsureSignalFreshForExecution())
+         V28_ExecuteConfirmedSignal(atr_m5);
    }
    return true;
 }
@@ -5668,7 +5703,8 @@ void OnTick()
          g_setup_entry_status==V28_ENTRY_UNPROCESSED)
       {
          double atr_pending=0.0;
-         if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending))
+         if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending) &&
+            V29_EnsureSignalFreshForExecution())
             V28_ExecuteConfirmedSignal(atr_pending);
       }
 
