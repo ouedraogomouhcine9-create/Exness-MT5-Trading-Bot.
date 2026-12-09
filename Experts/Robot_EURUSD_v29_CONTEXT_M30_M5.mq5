@@ -135,7 +135,8 @@ bool V28_IsGlobalEntryBlocked()
    return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
 }
 
-// Atomic lease acquisition. False means no entry is permitted.
+// Atomic lease acquisition. The 120-second lease tolerates slow VPS checks;
+// if an instance disappears, another instance may take over after expiry.
 bool V28_TryAcquireEntryLock(const int lease_seconds)
 {
    if(g_v28_lock_key=="" || lease_seconds<5 ||
@@ -5023,7 +5024,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   if(!V28_TryAcquireEntryLock(30))
+   if(!V28_TryAcquireEntryLock(120))
    {
       Print("V29 entry blocked: global entry lock unavailable.");
       return false;
@@ -5178,7 +5179,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          V28_SaveCurrentM30Setup();
          Print("V29 final permanent signal check failed: "+reason);
       }
-      else if(!V28_RenewEntryLock(30))
+      else if(!V28_RenewEntryLock(120))
       {
          reason="Entry lock ownership lost before order submission";
          g_setup_entry_status=V28_ENTRY_REJECTED;
@@ -5242,8 +5243,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    if(!V28_ReleaseEntryLock())
    {
-      V28_BlockNewEntries("Execution or account state uncertain");
-      Print("V29 CRITICAL: shared entry lock could not be released; new entries blocked.");
+      // A failed release leaves only the expiring 120-second lease.
+      // Do not create a permanent global entry block solely because cleanup
+      // failed: order uncertainty is handled separately at execution time.
+      Print("V29 WARNING: shared entry lock release failed; lease will expire automatically. No permanent block added by cleanup.");
    }
    return success;
 }
