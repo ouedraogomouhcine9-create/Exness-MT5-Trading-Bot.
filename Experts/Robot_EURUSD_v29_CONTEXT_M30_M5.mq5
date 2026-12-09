@@ -205,7 +205,44 @@ bool V28_ReleaseEntryLock()
    return released;
 }
 
-bool V28_SaveSetup(const V28_PersistedSetup &setup)
+bool V28_AcquireSetupWriteLock(const string base,double &lease_value)
+{
+   lease_value=0.0;
+   const string lock_key=base+".wlock";
+   // Temporary terminal-global creation is non-destructive when another
+   // instance has already created the same lock variable.
+   if(!GlobalVariableCheck(lock_key))
+   {
+      GlobalVariableTemp(lock_key);
+      if(!GlobalVariableCheck(lock_key))
+         return false;
+   }
+
+   const double now_value=(double)TimeLocal();
+   const double current=GlobalVariableGet(lock_key);
+   if(current>now_value)
+      return false;
+
+   const double nonce=(double)(GetMicrosecondCount()%999983)/1000000.0;
+   const double new_lease=now_value+60.0+nonce;
+   if(!GlobalVariableSetOnCondition(lock_key,new_lease,current))
+      return false;
+
+   lease_value=new_lease;
+   GlobalVariableFlush();
+   return true;
+}
+
+void V28_ReleaseSetupWriteLock(const string base,const double lease_value)
+{
+   if(lease_value<=0.0) return;
+   const string lock_key=base+".wlock";
+   if(GlobalVariableCheck(lock_key) &&
+      GlobalVariableSetOnCondition(lock_key,0.0,lease_value))
+      GlobalVariableFlush();
+}
+
+bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
 {
    if(setup.symbol=="" || setup.setup_id==0 ||
       (double)setup.setup_id>9007199254740991.0 ||
@@ -253,6 +290,21 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
    if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
    GlobalVariableFlush();
    return true;
+}
+
+bool V28_SaveSetup(const V28_PersistedSetup &setup)
+{
+   if(setup.symbol=="" ||
+      (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL))
+      return false;
+   const string base=V28_SetupKey(
+      setup.symbol,(setup.direction==V28_SETUP_BUY ? "B" : "L"));
+   double lease_value=0.0;
+   if(!V28_AcquireSetupWriteLock(base,lease_value))
+      return false;
+   const bool saved=V28_SaveSetupUnlocked(setup);
+   V28_ReleaseSetupWriteLock(base,lease_value);
+   return saved;
 }
 
 bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &setup)
@@ -316,7 +368,7 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    return true;
 }
 
-bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const int new_status)
+bool V28_UpdateSetupEntryStatusUnlocked(const string symbol,const int direction,const int new_status)
 {
    if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) ||
       new_status<V28_ENTRY_UNPROCESSED ||
@@ -335,6 +387,19 @@ bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const in
    if(GlobalVariableSet(revision_key,(double)TimeLocal())==0) return false;
    GlobalVariableFlush();
    return true;
+}
+
+bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const int new_status)
+{
+   if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL))
+      return false;
+   const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
+   double lease_value=0.0;
+   if(!V28_AcquireSetupWriteLock(base,lease_value))
+      return false;
+   const bool saved=V28_UpdateSetupEntryStatusUnlocked(symbol,direction,new_status);
+   V28_ReleaseSetupWriteLock(base,lease_value);
+   return saved;
 }
 
 #endif // V28_EA_ACCOUNT_COORDINATION_MQH
