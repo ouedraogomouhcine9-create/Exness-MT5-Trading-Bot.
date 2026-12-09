@@ -320,6 +320,12 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
       }
       else
       {
+         const int current_phase_rank=(current.state==V28_STATE_POST_WICK ? 0 :
+            (current.state==V28_STATE_WAITING_RETEST ? 1 :
+             (current.state==V28_STATE_WAITING_M5 ? 2 : 3)));
+         const int incoming_phase_rank=(setup.state==V28_STATE_POST_WICK ? 0 :
+            (setup.state==V28_STATE_WAITING_RETEST ? 1 :
+             (setup.state==V28_STATE_WAITING_M5 ? 2 : 3)));
          stale_write=((current.entry_status!=V28_ENTRY_UNPROCESSED &&
                        current.entry_status!=V28_ENTRY_IN_PROGRESS &&
                        setup.entry_status!=current.entry_status) ||
@@ -327,6 +333,7 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
              setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_EXECUTED &&
              setup.entry_status!=V28_ENTRY_REJECTED) ||
+            (incoming_phase_rank<current_phase_rank) ||
             ((current.state==V28_STATE_CANCELLED ||
               current.state==V28_STATE_EXPIRED) && incoming_active));
       }
