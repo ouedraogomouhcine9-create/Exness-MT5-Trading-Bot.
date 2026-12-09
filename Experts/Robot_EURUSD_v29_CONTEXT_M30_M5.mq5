@@ -302,6 +302,45 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
    double lease_value=0.0;
    if(!V28_AcquireSetupWriteLock(base,lease_value))
       return false;
+
+   // A stale EA instance must not replace a newer active setup or regress
+   // a setup's durable execution state after another instance has advanced it.
+   V28_PersistedSetup current;
+   if(V28_LoadSetup(setup.symbol,setup.direction,current))
+   {
+      const bool current_active=(current.state!=V28_STATE_CANCELLED &&
+                                 current.state!=V28_STATE_EXPIRED);
+      const bool incoming_active=(setup.state!=V28_STATE_CANCELLED &&
+                                  setup.state!=V28_STATE_EXPIRED);
+      bool stale_write=false;
+      if(current.setup_id!=setup.setup_id)
+      {
+         stale_write=(current.entry_status==V28_ENTRY_IN_PROGRESS ||
+            (current_active && current.created_at>=setup.created_at));
+      }
+      else
+      {
+         stale_write=((current.entry_status!=V28_ENTRY_UNPROCESSED &&
+                       setup.entry_status==V28_ENTRY_UNPROCESSED) ||
+            (current.entry_status==V28_ENTRY_IN_PROGRESS &&
+             setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
+             setup.entry_status!=V28_ENTRY_EXECUTED &&
+             setup.entry_status!=V28_ENTRY_REJECTED) ||
+            ((current.state==V28_STATE_CANCELLED ||
+              current.state==V28_STATE_EXPIRED) && incoming_active));
+      }
+
+      if(stale_write)
+      {
+         PrintFormat("V29 setup write rejected as stale | direction=%s | current_id=%I64u | incoming_id=%I64u | current_status=%d | incoming_status=%d",
+            (setup.direction==V28_SETUP_BUY ? "BUY" : "SELL"),
+            current.setup_id,setup.setup_id,
+            current.entry_status,setup.entry_status);
+         V28_ReleaseSetupWriteLock(base,lease_value);
+         return false;
+      }
+   }
+
    const bool saved=V28_SaveSetupUnlocked(setup);
    V28_ReleaseSetupWriteLock(base,lease_value);
    return saved;
