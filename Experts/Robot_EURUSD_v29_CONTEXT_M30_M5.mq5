@@ -1899,6 +1899,7 @@ bool V28_ProcessM5Trigger(const string symbol,
                           const ulong active_m30_setup_id,
                           const int direction,
                           const datetime m30_activation_time,
+                          const datetime fresh_pivot_after,
                           const MqlRates &closed_bar,
                           const int pivot_size,
                           const int lookback,
@@ -2034,9 +2035,9 @@ bool V28_ProcessM5Trigger(const string symbol,
    // the M5 bar currently being evaluated. Do not use the same candle
    // that completes the pivot's right-side confirmation as a breakout
    // or wick-sweep signal.
-   if(pivot.confirmation_time<=trigger.activation_time)
+   if(pivot.confirmation_time<=fresh_pivot_after)
    {
-      trigger.reason="Waiting for an M5 pivot formed after M30 activation";
+      trigger.reason="Waiting for an M5 pivot confirmed after activation/restart";
       return false;
    }
    if(pivot.confirmation_time>closed_bar.time)
@@ -5430,22 +5431,42 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 
    datetime activation=(g_m30.confirmation_time>0 ?
       g_m30.confirmation_time : g_m30.bos_confirmation_time);
-   // A restored setup must not reuse an M5 pivot that formed while the
-   // terminal was offline. Require the pivot to be confirmed after the
-   // later of the original M30 activation and this terminal restart.
-   if(g_restored_activation_time>activation)
-      activation=g_restored_activation_time;
    if(activation<=0) activation=TimeCurrent();
 
-   if(V28_ProcessM5Trigger(
-      InpSymbol,g_m30.setup_id,g_m30.direction,activation,bar,
+   // Keep the original activation for the M5 expiry deadline. After a
+   // restart, separately require a newly confirmed pivot to avoid using
+   // structure formed while the terminal was offline.
+   datetime fresh_pivot_after=activation;
+   if(g_restored_activation_time>fresh_pivot_after)
+      fresh_pivot_after=g_restored_activation_time;
+
+   const bool signal_confirmed=V28_ProcessM5Trigger(
+      InpSymbol,g_m30.setup_id,g_m30.direction,activation,
+      fresh_pivot_after,bar,
       InpM5PivotSize,InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
       (InpM5TriggerExpiryMode==V29_M5_EXPIRY_012_BARS ?
          InpM5TriggerExpiryBars_012 :
        (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
          InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
-      g_m5))
+      g_m5);
+
+   if(g_m5.state==V28_M5_CANCELLED)
+   {
+      // Expiry is terminal for this M30 setup: propagate it to the entry
+      // status so the expired setup cannot hold the direction indefinitely.
+      g_setup_entry_status=V28_ENTRY_EXPIRED;
+      g_m30.phase=V28_M30_EXPIRED;
+      g_m30.reason="M5 trigger expired; M30 setup released";
+      if(!V28_SaveCurrentM30Setup())
+         V28_BlockNewEntries("Expired M5/M30 setup state could not be persisted");
+      PrintFormat("V29 M5 trigger expired | setup=%I64u | activation=%s",
+                  g_m30.setup_id,
+                  TimeToString(activation,TIME_DATE|TIME_MINUTES));
+      return true;
+   }
+
+   if(signal_confirmed)
    {
       PrintFormat("V29 M5 signal confirmed | setup=%I64u | time=%s",
                   g_m30.setup_id,
