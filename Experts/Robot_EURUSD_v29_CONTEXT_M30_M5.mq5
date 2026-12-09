@@ -5450,6 +5450,14 @@ void OnTick()
    if(_Symbol!=InpSymbol)
       return;
 
+   const datetime h1_time=iTime(InpSymbol,PERIOD_H1,1);
+   const bool new_h1_bar=(h1_time>0 && h1_time!=g_last_h1_closed_bar);
+   if(new_h1_bar)
+   {
+      g_last_h1_closed_bar=h1_time;
+      V28_ProcessNewH1Bar();
+   }
+
    const datetime m30_time=iTime(InpSymbol,PERIOD_M30,1);
    const bool new_m30_bar=(m30_time>0 && m30_time!=g_last_m30_closed_bar);
    if(new_m30_bar)
