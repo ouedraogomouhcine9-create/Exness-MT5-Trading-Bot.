@@ -4634,8 +4634,6 @@ void V29_SaveBarCursor(const string symbol,
    if(GlobalVariableSet(key,(double)bar_time)==0)
       PrintFormat("V29 cursor persistence warning | TF=%d | direction=%d | bar=%s",
                   (int)timeframe,direction,TimeToString(bar_time,TIME_DATE|TIME_MINUTES));
-   else
-      GlobalVariableFlush();
 }
 
 bool V29_GetNextClosedBarAfter(const string symbol,
@@ -5547,6 +5545,11 @@ void OnTick()
    // Retry H1 bars in chronological order. A cursor advances only after
    // the historical candle and its aligned ATR are available and analysed.
    const datetime latest_h1=iTime(InpSymbol,PERIOD_H1,1);
+   if(g_last_h1_closed_bar<=0 && latest_h1>0)
+   {
+      g_last_h1_closed_bar=latest_h1;
+      V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,latest_h1);
+   }
    int h1_processed=0;
    while(latest_h1>g_last_h1_closed_bar && h1_processed<4)
    {
@@ -5580,6 +5583,16 @@ void OnTick()
       int events_processed=0;
       const datetime latest_m30=iTime(InpSymbol,PERIOD_M30,1);
       const datetime latest_m5=iTime(InpSymbol,PERIOD_M5,1);
+      if(g_last_m30_closed_bar[side]<=0 && latest_m30>0)
+      {
+         g_last_m30_closed_bar[side]=latest_m30;
+         V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,latest_m30);
+      }
+      if(g_last_m5_closed_bar[side]<=0 && latest_m5>0)
+      {
+         g_last_m5_closed_bar[side]=latest_m5;
+         V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,latest_m5);
+      }
 
       while(events_processed<24)
       {
@@ -5656,6 +5669,7 @@ void OnTick()
       V28_StoreActiveDirection();
    }
    g_v29_analysis_cutoff=0;
+   GlobalVariableFlush();
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
