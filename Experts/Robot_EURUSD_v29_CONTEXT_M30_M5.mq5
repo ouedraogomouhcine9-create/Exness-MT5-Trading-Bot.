@@ -2233,9 +2233,10 @@ bool V28_CheckBrokerStopDistance(const string symbol,
                                  string &reason)
 {
    reason="";
-   if(stop_loss<=0.0)
+   if(symbol=="" || stop_loss<=0.0 ||
+      (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
    {
-      reason="Stop loss is missing";
+      reason="Invalid symbol, order type or stop loss";
       return false;
    }
 
@@ -2248,39 +2249,35 @@ bool V28_CheckBrokerStopDistance(const string symbol,
 
    const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
    const long stops_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
-   const long freeze_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_FREEZE_LEVEL);
-   if(point<=0.0 || stops_level<0 || freeze_level<0)
+   if(point<=0.0 || stops_level<0)
    {
-      reason="Broker stop/freeze-level information unavailable";
+      reason="Broker minimum stop-level information unavailable";
       return false;
    }
 
-   // Use the stricter distance conservatively. This can reject some
-   // otherwise acceptable orders, but never relaxes broker protection.
-   const double min_distance=(double)MathMax(stops_level,freeze_level)*point;
+   // FREEZE_LEVEL restricts operations on existing orders/positions;
+   // it is not the minimum distance for attaching the initial SL.
+   const double min_distance=(double)stops_level*point;
    if(order_type==ORDER_TYPE_BUY)
    {
-      if(stop_loss>=tick.bid || tick.bid-stop_loss<min_distance)
+      if(stop_loss>=tick.bid || tick.bid-stop_loss+point*1e-8<min_distance)
       {
-         reason="BUY structural SL violates broker stop distance";
-         return false;
-      }
-   }
-   else if(order_type==ORDER_TYPE_SELL)
-   {
-      if(stop_loss<=tick.ask || stop_loss-tick.ask<min_distance)
-      {
-         reason="SELL structural SL violates broker stop distance";
+         reason=StringFormat("BUY structural SL violates STOPS_LEVEL (%d points)",
+                             (int)stops_level);
          return false;
       }
    }
    else
    {
-      reason="Unsupported market order type";
-      return false;
+      if(stop_loss<=tick.ask || stop_loss-tick.ask+point*1e-8<min_distance)
+      {
+         reason=StringFormat("SELL structural SL violates STOPS_LEVEL (%d points)",
+                             (int)stops_level);
+         return false;
+      }
    }
 
-   reason="Broker stop distance acceptable";
+   reason="Initial SL side and broker STOPS_LEVEL acceptable";
    return true;
 }
 
@@ -2323,6 +2320,15 @@ bool V28_CalculateRiskVolume(const string symbol,
       (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
    {
       decision.reason="Invalid risk inputs or account equity";
+      return false;
+   }
+
+   // Reject a structurally inverted SL before OrderCalcProfit: otherwise
+   // a profitable stop can be clamped to zero loss and corrupt sizing.
+   if((order_type==ORDER_TYPE_BUY && stop_loss>=entry_price) ||
+      (order_type==ORDER_TYPE_SELL && stop_loss<=entry_price))
+   {
+      decision.reason="Stop loss is on the wrong side of the risk-sized entry";
       return false;
    }
 
