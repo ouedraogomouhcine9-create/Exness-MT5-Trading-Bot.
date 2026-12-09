@@ -820,8 +820,7 @@ int V29_GetAnalysisShift(const string symbol,const ENUM_TIMEFRAMES timeframe)
    const int shift=iBarShift(symbol,timeframe,lookup_time,false);
    if(shift<0) return -1;
    const datetime bar_open=iTime(symbol,timeframe,shift);
-   if(bar_open<=0 || bar_open>lookup_time ||
-      bar_open+PeriodSeconds(timeframe)<g_v29_analysis_cutoff)
+   if(bar_open<=0 || bar_open>lookup_time)
       return -1;
    return shift;
 }
@@ -844,7 +843,15 @@ bool V28_LoadRates(const string symbol,
    {
       const int target_shift=V29_GetAnalysisShift(symbol,timeframe);
       if(target_shift<0) return false;
-      start_shift=MathMax(0,target_shift-1);
+      const datetime target_open=iTime(symbol,timeframe,target_shift);
+      if(target_open<=0) return false;
+      // If the target timeframe candle had not closed by the cutoff
+      // (e.g. H4 context evaluated at an H1 close), exclude it from
+      // confirmed-pivot data. Otherwise align rates[1] to that candle.
+      const bool target_was_closed=
+         (target_open+PeriodSeconds(timeframe)<=g_v29_analysis_cutoff);
+      start_shift=(target_was_closed ?
+         MathMax(0,target_shift-1) : target_shift);
    }
    ResetLastError();
    const int copied=CopyRates(symbol,timeframe,start_shift,requested_bars,rates);
@@ -4837,20 +4844,20 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
          V28_SaveCurrentM30Setup();
          Print("V28: M30 protected swing invalidated; pending M5 entry cancelled.");
-         return;
+         return true;
       }
    }
 
    // Prioritize confirmed candle-close BOS in both directions.
    if(V28_StartM30FromClosedBar(bar,atr_m30,1,false))
-      return;
+      return true;
    if(V28_StartM30FromClosedBar(bar,atr_m30,-1,false))
-      return;
+      return true;
    // Consider wick-only events only after both close-BOS checks.
    if(V28_StartM30FromClosedBar(bar,atr_m30,1,true))
-      return;
+      return true;
    if(V28_StartM30FromClosedBar(bar,atr_m30,-1,true))
-      return;
+      return true;
 
    if(g_m30.phase==V28_M30_POST_WICK)
    {
@@ -4876,7 +4883,7 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          if(g_m30.phase==V28_M30_EXPIRED)
             V28_SaveCurrentM30Setup();
       }
-      return;
+      return true;
    }
 
    if(g_m30.phase==V28_M30_WAIT_RETEST ||
@@ -5548,8 +5555,10 @@ void OnTick()
                                     g_last_h1_closed_bar,latest_h1,h1bar))
          break;
       g_v29_analysis_cutoff=h1bar.time+PeriodSeconds(PERIOD_H1);
+      MqlRates h1_history[];
       double atr_h1=0.0;
-      if(!V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1) ||
+      if(!V28_LoadRates(InpSymbol,PERIOD_H1,InpStructureLookback,h1_history) ||
+         !V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1) ||
          !V28_ProcessH1Bar(h1bar,atr_h1))
       {
          g_v29_analysis_cutoff=0;
@@ -5596,8 +5605,10 @@ void OnTick()
                g_setup_entry_status==V28_ENTRY_UNPROCESSED)
             {
                g_v29_analysis_cutoff=next_m5.time+PeriodSeconds(PERIOD_M5);
+               MqlRates m5_history[];
                double atr_m5=0.0;
-               if(!V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
+               if(!V28_LoadRates(InpSymbol,PERIOD_M5,InpStructureLookback,m5_history) ||
+                  !V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
                   !V28_ProcessM5Bar(next_m5,atr_m5))
                {
                   g_v29_analysis_cutoff=0;
@@ -5611,8 +5622,10 @@ void OnTick()
          else
          {
             g_v29_analysis_cutoff=next_m30.time+PeriodSeconds(PERIOD_M30);
+            MqlRates m30_history[];
             double atr_m30=0.0;
-            if(!V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30) ||
+            if(!V28_LoadRates(InpSymbol,PERIOD_M30,InpStructureLookback,m30_history) ||
+               !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30) ||
                !V28_ProcessM30Bar(next_m30,atr_m30))
             {
                g_v29_analysis_cutoff=0;
