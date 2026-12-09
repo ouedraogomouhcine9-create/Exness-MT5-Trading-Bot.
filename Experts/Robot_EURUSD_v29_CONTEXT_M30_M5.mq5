@@ -5324,17 +5324,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    bool success=false;
-   g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-   if(!V28_SaveCurrentM30Setup())
-   {
-      // Never submit an order if the anti-duplicate state cannot be
-      // durably written before the request reaches the trade server.
-      V28_BlockNewEntries("Execution or account state uncertain");
-      Print("V29 CRITICAL: could not persist IN_PROGRESS setup state; order not sent.");
-      if(!V28_ReleaseEntryLock())
-         V28_BlockNewEntries("Execution or account state uncertain");
-      return false;
-   }
+   // Keep the durable setup UNPROCESSED while validating. The shared lease
+   // itself prevents duplicate submissions; IN_PROGRESS is written only
+   // after the final lock renewal, immediately before OrderSend.
 
    // Recheck the core conditions after acquiring the shared lock.
    int rechecked_count=0;
@@ -5411,12 +5403,19 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else if(!V28_RenewEntryLock(120))
       {
-         // Ownership is already lost: never write the shared setup record here.
-         // Another instance may now own the lease and have newer persisted state.
-         // Keep the durable IN_PROGRESS marker and fail closed for reconciliation.
-         reason="Entry lock ownership lost before order submission; persisted state requires reconciliation";
-         V28_BlockNewEntries(reason);
-         Print("V29 CRITICAL: lock ownership lost before OrderSend; no setup write was attempted without the lock.");
+         // No request has been sent and the durable setup is still UNPROCESSED.
+         // Do not write after losing the lease; another owner can safely retry.
+         reason="Entry lock ownership lost before OrderSend; signal remains pending";
+         V28_LogTemporaryEntryBlock(reason);
+      }
+      else
+      {
+      g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+      if(!V28_SaveCurrentM30Setup())
+      {
+         // The anti-duplicate marker must be durable before OrderSend.
+         V28_BlockNewEntries("Execution or account state uncertain");
+         Print("V29 CRITICAL: could not persist IN_PROGRESS setup state; order not sent.");
       }
       else
       {
@@ -5470,6 +5469,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          if(execution.block_new_entries)
             V28_BlockNewEntries("Execution or account state uncertain");
          Print("V29 execution failed/uncertain: "+execution.reason);
+      }
       }
       }
    }
