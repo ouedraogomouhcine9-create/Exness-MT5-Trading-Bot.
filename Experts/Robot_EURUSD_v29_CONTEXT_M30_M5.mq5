@@ -2650,6 +2650,8 @@ struct V28_NewsDecision
    bool allow_new_entry;
    datetime next_event_time;
    string next_event_name;
+   string next_event_currency;
+   int next_event_importance;
    string reason;
 };
 
@@ -2666,6 +2668,8 @@ bool V28_GetNewsDecision(const int lead_minutes,
    decision.allow_new_entry=true;
    decision.next_event_time=0;
    decision.next_event_name="";
+   decision.next_event_currency="";
+   decision.next_event_importance=-1;
    decision.reason="Calendar unavailable; continue in NORMAL mode";
 
    if(lead_minutes<0 || post_minutes<0)
@@ -2732,6 +2736,25 @@ bool V28_GetNewsDecision(const int lead_minutes,
             return true;
          }
 
+         // Minute-based windows are meaningful only when the calendar
+         // publishes an exact event time. Date-only, no-time and tentative
+         // entries are deliberately ignored rather than treated as midnight
+         // or as a precise timestamp that could block too many entries.
+         if(event.time_mode!=CALENDAR_TIMEMODE_DATETIME)
+         {
+            static string last_ignored_event_key="";
+            const string ignored_key=StringFormat("%I64u|%d|%s",
+               event_id,(int)event.time_mode,event.name);
+            if(ignored_key!=last_ignored_event_key)
+            {
+               PrintFormat("V29 NEWS EVENT IGNORED | currency=%s | name=%s | time_mode=%s | reason=no exact scheduled time",
+                  (pass==0 ? "EUR" : "USD"),event.name,
+                  EnumToString(event.time_mode));
+               last_ignored_event_key=ignored_key;
+            }
+            continue;
+         }
+
          if(event.importance==CALENDAR_IMPORTANCE_LOW)
             continue;
 
@@ -2741,6 +2764,8 @@ bool V28_GetNewsDecision(const int lead_minutes,
          {
             decision.next_event_time=event_time;
             decision.next_event_name=event.name;
+            decision.next_event_currency=(pass==0 ? "EUR" : "USD");
+            decision.next_event_importance=(int)event.importance;
          }
 
          if(event.importance==CALENDAR_IMPORTANCE_HIGH)
@@ -2757,6 +2782,38 @@ bool V28_GetNewsDecision(const int lead_minutes,
             decision.reason="Medium-impact EUR/USD event: NEWS mode";
          }
       }
+   }
+
+   // Log only when the effective calendar decision changes, not on every
+   // tick. This records the event and its distance from server time for demo
+   // diagnostics without flooding the Experts log.
+   static string last_logged_news_state="";
+   const string news_state=StringFormat("%d|%d|%s|%I64d|%s",
+      (int)decision.mode,(int)decision.allow_new_entry,
+      decision.next_event_name,(long)decision.next_event_time,
+      decision.reason);
+   if(news_state!=last_logged_news_state)
+   {
+      if(decision.next_event_time>0)
+      {
+         const long seconds_to_event=(long)(decision.next_event_time-now);
+         PrintFormat("V29 NEWS DECISION | mode=%s | allow_entry=%s | currency=%s | importance=%d | event=%s | server_time=%s | minutes_to_event=%.1f | window=-%d/+%d min | reason=%s",
+            EnumToString(decision.mode),
+            (decision.allow_new_entry ? "YES" : "NO"),
+            decision.next_event_currency,decision.next_event_importance,
+            decision.next_event_name,
+            TimeToString(decision.next_event_time,TIME_DATE|TIME_MINUTES),
+            (double)seconds_to_event/60.0,post_minutes,lead_minutes,
+            decision.reason);
+      }
+      else
+      {
+         PrintFormat("V29 NEWS DECISION | mode=%s | allow_entry=%s | event=none | window=-%d/+%d min | reason=%s",
+            EnumToString(decision.mode),
+            (decision.allow_new_entry ? "YES" : "NO"),
+            post_minutes,lead_minutes,decision.reason);
+      }
+      last_logged_news_state=news_state;
    }
 
    return true;
