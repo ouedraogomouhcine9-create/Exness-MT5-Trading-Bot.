@@ -2937,6 +2937,31 @@ bool V28_GetNewsDecision(const int lead_minutes,
    return true;
 }
 
+bool V28_ApplySpreadDanger(const string symbol,
+                              const double spread_ceiling,
+                              V28_NewsDecision &decision,
+                              string &reason)
+{
+   MqlTick tick;
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   if(point<=0.0 || !SymbolInfoTick(symbol,tick) ||
+      tick.bid<=0.0 || tick.ask<=0.0 || tick.ask<tick.bid)
+      return true; // The normal market validator reports unavailable quotes.
+
+   const double spread_points=(tick.ask-tick.bid)/point;
+   if(spread_points<=spread_ceiling)
+      return true;
+
+   decision.mode=V28_NEWS_DANGER;
+   decision.allow_new_entry=false;
+   decision.reason=StringFormat(
+      "Spread %.1f points exceeds %.1f-point ceiling: DANGER mode",
+      spread_points,spread_ceiling);
+   reason=decision.reason;
+   Print("V29 "+decision.reason);
+   return false;
+}
+
 #endif // V28_EA_NEWS_FILTER_MQH
 
 
@@ -5120,6 +5145,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    const double active_spread_limit=(news.mode==V28_NEWS_MODE_NEWS ?
       InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
    string reason;
+   if(!V28_ApplySpreadDanger(InpSymbol,active_spread_limit,news,reason))
+   {
+      V28_LogTemporaryEntryBlock("Market conditions: "+reason);
+      return false;
+   }
    if(!V28_CheckMarketConditions(InpSymbol,order_type,
                                  active_spread_limit,
                                  InpMaxQuoteAgeSeconds,reason))
@@ -5319,13 +5349,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       reason="Global EA position cap reached during final locked recheck";
       V28_KeepSignalPendingForRetry(reason);
    }
-   else if(!V28_CheckMarketConditions(InpSymbol,order_type,
-                                      InpMaxSpreadNewsPoints,
-                                      InpMaxQuoteAgeSeconds,reason) ||
-           !V28_CheckAccountModeForEntry(g_account,InpSymbol,
+   else if(!V28_CheckAccountModeForEntry(g_account,InpSymbol,
                                          g_m30.direction,reason))
    {
-      V28_KeepSignalPendingForRetry("Final locked market/account check: "+reason);
+      V28_KeepSignalPendingForRetry("Final locked account check: "+reason);
    }
    else
    {
@@ -5340,11 +5367,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          final_news.allow_new_entry;
       const double final_spread_limit=(final_news.mode==V28_NEWS_MODE_NEWS ?
          InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
+      const bool final_spread_ok=(!final_news_ok ||
+         V28_ApplySpreadDanger(InpSymbol,final_spread_limit,final_news,reason));
       const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
          final_tick.bid>0.0 && final_tick.ask>0.0;
-      const bool final_market_ok=V28_CheckMarketConditions(
-         InpSymbol,order_type,final_spread_limit,
-         InpMaxQuoteAgeSeconds,reason);
+      const bool final_market_ok=(final_spread_ok &&
+         V28_CheckMarketConditions(InpSymbol,order_type,final_spread_limit,
+                                   InpMaxQuoteAgeSeconds,reason));
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
       const double final_risk_entry=(order_type==ORDER_TYPE_BUY ?
