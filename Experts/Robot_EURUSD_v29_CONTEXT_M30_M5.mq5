@@ -5603,6 +5603,12 @@ void OnTick()
          const bool have_m5=V29_GetNextClosedBarAfter(
             InpSymbol,PERIOD_M5,g_last_m5_closed_bar[side],
             latest_m5,next_m5);
+         const bool m30_pending=(latest_m30>g_last_m30_closed_bar[side]);
+         const bool m5_pending=(latest_m5>g_last_m5_closed_bar[side]);
+         // Never skip an earlier timeframe event just because its history
+         // has not loaded yet; wait and retry both streams on the next tick.
+         if((m30_pending && !have_m30) || (m5_pending && !have_m5))
+            break;
          if(!have_m30 && !have_m5)
             break;
 
