@@ -5816,7 +5816,7 @@ bool V28_RestoreM30Setup(const int direction)
    return true;
 }
 
-bool V29_ReconcilePendingIntent(const int direction)
+bool V29_ReconcilePendingIntentUnlocked(const int direction)
 {
    V28_ActivateDirection(direction);
    if(g_setup_entry_status!=V28_ENTRY_IN_PROGRESS)
@@ -5962,6 +5962,34 @@ bool V29_ReconcilePendingIntent(const int direction)
    g_v29_unresolved_intent=true;
    V28_BlockNewEntries("Execution or account state uncertain: server order is still pending or ambiguous");
    return false;
+}
+
+bool V29_ReconcilePendingIntent(const int direction)
+{
+   V28_ActivateDirection(direction);
+   if(g_setup_entry_status!=V28_ENTRY_IN_PROGRESS)
+      return true;
+
+   if(!V28_TryAcquireEntryLock(120))
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: startup reconciliation lock is unavailable");
+      return false;
+   }
+
+   // Reload under the shared entry lock so a concurrent instance cannot
+   // make this reconciliation act on an obsolete setup snapshot.
+   V28_RestoreM30Setup(direction);
+   V28_ActivateDirection(direction);
+   const bool reconciled=V29_ReconcilePendingIntentUnlocked(direction);
+   const bool released=V28_ReleaseEntryLock();
+   if(!released)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: startup reconciliation lock could not be released");
+      return false;
+   }
+   return reconciled;
 }
 
 string V29_BarCursorKey(const string symbol,
