@@ -4504,6 +4504,17 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
+   if(execution.state==V28_EXEC_PARTIAL &&
+      execution.server_order_state==ORDER_STATE_PARTIAL &&
+      execution.remaining_volume>volume_step*0.5)
+   {
+      intent.state=V29_INTENT_UNCERTAIN;
+      V29_SaveExecutionIntent(intent);
+      outcome.reason="Partial fill is protected, but the server order still has an unfilled remainder; new entries blocked";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
    intent.state=V29_INTENT_FILLED;
    if(!V29_SaveExecutionIntent(intent))
    {
@@ -5797,6 +5808,15 @@ bool V29_ReconcilePendingIntent(const int direction)
    {
       g_v29_unresolved_intent=true;
       V28_BlockNewEntries("Execution or account state uncertain: server reconciliation is incomplete");
+      return false;
+   }
+
+   if(snapshot.state==V28_EXEC_PARTIAL &&
+      snapshot.server_order_state==ORDER_STATE_PARTIAL &&
+      snapshot.remaining_volume>SymbolInfoDouble(InpSymbol,SYMBOL_VOLUME_STEP)*0.5)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: partially filled server order still has an active remainder");
       return false;
    }
 
