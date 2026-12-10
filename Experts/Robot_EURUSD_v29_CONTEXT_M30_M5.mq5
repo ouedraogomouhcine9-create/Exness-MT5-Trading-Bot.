@@ -340,7 +340,10 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
             (current.entry_status==V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_EXECUTED &&
-             setup.entry_status!=V28_ENTRY_REJECTED) ||
+             setup.entry_status!=V28_ENTRY_REJECTED &&
+             !(setup.entry_status==V28_ENTRY_UNPROCESSED &&
+               setup.entry_count>current.entry_count &&
+               setup.last_entry_signal_time>current.last_entry_signal_time)) ||
             (setup.last_entry_signal_time<current.last_entry_signal_time) ||
             (incoming_phase_rank<current_phase_rank) ||
             ((current.state==V28_STATE_CANCELLED ||
@@ -5255,6 +5258,14 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
+   // Point 18: a confirmed M5 close can be consumed only once per M30 setup.
+   if(g_last_entry_signal_time>0 &&
+      g_m5.signal_time<=g_last_entry_signal_time)
+   {
+      V28_LogTemporaryEntryBlock("Duplicate or already-consumed M5 signal rejected.");
+      return false;
+   }
+
    string loss_reason;
    V28_RefreshLossPause(EA_MAGIC_NUMBER,InpLossPauseAfter,
                         InpHistoryLookbackDays,loss_reason);
@@ -5405,6 +5416,16 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       V28_BlockNewEntries("Persisted M30 setup missing or inconsistent under entry lock");
       V28_ReleaseEntryLock();
+      return false;
+   }
+   // The lock-protected snapshot is authoritative across EA instances.
+   if(persisted_setup.last_entry_signal_time>0 &&
+      persisted_setup.last_entry_signal_time>=g_m5.signal_time)
+   {
+      g_last_entry_signal_time=persisted_setup.last_entry_signal_time;
+      g_entry_count=persisted_setup.entry_count;
+      V28_ReleaseEntryLock();
+      V28_LogTemporaryEntryBlock("M5 signal was already consumed by another instance.");
       return false;
    }
    if(persisted_setup.state!=V28_STATE_WAITING_M5)
@@ -5635,8 +5656,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          g_last_entry_signal_time=g_m5.signal_time;
          g_entry_count++;
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         const datetime original_m30_activation=
+            (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
+                                         g_m30.bos_confirmation_time);
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                            g_m30.direction,g_m30.bos_confirmation_time);
+                            g_m30.direction,original_m30_activation);
          if(!V28_SaveCurrentM30Setup())
          {
             // The server fill is real; if its consumed-signal marker cannot
