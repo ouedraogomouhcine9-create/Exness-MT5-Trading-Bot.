@@ -426,8 +426,19 @@ bool V28_SetGlobalEntryBlock(const string reason)
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    const string reason_body=StringFormat("%I64d|%s",
       (long)TimeCurrent(),reason);
+   const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
+      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(!V29_WriteAtomicRecord(reason_file,reason_body))
+   {
+      GlobalVariableSet(reason_guard,1.0);
+      GlobalVariableFlush();
       Print("V29 WARNING: global block reason could not be saved to durable diagnostics.");
+   }
+   else
+   {
+      GlobalVariableSet(reason_guard,0.0);
+      GlobalVariableFlush();
+   }
    Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
    return true;
 }
@@ -442,8 +453,11 @@ bool V28_IsGlobalEntryBlocked()
 
 bool V28_ClearGlobalEntryBlockAfterReconciliation()
 {
+   const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
+      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(g_v29_persistence_corrupt || !g_v29_reconciliation_resolved ||
-      g_v29_unresolved_intent || g_v28_entry_block_key=="")
+      g_v29_unresolved_intent || g_v28_entry_block_key=="" ||
+      (GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0))
       return false;
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    string body;
