@@ -467,6 +467,29 @@ bool V28_InitEntryLock(const ulong magic_number)
 // A persistent terminal-wide circuit breaker. It remains set across
 // EA instances and terminal restarts until an operator reconciles the
 // account history and explicitly clears the corresponding MT5 Global Variable.
+bool V29_AcquireBlockStateLock(double &lease_value)
+{
+   const string lock_key=StringFormat("V29.BLOCK.LOCK.%u.%u",
+      V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
+      V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)));
+   if(!GlobalVariableTemp(lock_key))
+      return false;
+   const double now=(double)TimeLocal();
+   const double current=GlobalVariableGet(lock_key);
+   if(current>now)
+      return false;
+   lease_value=now+15.0;
+   return GlobalVariableSetOnCondition(lock_key,lease_value,current);
+}
+
+void V29_ReleaseBlockStateLock(const double lease_value)
+{
+   const string lock_key=StringFormat("V29.BLOCK.LOCK.%u.%u",
+      V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
+      V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)));
+   GlobalVariableSetOnCondition(lock_key,0.0,lease_value);
+}
+
 bool V28_SetGlobalEntryBlock(const string reason)
 {
    if(g_v28_entry_block_key=="") return false;
@@ -474,17 +497,29 @@ bool V28_SetGlobalEntryBlock(const string reason)
       GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
       return false;
 
+   double block_lock_lease=0.0;
+   const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
+      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
+   if(!V29_AcquireBlockStateLock(block_lock_lease))
+   {
+      GlobalVariableSet(reason_guard,1.0);
+      GlobalVariableSet(g_v28_entry_block_key,
+                        (double)MathMax(1,(int)TimeLocal()));
+      GlobalVariableFlush();
+      Print("V29 CRITICAL: block-state lock unavailable; fail-closed terminal gate activated.");
+      return false;
+   }
+
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    const string reason_body=StringFormat("%I64d|%s",
       (long)TimeCurrent(),reason);
-   const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
-      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(!V29_WriteAtomicRecord(reason_file,reason_body))
    {
       GlobalVariableSet(reason_guard,1.0);
       GlobalVariableSet(g_v28_entry_block_key,
                         (double)MathMax(1,(int)TimeLocal()));
       GlobalVariableFlush();
+      V29_ReleaseBlockStateLock(block_lock_lease);
       Print("V29 WARNING: global block reason could not be saved to durable diagnostics.");
       Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
       return true;
@@ -495,10 +530,12 @@ bool V28_SetGlobalEntryBlock(const string reason)
                         (double)MathMax(1,(int)TimeLocal()))==0)
    {
       GlobalVariableFlush();
+      V29_ReleaseBlockStateLock(block_lock_lease);
       Print("V29 CRITICAL: durable block reason saved but terminal block flag could not be set.");
       return false;
    }
    GlobalVariableFlush();
+   V29_ReleaseBlockStateLock(block_lock_lease);
    Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
    return true;
 }
@@ -555,27 +592,54 @@ bool V28_ClearGlobalEntryBlockAfterReconciliation()
    const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
       AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(g_v29_persistence_corrupt || !g_v29_reconciliation_resolved ||
-      g_v29_unresolved_intent || g_v28_entry_block_key=="" ||
-      (GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0))
+      g_v29_unresolved_intent || g_v28_entry_block_key=="")
       return false;
+
+   double block_lock_lease=0.0;
+   if(!V29_AcquireBlockStateLock(block_lock_lease))
+      return false;
+   if(GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0)
+   {
+      V29_ReleaseBlockStateLock(block_lock_lease);
+      return false;
+   }
+
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    string body;
    if(V29_ReadAtomicRecord(reason_file,body)!=1)
+   {
+      V29_ReleaseBlockStateLock(block_lock_lease);
       return false;
+   }
    const int separator=StringFind(body,"|");
-   if(separator<0) return false;
+   if(separator<0)
+   {
+      V29_ReleaseBlockStateLock(block_lock_lease);
+      return false;
+   }
    const string reason=StringSubstr(body,separator+1);
    if(StringFind(reason,"Execution or account state uncertain")<0 &&
       StringFind(reason,"unresolved IN_PROGRESS")<0 &&
       StringFind(reason,"Another instance has an unresolved")<0)
+   {
+      V29_ReleaseBlockStateLock(block_lock_lease);
       return false;
+   }
    if(!V29_WriteAtomicRecord(reason_file,
       StringFormat("%I64d|CLEARED_AFTER_SERVER_RECONCILIATION",
                    (long)TimeCurrent())))
+   {
+      V29_ReleaseBlockStateLock(block_lock_lease);
       return false;
+   }
    if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+   {
+      GlobalVariableFlush();
+      V29_ReleaseBlockStateLock(block_lock_lease);
       return false;
+   }
    GlobalVariableFlush();
+   V29_ReleaseBlockStateLock(block_lock_lease);
    Print("V29: previous execution-uncertainty block cleared after successful server reconciliation.");
    return true;
 }
