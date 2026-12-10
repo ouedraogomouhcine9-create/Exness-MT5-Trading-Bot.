@@ -5925,6 +5925,9 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
    if(snapshot.state==V28_EXEC_FILLED ||
       snapshot.state==V28_EXEC_PARTIAL)
    {
+      if(intent.state==V29_INTENT_REJECTED && !snapshot.position_found)
+         return V29_ConsumeRejectedIntent(intent,direction,pending_time,
+            "Previously emergency-closed fill confirmed absent after restart",false);
       if(snapshot.position_found)
       {
          if(snapshot.position_ticket==0)
@@ -5954,6 +5957,15 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
             const ENUM_ORDER_TYPE order_type=(position_type==POSITION_TYPE_BUY ?
                ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+            if((position_type==POSITION_TYPE_BUY ? 1 : -1)!=intent.direction ||
+               (ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER ||
+               PositionGetString(POSITION_SYMBOL)!=InpSymbol ||
+               (ulong)PositionGetInteger(POSITION_IDENTIFIER)!=snapshot.position_identifier)
+            {
+               g_v29_unresolved_intent=true;
+               V28_BlockNewEntries("Execution or account state uncertain: recovered position identity does not match its intent");
+               return false;
+            }
             const double live_volume=PositionGetDouble(POSITION_VOLUME);
             const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
             const double live_sl=PositionGetDouble(POSITION_SL);
