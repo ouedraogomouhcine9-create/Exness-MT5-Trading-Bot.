@@ -333,18 +333,15 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
              (setup.state==V28_STATE_WAITING_M5 ? 2 : 3)));
          stale_write=((current.entry_status!=V28_ENTRY_UNPROCESSED &&
                        current.entry_status!=V28_ENTRY_IN_PROGRESS &&
-                       setup.entry_status!=current.entry_status) ||
+                       setup.entry_status!=current.entry_status &&
+                       !(setup.last_entry_signal_time>current.last_entry_signal_time &&
+                         setup.entry_count>current.entry_count &&
+                         setup.entry_status==V28_ENTRY_UNPROCESSED)) ||
             (current.entry_status==V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_EXECUTED &&
              setup.entry_status!=V28_ENTRY_REJECTED) ||
             (setup.last_entry_signal_time<current.last_entry_signal_time) ||
-            (current.entry_status!=V28_ENTRY_UNPROCESSED &&
-             current.entry_status!=V28_ENTRY_IN_PROGRESS &&
-             setup.entry_status!=current.entry_status &&
-             !(setup.last_entry_signal_time>current.last_entry_signal_time &&
-               setup.entry_count>current.entry_count &&
-               setup.entry_status==V28_ENTRY_UNPROCESSED)) ||
             (incoming_phase_rank<current_phase_rank) ||
             ((current.state==V28_STATE_CANCELLED ||
               current.state==V28_STATE_EXPIRED) && incoming_active));
