@@ -626,11 +626,24 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
       base+".bos",base+".level",base+".wick",base+".zonelow",
       base+".zonehigh",base+".state",base+".confirm",base+".entry",base+".rev"
    };
+   int legacy_fields=0;
    for(int i=0;i<ArraySize(keys);i++)
-      if(!GlobalVariableCheck(keys[i])) return false;
+      if(GlobalVariableCheck(keys[i])) legacy_fields++;
+   if(legacy_fields==0) return false;
+   if(legacy_fields!=ArraySize(keys))
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 setup snapshot is incomplete";
+      return false;
+   }
 
    const double revision_before=GlobalVariableGet(base+".rev");
-   if(revision_before<=0.0) return false;
+   if(revision_before<=0.0)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 setup snapshot has an invalid commit marker";
+      return false;
+   }
 
    setup.symbol=symbol;
    setup.setup_id=(ulong)GlobalVariableGet(base+".id");
@@ -671,7 +684,11 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    // Reject a torn snapshot if another instance began/finished a write
    // while this record was being read.
    if(revision_after<=0.0 || revision_after!=revision_before)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 setup snapshot changed during read";
       return false;
+   }
 
    if(setup.setup_id==0 || (double)setup.setup_id>9007199254740991.0 ||
       setup.revision<=0 ||
@@ -687,7 +704,11 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
       setup.entry_status>V28_ENTRY_EXPIRED ||
       setup.last_entry_signal_time<0 || setup.entry_count<0 ||
       setup.pending_entry_signal_time<0)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 setup snapshot failed semantic validation";
       return false;
+   }
 
    if(!V29_SaveSetupSnapshot(setup))
    {
@@ -4547,8 +4568,16 @@ bool V28_LoadPositionPlan(const ulong magic_number,
       base+".risk",base+".dir",base+".mode",base+".be",
       base+".trail",base+".atr",base+".rev"
    };
+   int legacy_plan_fields=0;
    for(int i=0;i<ArraySize(keys);i++)
-      if(!GlobalVariableCheck(keys[i])) return false;
+      if(GlobalVariableCheck(keys[i])) legacy_plan_fields++;
+   if(legacy_plan_fields==0) return false;
+   if(legacy_plan_fields!=ArraySize(keys))
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy position plan is incomplete";
+      return false;
+   }
 
    plan.position_identifier=position_identifier;
    plan.symbol=symbol;
@@ -4568,7 +4597,11 @@ bool V28_LoadPositionPlan(const ulong magic_number,
       plan.initial_sl<=0.0 || plan.initial_volume<=0.0 ||
       plan.initial_risk_distance<=0.0 ||
       (plan.direction!=1 && plan.direction!=-1))
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy position plan failed semantic validation";
       return false;
+   }
    if(!V29_SavePositionPlanSnapshot(plan))
    {
       g_v29_persistence_corrupt=true;
