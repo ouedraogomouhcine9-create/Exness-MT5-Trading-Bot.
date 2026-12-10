@@ -78,6 +78,8 @@ string V28_SetupKey(const string symbol,const string field)
 
 bool g_v29_persistence_corrupt=false;
 string g_v29_persistence_reason="";
+bool g_v29_reconciliation_resolved=false;
+bool g_v29_unresolved_intent=false;
 
 uint V29_TextChecksum(const string value)
 {
@@ -328,6 +330,11 @@ bool V28_SetGlobalEntryBlock(const string reason)
          return false;
    }
    GlobalVariableFlush();
+   const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
+   const string reason_body=StringFormat("%I64d|%s",
+      (long)TimeCurrent(),reason);
+   if(!V29_WriteAtomicRecord(reason_file,reason_body))
+      Print("V29 WARNING: global block reason could not be saved to durable diagnostics.");
    Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
    return true;
 }
@@ -338,6 +345,34 @@ bool V28_IsGlobalEntryBlocked()
       !GlobalVariableCheck(g_v28_entry_block_key))
       return true; // Missing gate state is not safe.
    return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
+}
+
+bool V28_ClearGlobalEntryBlockAfterReconciliation()
+{
+   if(g_v29_persistence_corrupt || !g_v29_reconciliation_resolved ||
+      g_v29_unresolved_intent || g_v28_entry_block_key=="")
+      return false;
+   const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
+   string body;
+   if(V29_ReadAtomicRecord(reason_file,body)!=1)
+      return false;
+   const int separator=StringFind(body,"|");
+   if(separator<0) return false;
+   const string reason=StringSubstr(body,separator+1);
+   if(StringFind(reason,"Execution or account state uncertain")<0 &&
+      StringFind(reason,"unresolved IN_PROGRESS")<0 &&
+      StringFind(reason,"Another instance has an unresolved")<0)
+      return false;
+   if(!GlobalVariableCheck(g_v28_entry_block_key) ||
+      GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+      return false;
+   GlobalVariableFlush();
+   g_block_new_entries=false;
+   V29_WriteAtomicRecord(reason_file,
+      StringFormat("%I64d|CLEARED_AFTER_SERVER_RECONCILIATION",
+                   (long)TimeCurrent()));
+   Print("V29: previous execution-uncertainty block cleared after successful server reconciliation.");
+   return true;
 }
 
 // Atomic lease acquisition. The 120-second lease tolerates slow VPS checks;
@@ -5434,12 +5469,7 @@ bool V28_RestoreM30Setup(const int direction)
    g_entry_count=p.entry_count;
    g_pending_entry_signal_time=p.pending_entry_signal_time;
    if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
-   {
-      // The previous terminal session may have stopped during OrderSend.
-      // Without definitive server reconciliation, fail closed after restart.
-      V28_BlockNewEntries("Execution or account state uncertain");
-      Print("V29 CRITICAL: restored IN_PROGRESS execution marker. New entries blocked pending manual account-history reconciliation.");
-   }
+      Print("V29 restored IN_PROGRESS marker; checking its durable execution intent against server history.");
 
    if(p.state==V28_STATE_POST_WICK) g_m30.phase=V28_M30_POST_WICK;
    else if(p.state==V28_STATE_WAITING_RETEST)
@@ -5457,6 +5487,143 @@ bool V28_RestoreM30Setup(const int direction)
                g_m30.setup_id,(int)g_m30.phase,g_setup_entry_status);
    V28_StoreActiveDirection();
    return true;
+}
+
+bool V29_ReconcilePendingIntent(const int direction)
+{
+   V28_ActivateDirection(direction);
+   if(g_setup_entry_status!=V28_ENTRY_IN_PROGRESS)
+      return true;
+
+   const datetime pending_time=g_pending_entry_signal_time;
+   if(pending_time<=0 || g_m30.setup_id==0)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: pending signal identity is missing");
+      return false;
+   }
+
+   V29_ExecutionIntent intent;
+   const int intent_status=V29_LoadExecutionIntent(
+      InpSymbol,g_m30.setup_id,pending_time,intent);
+   if(intent_status!=1)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: durable intent is missing or corrupt");
+      return false;
+   }
+
+   if(intent.order_ticket==0)
+   {
+      if(!V29_FindOrderForIntent(intent) ||
+         !V29_SaveExecutionIntent(intent))
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: no unique server order can be linked to the intent");
+         return false;
+      }
+   }
+
+   V28_ExecutionSnapshot snapshot;
+   if(!V28_ReconcileOrder(intent.order_ticket,intent.deal_ticket,
+                          InpSymbol,EA_MAGIC_NUMBER,snapshot) ||
+      !snapshot.reliable)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: server reconciliation is incomplete");
+      return false;
+   }
+
+   if(snapshot.state==V28_EXEC_FILLED ||
+      snapshot.state==V28_EXEC_PARTIAL)
+   {
+      if(snapshot.position_found)
+      {
+         V28_PositionPlan plan;
+         plan.position_identifier=snapshot.position_identifier;
+         plan.symbol=InpSymbol;
+         plan.direction=intent.direction;
+         plan.initial_entry=snapshot.average_fill_price;
+         plan.initial_sl=intent.stop_loss;
+         plan.initial_tp=intent.take_profit;
+         plan.initial_volume=snapshot.filled_volume;
+         plan.initial_risk_distance=MathAbs(
+            plan.initial_entry-plan.initial_sl);
+         plan.tp_mode=intent.tp_mode;
+         plan.be_trigger_r=intent.be_trigger_r;
+         plan.trailing_enabled=intent.trailing_enabled;
+         plan.trailing_atr_multiple=intent.trailing_atr_multiple;
+         plan.revision=(long)TimeLocal();
+         if(plan.position_identifier==0 ||
+            plan.initial_entry<=0.0 || plan.initial_sl<=0.0 ||
+            plan.initial_risk_distance<=0.0 ||
+            !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
+         {
+            g_v29_unresolved_intent=true;
+            V28_BlockNewEntries("Execution or account state uncertain: filled position plan could not be restored");
+            return false;
+         }
+      }
+
+      intent.state=V29_INTENT_FILLED;
+      if(!V29_SaveExecutionIntent(intent))
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: filled intent status could not be persisted");
+         return false;
+      }
+
+      g_last_entry_signal_time=pending_time;
+      g_entry_count++;
+      g_pending_entry_signal_time=0;
+      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+      V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                         g_m30.direction,g_m30.bos_confirmation_time);
+      if(!V28_SaveCurrentM30Setup())
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: reconciled fill could not be committed to setup snapshot");
+         return false;
+      }
+      g_v29_reconciliation_resolved=true;
+      V28_StoreActiveDirection();
+      PrintFormat("V29 recovered filled execution after restart | setup=%I64u | order=%I64u | signal=%s",
+         g_m30.setup_id,intent.order_ticket,
+         TimeToString(pending_time,TIME_DATE|TIME_MINUTES));
+      return true;
+   }
+
+   if(snapshot.state==V28_EXEC_REJECTED ||
+      snapshot.state==V28_EXEC_CANCELLED)
+   {
+      intent.state=V29_INTENT_REJECTED;
+      if(!V29_SaveExecutionIntent(intent))
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: rejected intent status could not be persisted");
+         return false;
+      }
+      g_last_entry_signal_time=pending_time;
+      g_pending_entry_signal_time=0;
+      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+      V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                         g_m30.direction,g_m30.bos_confirmation_time);
+      if(!V28_SaveCurrentM30Setup())
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: rejected signal could not be committed");
+         return false;
+      }
+      g_v29_reconciliation_resolved=true;
+      V28_StoreActiveDirection();
+      PrintFormat("V29 recovered definitive non-fill after restart | setup=%I64u | order=%I64u | signal consumed",
+         g_m30.setup_id,intent.order_ticket);
+      return true;
+   }
+
+   g_v29_unresolved_intent=true;
+   V28_BlockNewEntries("Execution or account state uncertain: server order is still pending or ambiguous");
+   return false;
 }
 
 string V29_BarCursorKey(const string symbol,
@@ -6631,6 +6798,10 @@ int OnInit()
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
+   V29_ReconcilePendingIntent(V28_SETUP_BUY);
+   V29_ReconcilePendingIntent(V28_SETUP_SELL);
+   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent)
+      V28_ClearGlobalEntryBlockAfterReconciliation();
    V28_ActivateDirection(V28_SETUP_BUY);
 
    g_last_h1_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_H1,0);
