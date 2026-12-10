@@ -4662,8 +4662,15 @@ bool V29_SavePositionPlanSnapshot(const V28_PositionPlan &plan)
       plan.initial_volume,plan.initial_risk_distance,plan.tp_mode,
       plan.be_trigger_r,(plan.trailing_enabled ? 1 : 0),
       plan.trailing_atr_multiple);
-   return V29_WriteAtomicRecord(
+   const string lock_base=V28_SetupKey(plan.symbol,
+      StringFormat("PLAN.%I64u",plan.position_identifier));
+   double lease_value=0.0;
+   if(!V28_AcquireSetupWriteLock(lock_base,lease_value))
+      return false;
+   const bool saved=V29_WriteAtomicRecord(
       V29_PositionPlanFileName(plan.symbol,plan.position_identifier),body);
+   V28_ReleaseSetupWriteLock(lock_base,lease_value);
+   return saved;
 }
 
 // Returns 1 for a valid plan, 0 when absent, and -1 when corrupt.
