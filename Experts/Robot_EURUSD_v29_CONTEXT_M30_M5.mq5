@@ -218,7 +218,8 @@ string V29_EventCsvFileName(const string symbol)
       login,V28_SymbolHash(server),V28_SymbolHash(symbol),EA_MAGIC_NUMBER);
 }
 
-bool V29_LogTradingEvent(const string symbol,
+bool V29_AppendEventCsv(const string file_name,
+                         const string symbol,
                          const ulong setup_id,
                          const int direction,
                          const ENUM_TIMEFRAMES timeframe,
@@ -227,21 +228,6 @@ bool V29_LogTradingEvent(const string symbol,
                          const string reason,
                          const string diagnostics)
 {
-   if(symbol=="" || step=="" || status=="" || reason=="")
-      return false;
-   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s",
-      setup_id,direction,(int)timeframe,step,reason);
-   const uint dedup_hash=V29_TextChecksum(dedup_key);
-   const string dedup_variable=StringFormat("V29.L.%u.%u.%u.%u.%u",
-      V28_SymbolHash(StringFormat("%I64d",AccountInfoInteger(ACCOUNT_LOGIN))),
-      V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
-      V28_SymbolHash(symbol),
-      V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)),dedup_hash);
-   if(GlobalVariableCheck(dedup_variable))
-      return true;
-
-   const string file_name=V29_EventCsvFileName(symbol);
-   if(file_name=="") return false;
    ResetLastError();
    const int handle=FileOpen(file_name,
       FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI|
@@ -289,13 +275,53 @@ bool V29_LogTradingEvent(const string symbol,
          if(verified_size<=previous_size) write_ok=false;
       }
    }
-
    if(!write_ok)
-   {
       PrintFormat("V29 JOURNAL WARNING | CSV write/flush failed | file=%s | error=%d",
                   file_name,GetLastError());
+   return write_ok;
+}
+
+bool V29_LogTradingEvent(const string symbol,
+                         const ulong setup_id,
+                         const int direction,
+                         const ENUM_TIMEFRAMES timeframe,
+                         const string step,
+                         const string status,
+                         const string reason,
+                         const string diagnostics)
+{
+   if(symbol=="" || step=="" || status=="" || reason=="")
       return false;
-   }
+   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s",
+      setup_id,direction,(int)timeframe,step,reason);
+   const uint dedup_hash=V29_TextChecksum(dedup_key);
+   const string account_hash=StringFormat("%u",
+      V28_SymbolHash(StringFormat("%I64d",AccountInfoInteger(ACCOUNT_LOGIN))));
+   const string server_hash=StringFormat("%u",
+      V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)));
+   const string symbol_hash=StringFormat("%u",V28_SymbolHash(symbol));
+   const string magic_hash=StringFormat("%u",
+      V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)));
+   const string dedup_variable=StringFormat("V29.L.%s.%s.%s.%s.%u",
+      account_hash,server_hash,symbol_hash,magic_hash,dedup_hash);
+   if(GlobalVariableCheck(dedup_variable))
+      return true;
+
+   const string file_name=V29_EventCsvFileName(symbol);
+   const string lock_key=StringFormat("V29.JL.%s.%s.%s.%s",
+      account_hash,server_hash,symbol_hash,magic_hash);
+   if(file_name=="" || !GlobalVariableTemp(lock_key))
+      return false;
+   const double now=(double)TimeLocal();
+   const double lease=now+5.0;
+   const double expected=GlobalVariableGet(lock_key);
+   if(expected>now || !GlobalVariableSetOnCondition(lock_key,lease,expected))
+      return false;
+
+   const bool written=V29_AppendEventCsv(file_name,symbol,setup_id,
+      direction,timeframe,step,status,reason,diagnostics);
+   GlobalVariableSetOnCondition(lock_key,0.0,lease);
+   if(!written) return false;
 
    if(GlobalVariableSet(dedup_variable,(double)MathMax(1,(int)TimeLocal()))>0)
       GlobalVariableFlush();
