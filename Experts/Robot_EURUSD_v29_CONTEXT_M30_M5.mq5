@@ -3319,12 +3319,31 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    const double current_tp=PositionGetDouble(POSITION_TP);
    double observed_sl=0.0;
 
+   const double intended_tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
+   const double intended_point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   const double sl_tolerance=MathMax(
+      (intended_tick_size>0.0 ? intended_tick_size : 0.0),
+      (intended_point>0.0 ? intended_point : 0.0));
+   const double live_entry_before_repair=PositionGetDouble(POSITION_PRICE_OPEN);
+
    if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
                                   observed_sl))
    {
-      outcome.protection_confirmed=true;
-      outcome.reason="Server-side SL verified on live position";
-      return true;
+      const bool observed_sl_is_not_looser=
+         (position_type==POSITION_TYPE_BUY ?
+            observed_sl>=intended_sl-sl_tolerance :
+            observed_sl<=intended_sl+sl_tolerance);
+      const bool observed_sl_correct_side=
+         (position_type==POSITION_TYPE_BUY ?
+            observed_sl<live_entry_before_repair :
+            observed_sl>live_entry_before_repair);
+      if(observed_sl_is_not_looser && observed_sl_correct_side)
+      {
+         outcome.protection_confirmed=true;
+         outcome.reason="Server-side SL verified; intended structural level met or improved";
+         return true;
+      }
+      outcome.reason="Server-side SL is less protective than intended; attempting repair";
    }
 
    const ENUM_ORDER_TYPE side=(position_type==POSITION_TYPE_BUY ?
@@ -3356,9 +3375,22 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
          if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
                                         observed_sl))
          {
-            outcome.protection_confirmed=true;
-            outcome.reason="Missing SL repaired and verified on server";
-            return true;
+            if(PositionSelectByTicket(position_ticket))
+            {
+               const double repaired_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+               const bool repaired_sl_is_safe=
+                  (position_type==POSITION_TYPE_BUY ?
+                     (observed_sl>=intended_sl-sl_tolerance &&
+                      observed_sl<repaired_entry) :
+                     (observed_sl<=intended_sl+sl_tolerance &&
+                      observed_sl>repaired_entry));
+               if(repaired_sl_is_safe)
+               {
+                  outcome.protection_confirmed=true;
+                  outcome.reason="Structural SL repaired or verified at intended level";
+                  return true;
+               }
+            }
          }
       }
       outcome.reason=StringFormat(
@@ -3692,18 +3724,19 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
    const double live_volume=PositionGetDouble(POSITION_VOLUME);
    const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+   const double live_sl=PositionGetDouble(POSITION_SL);
    double live_pnl_at_sl=0.0;
-   if(live_volume<=0.0 || live_entry<=0.0 ||
+   if(live_volume<=0.0 || live_entry<=0.0 || live_sl<=0.0 ||
       !OrderCalcProfit(live_order_type,symbol,live_volume,
-                       live_entry,stop_loss,live_pnl_at_sl))
+                       live_entry,live_sl,live_pnl_at_sl))
    {
-      outcome.reason="Actual fill risk could not be calculated; entries blocked";
+      outcome.reason="Actual fill risk using the server SL could not be calculated; entries blocked";
       outcome.block_new_entries=true;
       return false;
    }
    const bool live_sl_wrong_side=
-      (live_type==POSITION_TYPE_BUY && stop_loss>=live_entry) ||
-      (live_type==POSITION_TYPE_SELL && stop_loss<=live_entry);
+      (live_type==POSITION_TYPE_BUY && live_sl>=live_entry) ||
+      (live_type==POSITION_TYPE_SELL && live_sl<=live_entry);
    const double actual_risk=MathMax(0.0,-live_pnl_at_sl);
    if(live_sl_wrong_side || actual_risk>max_risk_money+0.01)
    {
@@ -4400,7 +4433,7 @@ enum V29_M5TriggerExpiryMode
 input string InpSymbol="EURUSD";
 input bool   InpEnableNewEntries=false;
 input double InpRiskPercent=0.50;
-input double InpAggregateRiskCapPercent=1.00;
+input double InpAggregateRiskCapPercent=1.50;
 input int    InpMaxOpenPositions=1;
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=10.0;
@@ -5475,6 +5508,52 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       if(success && execution.position_ticket>0 &&
          PositionSelectByTicket(execution.position_ticket))
       {
+         double post_fill_aggregate_risk=0.0;
+         int post_fill_position_count=0;
+         const double post_fill_equity=AccountInfoDouble(ACCOUNT_EQUITY);
+         const double aggregate_cap_money=
+            post_fill_equity*InpAggregateRiskCapPercent/100.0;
+         const double aggregate_tolerance=
+            MathMax(0.01,aggregate_cap_money*0.001);
+         const bool post_fill_inventory_ok=
+            post_fill_equity>0.0 &&
+            V28_BuildOwnedInventory(post_fill_aggregate_risk,
+                                    post_fill_position_count);
+         const bool post_fill_aggregate_ok=
+            post_fill_inventory_ok &&
+            post_fill_aggregate_risk<=aggregate_cap_money+aggregate_tolerance;
+
+         if(!post_fill_aggregate_ok)
+         {
+            string close_reason;
+            const bool closed=V28_ForceClosePosition(
+               execution.position_ticket,InpSymbol,EA_MAGIC_NUMBER,
+               InpMaxDeviationPoints,close_reason);
+            bool residual_inventory_ok=false;
+            double residual_risk=0.0;
+            int residual_count=0;
+            if(closed)
+               residual_inventory_ok=V28_BuildOwnedInventory(
+                  residual_risk,residual_count);
+
+            g_setup_entry_status=V28_ENTRY_REJECTED;
+            if(!V28_SaveCurrentM30Setup())
+               V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
+            if(!closed || !residual_inventory_ok ||
+               residual_risk>aggregate_cap_money+aggregate_tolerance)
+               V28_BlockNewEntries("Post-fill aggregate risk or emergency close remains uncertain");
+
+            success=false;
+            PrintFormat(
+               "V29 POST-FILL AGGREGATE RISK CHECK FAILED | inventory_ok=%s | risk=%.2f | cap=%.2f | close_confirmed=%s | residual_ok=%s | residual_risk=%.2f | reason=%s",
+               (post_fill_inventory_ok ? "true" : "false"),
+               post_fill_aggregate_risk,aggregate_cap_money,
+               (closed ? "true" : "false"),
+               (residual_inventory_ok ? "true" : "false"),
+               residual_risk,close_reason);
+         }
+         else
+         {
          V28_PositionPlan plan;
          plan.position_identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
          plan.symbol=PositionGetString(POSITION_SYMBOL);
@@ -5504,6 +5583,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             Print("V29 CRITICAL: executed position found, but final setup status could not be persisted. New entries blocked.");
          }
          Print("V29 execution: "+execution.reason);
+         }
       }
       else
       {
@@ -5652,6 +5732,7 @@ int OnInit()
    if(InpSymbol=="" ||
       InpRiskPercent<=0.0 ||
       InpAggregateRiskCapPercent<=0.0 ||
+      InpAggregateRiskCapPercent>2.0 ||
       InpMaxOpenPositions<1 ||
       InpMaxSpreadNormalPoints<=0.0 ||
       InpMaxSpreadNewsPoints<InpMaxSpreadNormalPoints ||
