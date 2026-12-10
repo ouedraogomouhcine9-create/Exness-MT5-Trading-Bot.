@@ -232,8 +232,11 @@ bool V29_LogTradingEvent(const string symbol,
    const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s",
       setup_id,direction,(int)timeframe,step,reason);
    const uint dedup_hash=V29_TextChecksum(dedup_key);
-   const string dedup_variable=StringFormat("V29.LOG.%I64d.%I64u.%u",
-      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER,dedup_hash);
+   const string dedup_variable=StringFormat("V29.L.%u.%u.%u.%u.%u",
+      V28_SymbolHash(StringFormat("%I64d",AccountInfoInteger(ACCOUNT_LOGIN))),
+      V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
+      V28_SymbolHash(symbol),
+      V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)),dedup_hash);
    if(GlobalVariableCheck(dedup_variable))
       return true;
 
@@ -251,7 +254,8 @@ bool V29_LogTradingEvent(const string symbol,
    }
 
    bool write_ok=true;
-   if(FileSize(handle)==0)
+   const ulong previous_size=FileSize(handle);
+   if(previous_size==0)
    {
       const uint header_bytes=FileWrite(handle,
          "server_time","symbol","setup_id","direction","timeframe",
@@ -271,6 +275,20 @@ bool V29_LogTradingEvent(const string symbol,
    }
    FileFlush(handle);
    FileClose(handle);
+
+   if(write_ok)
+   {
+      const int verify_handle=FileOpen(file_name,
+         FILE_READ|FILE_BIN|FILE_SHARE_READ|FILE_SHARE_WRITE);
+      if(verify_handle==INVALID_HANDLE)
+         write_ok=false;
+      else
+      {
+         const ulong verified_size=FileSize(verify_handle);
+         FileClose(verify_handle);
+         if(verified_size<=previous_size) write_ok=false;
+      }
+   }
 
    if(!write_ok)
    {
@@ -6183,6 +6201,10 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
                PERIOD_M30,"M30_SETUP","EXPIRED",g_m30.reason,
                "post-wick confirmation window elapsed");
          }
+         else if(g_m30.reason!="")
+            V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+               PERIOD_M30,"M30_SETUP","WAIT",g_m30.reason,
+               StringFormat("closed_bar=%s",TimeToString(bar.time,TIME_DATE|TIME_MINUTES)));
       }
       return true;
    }
@@ -6242,6 +6264,9 @@ void V28_CheckIntrabarRetest()
          g_m30.phase=V28_M30_EXPIRED;
          g_m30.reason="No tick-level retest before expiry";
          V28_SaveCurrentM30Setup();
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_RETEST","EXPIRED",g_m30.reason,
+            "no intrabar first contact before setup expiry");
       }
       return;
    }
@@ -6284,6 +6309,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
          !=ACCOUNT_TRADE_MODE_DEMO)
    {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"FINAL_VALIDATION","BLOCKED",
+         "Entries are permitted on demo accounts only",
+         "no order request was sent");
       Print("V29 SAFETY: entries are permitted on demo accounts only.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
@@ -6303,6 +6332,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"FINAL_VALIDATION","REJECTED",
+         "BOS/M5 signal timing is not reliable",
+         StringFormat("now=%s | signal=%s",TimeToString(now,TIME_DATE|TIME_MINUTES),
+            TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES)));
       Print("V29 entry rejected: BOS/M5 signal timing is not reliable.");
       return false;
    }
@@ -6390,6 +6424,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                            InpStructureLookback,InpFVGMinimumGapATR,
                            14,fvg))
    {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"OPTIONAL_FVG","REJECTED",
+         "Optional FVG filter did not pass",
+         "the optional filter rejected this M5 signal");
       Print("V29 entry rejected: optional FVG filter did not pass.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
@@ -6424,6 +6462,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       !V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
                                risk_entry,structural_target))
    {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"FINAL_VALIDATION","REJECTED",
+         "No confirmed M30 structural target beyond entry",
+         "structural TP mode selected; no order request was sent");
       Print("V29 entry rejected: no confirmed M30 structural target beyond entry.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
@@ -6434,6 +6476,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(!V28_ComputeTakeProfit(InpSymbol,g_m30.direction,risk_entry,stop_loss,
                              InpTakeProfitMode,structural_target,1.0,take_profit))
    {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"FINAL_VALIDATION","REJECTED",
+         "Take-profit calculation failed","no order request was sent");
       Print("V29 entry rejected: take-profit calculation failed.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V28_SaveCurrentM30Setup();
@@ -6608,7 +6653,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          reason="Final structural target or take-profit calculation failed";
          g_setup_entry_status=V28_ENTRY_REJECTED;
          V28_SaveCurrentM30Setup();
-         Print("V29 final permanent signal check failed: "+reason);
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"FINAL_VALIDATION","REJECTED",reason,
+         "final locked validation failed before OrderSend");
+      Print("V29 final permanent signal check failed: "+reason);
       }
       else if(!V28_RenewEntryLock(120))
       {
