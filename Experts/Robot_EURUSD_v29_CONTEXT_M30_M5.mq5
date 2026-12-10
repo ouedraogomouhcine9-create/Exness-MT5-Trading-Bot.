@@ -48,6 +48,7 @@ struct V28_PersistedSetup
    int entry_status;
    datetime last_entry_signal_time;
    int entry_count;
+   datetime pending_entry_signal_time;
    long revision;
 };
 
@@ -220,7 +221,8 @@ bool V29_SaveSetupSnapshot(const V28_PersistedSetup &setup)
       setup.bos_level,setup.protected_level,setup.wick_extreme,
       setup.retest_zone_low,setup.retest_zone_high,
       setup.state,setup.retest_confirmation_mode,setup.entry_status,
-      (long)setup.last_entry_signal_time,setup.entry_count);
+      (long)setup.last_entry_signal_time,setup.entry_count,
+      (long)setup.pending_entry_signal_time);
    return V29_WriteAtomicRecord(V29_SetupStateFile(
       setup.symbol,setup.direction),body);
 }
@@ -234,7 +236,7 @@ int V29_LoadSetupSnapshot(const string symbol,const int direction,
       V29_SetupStateFile(symbol,direction),body);
    if(status!=1) return status;
    string fields[];
-   if(StringSplit(body,'|',fields)!=19 || fields[0]!=symbol)
+   if(StringSplit(body,'|',fields)!=20 || fields[0]!=symbol)
    {
       g_v29_persistence_corrupt=true;
       g_v29_persistence_reason="M30 setup snapshot fields are incomplete or mismatched";
@@ -259,6 +261,7 @@ int V29_LoadSetupSnapshot(const string symbol,const int direction,
    setup.entry_status=(int)StringToInteger(fields[16]);
    setup.last_entry_signal_time=(datetime)StringToInteger(fields[17]);
    setup.entry_count=(int)StringToInteger(fields[18]);
+   setup.pending_entry_signal_time=(datetime)StringToInteger(fields[19]);
    setup.revision=(long)TimeLocal();
    if(setup.setup_id==0 || setup.direction!=direction ||
       setup.created_at<=0 || setup.timer_start_time<=0 ||
@@ -458,7 +461,8 @@ bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED ||
-      setup.last_entry_signal_time<0 || setup.entry_count<0)
+      setup.last_entry_signal_time<0 || setup.entry_count<0 ||
+      setup.pending_entry_signal_time<0)
       return false;
 
    const string base=V28_SetupKey(setup.symbol,(setup.direction==V28_SETUP_BUY ? "B" : "L"));
@@ -490,6 +494,12 @@ bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
    if(GlobalVariableSet(base+".entry",(double)setup.entry_status)==0) return false;
    if(GlobalVariableSet(base+".lastsignal",(double)setup.last_entry_signal_time)==0) return false;
    if(GlobalVariableSet(base+".entrycount",(double)setup.entry_count)==0) return false;
+   if(GlobalVariableSet(base+".pending",(double)setup.pending_entry_signal_time)==0) return false;
+   if(!V29_SaveSetupSnapshot(setup))
+   {
+      Print("V29 CRITICAL: atomic M30 setup snapshot write failed.");
+      return false;
+   }
 
    // Commit marker is made valid only after every field was written.
    if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
@@ -570,6 +580,10 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
 {
    if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL)) return false;
 
+   const int snapshot_status=V29_LoadSetupSnapshot(symbol,direction,setup);
+   if(snapshot_status==1) return true;
+   if(snapshot_status<0) return false;
+
    const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
    const string keys[17]=
    {
@@ -609,11 +623,13 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    {
       setup.last_entry_signal_time=(datetime)GlobalVariableGet(base+".lastsignal");
       setup.entry_count=(int)GlobalVariableGet(base+".entrycount");
+      setup.pending_entry_signal_time=(datetime)(GlobalVariableCheck(base+".pending") ? GlobalVariableGet(base+".pending") : 0.0);
    }
    else
    {
       setup.last_entry_signal_time=0;
       setup.entry_count=(setup.entry_status==V28_ENTRY_EXECUTED ? 1 : 0);
+      setup.pending_entry_signal_time=0;
    }
    const double revision_after=GlobalVariableGet(base+".rev");
    setup.revision=(long)revision_after;
@@ -635,9 +651,16 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED ||
-      setup.last_entry_signal_time<0 || setup.entry_count<0)
+      setup.last_entry_signal_time<0 || setup.entry_count<0 ||
+      setup.pending_entry_signal_time<0)
       return false;
 
+   if(!V29_SaveSetupSnapshot(setup))
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 setup could not be migrated to atomic storage";
+      return false;
+   }
    return true;
 }
 
@@ -4732,8 +4755,10 @@ int g_entry_status_by_direction[2]={V28_ENTRY_UNPROCESSED,V28_ENTRY_UNPROCESSED}
 datetime g_restored_activation_by_direction[2]={0,0};
 datetime g_last_entry_signal_time_by_direction[2]={0,0};
 int g_entry_count_by_direction[2]={0,0};
+datetime g_pending_entry_signal_time_by_direction[2]={0,0};
 datetime g_last_entry_signal_time=0;
 int g_entry_count=0;
+datetime g_pending_entry_signal_time=0;
 int g_active_setup_direction=0;
 V28_MarketBias g_h4_bias=V28_BIAS_NEUTRAL;
 
@@ -4764,6 +4789,7 @@ void V28_ActivateDirection(const int direction)
    g_restored_activation_time=g_restored_activation_by_direction[index];
    g_last_entry_signal_time=g_last_entry_signal_time_by_direction[index];
    g_entry_count=g_entry_count_by_direction[index];
+   g_pending_entry_signal_time=g_pending_entry_signal_time_by_direction[index];
    g_active_setup_direction=direction;
 }
 
@@ -4779,6 +4805,7 @@ void V28_StoreActiveDirection()
    g_restored_activation_by_direction[index]=g_restored_activation_time;
    g_last_entry_signal_time_by_direction[index]=g_last_entry_signal_time;
    g_entry_count_by_direction[index]=g_entry_count;
+   g_pending_entry_signal_time_by_direction[index]=g_pending_entry_signal_time;
 }
 
 void V28_BlockNewEntries(const string reason)
@@ -4921,6 +4948,7 @@ bool V28_SaveCurrentM30Setup()
    p.entry_status=g_setup_entry_status;
    p.last_entry_signal_time=g_last_entry_signal_time;
    p.entry_count=g_entry_count;
+   p.pending_entry_signal_time=g_pending_entry_signal_time;
 
    if(g_m30.phase==V28_M30_POST_WICK) p.state=V28_STATE_POST_WICK;
    else if(g_m30.phase==V28_M30_WAIT_RETEST) p.state=V28_STATE_WAITING_RETEST;
@@ -5005,6 +5033,7 @@ bool V28_RestoreM30Setup(const int direction)
    g_setup_entry_status=p.entry_status;
    g_last_entry_signal_time=p.last_entry_signal_time;
    g_entry_count=p.entry_count;
+   g_pending_entry_signal_time=p.pending_entry_signal_time;
    if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
    {
       // The previous terminal session may have stopped during OrderSend.
@@ -5242,6 +5271,7 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
          g_last_entry_signal_time=0;
          g_entry_count=0;
+         g_pending_entry_signal_time=0;
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
                             g_m30.direction,g_m30.bos_confirmation_time);
          V28_SaveCurrentM30Setup();
@@ -6107,6 +6137,7 @@ int OnInit()
       g_restored_activation_by_direction[side]=0;
       g_last_entry_signal_time_by_direction[side]=0;
       g_entry_count_by_direction[side]=0;
+      g_pending_entry_signal_time_by_direction[side]=0;
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
