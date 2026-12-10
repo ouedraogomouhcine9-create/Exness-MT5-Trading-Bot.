@@ -4506,7 +4506,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
 
    if(execution.state==V28_EXEC_PARTIAL &&
       execution.server_order_state==ORDER_STATE_PARTIAL &&
-      execution.remaining_volume>volume_step*0.5)
+      execution.remaining_volume>MathMax(SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP),0.00000001)*0.5)
    {
       intent.state=V29_INTENT_UNCERTAIN;
       V29_SaveExecutionIntent(intent);
