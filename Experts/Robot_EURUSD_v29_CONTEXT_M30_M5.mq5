@@ -75,6 +75,206 @@ string V28_SetupKey(const string symbol,const string field)
       AccountInfoInteger(ACCOUNT_LOGIN),V28_SymbolHash(symbol),field);
 }
 
+bool g_v29_persistence_corrupt=false;
+string g_v29_persistence_reason="";
+
+uint V29_TextChecksum(const string value)
+{
+   uint hash=2166136261;
+   for(int i=0;i<StringLen(value);i++)
+   {
+      hash^=(uint)StringGetCharacter(value,i);
+      hash*=16777619;
+   }
+   return hash;
+}
+
+string V29_StateFileName(const string kind,
+                         const string symbol,
+                         const string suffix)
+{
+   const long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   const string server=AccountInfoString(ACCOUNT_SERVER);
+   if(login<=0 || server=="" || symbol=="" || kind=="")
+      return "";
+   return StringFormat("V29_%I64d_%u_%u_%I64u_%s_%s.dat",
+      login,V28_SymbolHash(server),V28_SymbolHash(symbol),
+      EA_MAGIC_NUMBER,kind,suffix);
+}
+
+// Returns 1 for a valid record, 0 when absent, and -1 when corrupt.
+int V29_ReadAtomicRecord(const string file_name,string &body)
+{
+   body="";
+   if(file_name=="") return -1;
+   ResetLastError();
+   const int handle=FileOpen(file_name,
+      FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   if(handle==INVALID_HANDLE)
+   {
+      if(FileIsExist(file_name))
+      {
+         g_v29_persistence_corrupt=true;
+         g_v29_persistence_reason="Persistent state file exists but cannot be opened: "+file_name;
+         return -1;
+      }
+      return 0;
+   }
+
+   const ulong size=FileSize(handle);
+   if(size<10 || size>16384)
+   {
+      FileClose(handle);
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Persistent state file has an invalid size: "+file_name;
+      return -1;
+   }
+   const string record=FileReadString(handle,(int)size);
+   FileClose(handle);
+
+   const int p1=StringFind(record,"|");
+   const int p2=(p1>=0 ? StringFind(record,"|",p1+1) : -1);
+   const int p3=(p2>=0 ? StringFind(record,"|",p2+1) : -1);
+   if(p1<0 || p2<0 || p3<0 ||
+      StringSubstr(record,0,p1)!="V29S" ||
+      StringSubstr(record,p1+1,p2-p1-1)!="1")
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Persistent state header/version is invalid: "+file_name;
+      return -1;
+   }
+
+   const uint expected=(uint)StringToInteger(
+      StringSubstr(record,p2+1,p3-p2-1));
+   body=StringSubstr(record,p3+1);
+   if(body=="" || V29_TextChecksum(body)!=expected)
+   {
+      body="";
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Persistent state checksum failed: "+file_name;
+      return -1;
+   }
+   return 1;
+}
+
+bool V29_WriteAtomicRecord(const string file_name,const string body)
+{
+   if(file_name=="" || body=="") return false;
+   const string temporary=file_name+".tmp";
+   const string record=StringFormat("V29S|1|%u|%s",
+                                    V29_TextChecksum(body),body);
+   FileDelete(temporary);
+   ResetLastError();
+   const int handle=FileOpen(temporary,
+      FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
+   if(handle==INVALID_HANDLE)
+   {
+      PrintFormat("V29 persistence temp-file open failed | file=%s | error=%d",
+                  temporary,GetLastError());
+      return false;
+   }
+   const uint written=FileWriteString(handle,record);
+   FileFlush(handle);
+   FileClose(handle);
+   if(written!=(uint)StringLen(record))
+   {
+      FileDelete(temporary);
+      PrintFormat("V29 persistence write incomplete | file=%s | bytes=%u/%d",
+                  temporary,written,StringLen(record));
+      return false;
+   }
+   ResetLastError();
+   if(!FileMove(temporary,0,file_name,FILE_REWRITE))
+   {
+      const int error=GetLastError();
+      FileDelete(temporary);
+      PrintFormat("V29 persistence atomic replace failed | file=%s | error=%d",
+                  file_name,error);
+      return false;
+   }
+   return true;
+}
+
+string V29_SetupStateFile(const string symbol,const int direction)
+{
+   return V29_StateFileName("SETUP",symbol,
+      (direction==V28_SETUP_BUY ? "BUY" : "SELL"));
+}
+
+string V29_CursorStateFile(const string symbol,
+                           const ENUM_TIMEFRAMES timeframe,
+                           const int direction)
+{
+   return V29_StateFileName("CURSOR",symbol,
+      StringFormat("%d_%d",(int)timeframe,direction));
+}
+
+bool V29_SaveSetupSnapshot(const V28_PersistedSetup &setup)
+{
+   const string body=StringFormat(
+      "%s|%I64u|%d|%I64d|%I64d|%I64d|%I64d|%I64d|%I64d|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%d|%d|%I64d|%d",
+      setup.symbol,setup.setup_id,setup.direction,
+      (long)setup.created_at,(long)setup.timer_start_time,
+      (long)setup.first_retest_at,(long)setup.confirmation_time,
+      (long)setup.expires_at,(long)setup.wick_time,
+      setup.bos_level,setup.protected_level,setup.wick_extreme,
+      setup.retest_zone_low,setup.retest_zone_high,
+      setup.state,setup.retest_confirmation_mode,setup.entry_status,
+      (long)setup.last_entry_signal_time,setup.entry_count);
+   return V29_WriteAtomicRecord(V29_SetupStateFile(
+      setup.symbol,setup.direction),body);
+}
+
+// Returns 1 for a valid snapshot, 0 when absent, and -1 when corrupt.
+int V29_LoadSetupSnapshot(const string symbol,const int direction,
+                          V28_PersistedSetup &setup)
+{
+   string body;
+   const int status=V29_ReadAtomicRecord(
+      V29_SetupStateFile(symbol,direction),body);
+   if(status!=1) return status;
+   string fields[];
+   if(StringSplit(body,'|',fields)!=19 || fields[0]!=symbol)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="M30 setup snapshot fields are incomplete or mismatched";
+      return -1;
+   }
+   setup.symbol=fields[0];
+   setup.setup_id=(ulong)StringToInteger(fields[1]);
+   setup.direction=(int)StringToInteger(fields[2]);
+   setup.created_at=(datetime)StringToInteger(fields[3]);
+   setup.timer_start_time=(datetime)StringToInteger(fields[4]);
+   setup.first_retest_at=(datetime)StringToInteger(fields[5]);
+   setup.confirmation_time=(datetime)StringToInteger(fields[6]);
+   setup.expires_at=(datetime)StringToInteger(fields[7]);
+   setup.wick_time=(datetime)StringToInteger(fields[8]);
+   setup.bos_level=StringToDouble(fields[9]);
+   setup.protected_level=StringToDouble(fields[10]);
+   setup.wick_extreme=StringToDouble(fields[11]);
+   setup.retest_zone_low=StringToDouble(fields[12]);
+   setup.retest_zone_high=StringToDouble(fields[13]);
+   setup.state=(int)StringToInteger(fields[14]);
+   setup.retest_confirmation_mode=(int)StringToInteger(fields[15]);
+   setup.entry_status=(int)StringToInteger(fields[16]);
+   setup.last_entry_signal_time=(datetime)StringToInteger(fields[17]);
+   setup.entry_count=(int)StringToInteger(fields[18]);
+   setup.revision=(long)TimeLocal();
+   if(setup.setup_id==0 || setup.direction!=direction ||
+      setup.created_at<=0 || setup.timer_start_time<=0 ||
+      setup.expires_at<=setup.timer_start_time ||
+      setup.bos_level<=0.0 || setup.last_entry_signal_time<0 ||
+      setup.entry_count<0 ||
+      setup.entry_status<V28_ENTRY_UNPROCESSED ||
+      setup.entry_status>V28_ENTRY_EXPIRED)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="M30 setup snapshot failed semantic validation";
+      return -1;
+   }
+   return 1;
+}
+
 bool V28_InitEntryLock(const ulong magic_number)
 {
    const long login=AccountInfoInteger(ACCOUNT_LOGIN);
