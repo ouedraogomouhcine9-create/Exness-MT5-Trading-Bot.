@@ -504,17 +504,13 @@ bool V28_IsGlobalEntryBlocked()
 {
    if(g_v28_entry_block_key=="")
       return true;
-   if(GlobalVariableCheck(g_v28_entry_block_key) &&
-      GlobalVariableGet(g_v28_entry_block_key)>0.0)
-      return true;
-
    const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
       AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0)
       return true;
 
-   // The terminal global can expire after four weeks. Rehydrate the gate
-   // from its durable reason record whenever the cached flag is not active.
+   // The durable reason record is authoritative if the cached terminal flag
+   // is stale, expired, or left behind by an interrupted clear operation.
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    string body;
    const int record_status=V29_ReadAtomicRecord(reason_file,body);
@@ -530,13 +526,13 @@ bool V28_IsGlobalEntryBlocked()
       const string reason=StringSubstr(body,separator+1);
       if(reason=="CLEARED_AFTER_SERVER_RECONCILIATION")
       {
-         if(!GlobalVariableCheck(g_v28_entry_block_key))
-            GlobalVariableSet(g_v28_entry_block_key,0.0);
+         if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+            return true;
+         GlobalVariableFlush();
          return false;
       }
       GlobalVariableSet(g_v28_entry_block_key,1.0);
       GlobalVariableFlush();
-      Print("V29: durable global entry block restored from its reason record: "+reason);
       return true;
    }
    if(record_status<0)
@@ -547,7 +543,7 @@ bool V28_IsGlobalEntryBlocked()
       return true;
    }
    if(GlobalVariableCheck(g_v28_entry_block_key))
-      return false;
+      return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
    return true; // Missing gate state is not safe.
 }
 
@@ -570,13 +566,13 @@ bool V28_ClearGlobalEntryBlockAfterReconciliation()
       StringFind(reason,"unresolved IN_PROGRESS")<0 &&
       StringFind(reason,"Another instance has an unresolved")<0)
       return false;
-   if(!GlobalVariableCheck(g_v28_entry_block_key) ||
-      GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+   if(!V29_WriteAtomicRecord(reason_file,
+      StringFormat("%I64d|CLEARED_AFTER_SERVER_RECONCILIATION",
+                   (long)TimeCurrent())))
+      return false;
+   if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
       return false;
    GlobalVariableFlush();
-   V29_WriteAtomicRecord(reason_file,
-      StringFormat("%I64d|CLEARED_AFTER_SERVER_RECONCILIATION",
-                   (long)TimeCurrent()));
    Print("V29: previous execution-uncertainty block cleared after successful server reconciliation.");
    return true;
 }
