@@ -473,13 +473,7 @@ bool V28_SetGlobalEntryBlock(const string reason)
    if(!GlobalVariableCheck(g_v28_entry_block_key) &&
       GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
       return false;
-   if(GlobalVariableGet(g_v28_entry_block_key)<=0.0)
-   {
-      if(GlobalVariableSet(g_v28_entry_block_key,
-                           (double)MathMax(1,(int)TimeLocal()))==0)
-         return false;
-   }
-   GlobalVariableFlush();
+
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    const string reason_body=StringFormat("%I64d|%s",
       (long)TimeCurrent(),reason);
@@ -488,14 +482,23 @@ bool V28_SetGlobalEntryBlock(const string reason)
    if(!V29_WriteAtomicRecord(reason_file,reason_body))
    {
       GlobalVariableSet(reason_guard,1.0);
+      GlobalVariableSet(g_v28_entry_block_key,
+                        (double)MathMax(1,(int)TimeLocal()));
       GlobalVariableFlush();
       Print("V29 WARNING: global block reason could not be saved to durable diagnostics.");
+      Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
+      return true;
    }
-   else
+
+   GlobalVariableSet(reason_guard,0.0);
+   if(GlobalVariableSet(g_v28_entry_block_key,
+                        (double)MathMax(1,(int)TimeLocal()))==0)
    {
-      GlobalVariableSet(reason_guard,0.0);
       GlobalVariableFlush();
+      Print("V29 CRITICAL: durable block reason saved but terminal block flag could not be set.");
+      return false;
    }
+   GlobalVariableFlush();
    Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
    return true;
 }
