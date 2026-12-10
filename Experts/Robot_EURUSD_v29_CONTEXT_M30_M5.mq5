@@ -269,7 +269,11 @@ int V29_LoadSetupSnapshot(const string symbol,const int direction,
       setup.created_at<=0 || setup.timer_start_time<=0 ||
       setup.expires_at<=setup.timer_start_time ||
       setup.bos_level<=0.0 || setup.last_entry_signal_time<0 ||
-      setup.entry_count<0 ||
+      setup.entry_count<0 || setup.pending_entry_signal_time<0 ||
+      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
+      setup.retest_zone_low<=0.0 ||
+      setup.retest_zone_high<setup.retest_zone_low ||
+      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
       setup.entry_status>V28_ENTRY_EXPIRED)
    {
@@ -4692,7 +4696,9 @@ bool V29_ReconstructPositionPlanFromHistory(const ulong magic_number,
 
    if(!V29_SavePositionPlanSnapshot(plan))
       return false;
-   PrintFormat("V29 POSITION PLAN RECOVERED FROM SERVER HISTORY | position=%I64u | original SL retained | BE/trailing not restored",
+   g_v29_persistence_corrupt=true;
+   g_v29_persistence_reason="Position plan recovered from history, but BE/trailing settings are unavailable; server SL retained";
+   PrintFormat("V29 POSITION PLAN RECOVERED FROM SERVER HISTORY | position=%I64u | original SL retained | BE/trailing not restored | new entries blocked",
                position_identifier);
    return true;
 }
@@ -6161,7 +6167,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   // Point 18: a confirmed M5 close can be consumed only once per M30 setup.
+   // Point 18: each confirmed M5 close is consumed once; later independent
+   // M5 pivots may trigger additional entries on this same active M30 setup.
    if(g_last_entry_signal_time>0 &&
       g_m5.signal_time<=g_last_entry_signal_time)
    {
@@ -6517,7 +6524,16 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                residual_inventory_ok=V28_BuildOwnedInventory(
                   residual_risk,residual_count);
 
-            g_setup_entry_status=V28_ENTRY_REJECTED;
+            if(closed)
+            {
+               g_last_entry_signal_time=g_m5.signal_time;
+               g_pending_entry_signal_time=0;
+               g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+               V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                                  g_m30.direction,g_m30.bos_confirmation_time);
+            }
+            else
+               g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
             if(!V28_SaveCurrentM30Setup())
                V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
             if(!closed || !residual_inventory_ok ||
@@ -6870,6 +6886,9 @@ void OnTick()
 {
    if(_Symbol!=InpSymbol)
       return;
+
+   if(g_v29_persistence_corrupt && !g_block_new_entries)
+      V28_BlockNewEntries(g_v29_persistence_reason);
 
    // Retry H1 bars in chronological order. A cursor advances only after
    // the historical candle and its aligned ATR are available and analysed.
