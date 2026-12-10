@@ -198,6 +198,84 @@ bool V29_WriteAtomicRecord(const string file_name,const string body)
    return true;
 }
 
+string V29_EventCsvFileName(const string symbol)
+{
+   const long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   const string server=AccountInfoString(ACCOUNT_SERVER);
+   if(login<=0 || server=="" || symbol=="") return "";
+   return StringFormat("V29_EVENTS_%I64d_%u_%u_%I64u.csv",
+      login,V28_SymbolHash(server),V28_SymbolHash(symbol),EA_MAGIC_NUMBER);
+}
+
+bool V29_LogTradingEvent(const string symbol,
+                         const ulong setup_id,
+                         const int direction,
+                         const ENUM_TIMEFRAMES timeframe,
+                         const string step,
+                         const string status,
+                         const string reason,
+                         const string diagnostics)
+{
+   if(symbol=="" || step=="" || status=="" || reason=="")
+      return false;
+   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s",
+      setup_id,direction,(int)timeframe,step,reason);
+   const uint dedup_hash=V29_TextChecksum(dedup_key);
+   const string dedup_variable=StringFormat("V29.LOG.%I64d.%I64u.%u",
+      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER,dedup_hash);
+   if(GlobalVariableCheck(dedup_variable))
+      return true;
+
+   const string file_name=V29_EventCsvFileName(symbol);
+   if(file_name=="") return false;
+   ResetLastError();
+   const int handle=FileOpen(file_name,
+      FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI|
+      FILE_SHARE_READ|FILE_SHARE_WRITE,';');
+   if(handle==INVALID_HANDLE)
+   {
+      PrintFormat("V29 JOURNAL WARNING | cannot open CSV | file=%s | error=%d",
+                  file_name,GetLastError());
+      return false;
+   }
+
+   bool write_ok=true;
+   if(FileSize(handle)==0)
+   {
+      const uint header_bytes=FileWrite(handle,
+         "server_time","symbol","setup_id","direction","timeframe",
+         "step","status","reason","diagnostics");
+      if(header_bytes==0) write_ok=false;
+   }
+   if(write_ok)
+   {
+      FileSeek(handle,0,SEEK_END);
+      const datetime server_time=TimeCurrent();
+      const uint bytes=FileWrite(handle,
+         TimeToString(server_time,TIME_DATE|TIME_SECONDS),
+         symbol,setup_id,
+         (direction>0 ? "BUY" : (direction<0 ? "SELL" : "N/A")),
+         EnumToString(timeframe),step,status,reason,diagnostics);
+      if(bytes==0) write_ok=false;
+   }
+   FileFlush(handle);
+   FileClose(handle);
+
+   if(!write_ok)
+   {
+      PrintFormat("V29 JOURNAL WARNING | CSV write/flush failed | file=%s | error=%d",
+                  file_name,GetLastError());
+      return false;
+   }
+
+   if(GlobalVariableSet(dedup_variable,(double)MathMax(1,(int)TimeLocal()))>0)
+      GlobalVariableFlush();
+   PrintFormat("V29 EVENT | %s | setup=%I64u | %s | %s | %s",
+      status,setup_id,step,
+      (direction>0 ? "BUY" : (direction<0 ? "SELL" : "N/A")),reason);
+   return true;
+}
+
 string V29_SetupStateFile(const string symbol,const int direction)
 {
    return V29_StateFileName("SETUP",symbol,
@@ -5283,6 +5361,9 @@ void V28_StoreActiveDirection()
 void V28_BlockNewEntries(const string reason)
 {
    g_block_new_entries=true;
+   V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      PERIOD_CURRENT,"GLOBAL_GATE","BLOCKED",reason,
+      "new entries disabled; open-position management remains active");
    if(!V28_SetGlobalEntryBlock(reason))
       Print("V29 CRITICAL: could not persist global entry block: "+reason);
 }
@@ -5446,6 +5527,9 @@ void V28_LogTemporaryEntryBlock(const string reason)
       now-g_last_entry_wait_log>=60)
    {
       Print("V29 entry waiting (signal remains eligible): "+reason);
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"ENTRY_GATE","WAIT",reason,
+         "confirmed signal remains eligible only while fresh");
       g_last_entry_wait_reason=reason;
       g_last_entry_wait_log=now;
    }
@@ -5954,6 +6038,9 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
                             g_m30.direction,g_m30.bos_confirmation_time);
          V28_SaveCurrentM30Setup();
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
+            "close-confirmed BOS; M5 trigger activated; H4/H1 are context only");
          PrintFormat("V29 new M30 BOS setup | id=%I64u | direction=%d",
                      g_m30.setup_id,g_m30.direction);
       }
@@ -6046,6 +6133,9 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
                             g_m30.direction,g_m30.bos_confirmation_time);
          V28_SaveCurrentM30Setup();
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
+            "post-wick structure confirmed; M5 trigger activated");
          PrintFormat("V29 post-wick M30 BOS confirmed | id=%I64u",
                      g_m30.setup_id);
       }
@@ -6065,6 +6155,9 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
                               InpM30InvalidationBufferATR,g_m30))
       {
          V28_SaveCurrentM30Setup();
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_RETEST","INFORMATION",g_m30.reason,
+            "M30 setup confirmed; M5 remains the execution trigger");
          PrintFormat("V29 M30 retest confirmed | setup=%I64u",
                      g_m30.setup_id);
       }
@@ -6591,6 +6684,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             V28_BlockNewEntries("Execution or account state uncertain");
             Print("V29 CRITICAL: filled entry signal could not be durably consumed. New entries blocked.");
          }
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M5,"ORDER_SEND","EXECUTED",execution.reason,
+            StringFormat("position=%I64u | volume=%.2f | entries_on_setup=%d",
+               execution.position_ticket,execution.filled_volume,g_entry_count));
          PrintFormat("V29 execution recorded | setup=%I64u | entry_count=%d | signal=%s | %s",
                      g_m30.setup_id,g_entry_count,
                      TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
@@ -6617,6 +6714,12 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             if(!V28_SaveCurrentM30Setup())
                V28_BlockNewEntries("Rejected M5 signal could not be durably consumed");
          }
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M5,"ORDER_SEND",
+            (execution.block_new_entries ? "UNCERTAIN" : "REJECTED"),
+            execution.reason,
+            StringFormat("retcode=%u | request_sent=%s",execution.retcode,
+               (execution.request_sent ? "true" : "false")));
          Print("V29 execution failed/uncertain: "+execution.reason);
       }
       }
@@ -6697,6 +6800,17 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
        (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
          InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
       g_m5);
+
+   if(g_m5.reason!="")
+   {
+      const string trigger_status=(g_m5.state==V28_M5_SIGNAL_CONFIRMED ?
+         "INFORMATION" : (g_m5.state==V28_M5_CANCELLED ? "EXPIRED" : "WAIT"));
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"M5_TRIGGER",trigger_status,g_m5.reason,
+         StringFormat("bar=%s | signal=%s",
+            TimeToString(bar.time,TIME_DATE|TIME_MINUTES),
+            TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES)));
+   }
 
    if(g_m5.state==V28_M5_CANCELLED)
    {
