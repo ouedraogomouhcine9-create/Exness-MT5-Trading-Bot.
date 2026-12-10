@@ -4110,7 +4110,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       result.retcode!=TRADE_RETCODE_DONE_PARTIAL &&
       result.retcode!=TRADE_RETCODE_PLACED &&
       result.retcode!=TRADE_RETCODE_TIMEOUT &&
-      result.retcode!=TRADENCODE_CONNECTION)
+      result.retcode!=TRADE_RETCODE_CONNECTION)
       intent.state=V29_INTENT_REJECTED;
    if(!V29_SaveExecutionIntent(intent))
    {
@@ -6271,6 +6271,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else
       {
+      g_pending_entry_signal_time=g_m5.signal_time;
       g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
       if(!V28_SaveCurrentM30Setup())
       {
@@ -6363,6 +6364,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          // pivot. The original M30 activation/expiry clock is not extended.
          g_last_entry_signal_time=g_m5.signal_time;
          g_entry_count++;
+         g_pending_entry_signal_time=0;
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
          const datetime original_m30_activation=
             (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
@@ -6384,14 +6386,24 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else
       {
-         // IN_PROGRESS is reserved for genuinely uncertain server state.
-         // A confirmed rejection is terminal for this setup, not a phantom
-         // pending execution that would block the EA after every restart.
-         g_setup_entry_status=(execution.block_new_entries ?
-            V28_ENTRY_IN_PROGRESS : V28_ENTRY_REJECTED);
-         V28_SaveCurrentM30Setup();
+         // A definite rejection consumes only this M5 signal; the same M30
+         // setup remains eligible for a later, independent M5 confirmation.
          if(execution.block_new_entries)
+         {
+            g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+            V28_SaveCurrentM30Setup();
             V28_BlockNewEntries("Execution or account state uncertain");
+         }
+         else
+         {
+            g_last_entry_signal_time=g_m5.signal_time;
+            g_pending_entry_signal_time=0;
+            g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+            V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                               g_m30.direction,g_m30.bos_confirmation_time);
+            if(!V28_SaveCurrentM30Setup())
+               V28_BlockNewEntries("Rejected M5 signal could not be durably consumed");
+         }
          Print("V29 execution failed/uncertain: "+execution.reason);
       }
       }
