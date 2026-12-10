@@ -661,14 +661,14 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
                        current.entry_status!=V28_ENTRY_IN_PROGRESS &&
                        setup.entry_status!=current.entry_status &&
                        !(setup.last_entry_signal_time>current.last_entry_signal_time &&
-                         setup.entry_count>current.entry_count &&
+                         setup.pending_entry_signal_time==0 &&
                          setup.entry_status==V28_ENTRY_UNPROCESSED)) ||
             (current.entry_status==V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_EXECUTED &&
              setup.entry_status!=V28_ENTRY_REJECTED &&
              !(setup.entry_status==V28_ENTRY_UNPROCESSED &&
-               setup.entry_count>current.entry_count &&
+               setup.pending_entry_signal_time==0 &&
                setup.last_entry_signal_time>current.last_entry_signal_time)) ||
             (setup.last_entry_signal_time<current.last_entry_signal_time) ||
             (incoming_phase_rank<current_phase_rank) ||
