@@ -547,7 +547,23 @@ bool V28_IsGlobalEntryBlocked()
    const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
       AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0)
+   {
+      double recovery_lock=0.0;
+      if(V29_AcquireBlockStateLock(recovery_lock))
+      {
+         const string recovery_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
+         const string recovery_body=StringFormat("%I64d|BLOCK_REASON_PERSISTENCE_FAILURE_REQUIRES_MANUAL_RECONCILIATION",
+            (long)TimeCurrent());
+         if(V29_WriteAtomicRecord(recovery_file,recovery_body))
+         {
+            GlobalVariableSet(reason_guard,0.0);
+            GlobalVariableSet(g_v28_entry_block_key,1.0);
+            GlobalVariableFlush();
+         }
+         V29_ReleaseBlockStateLock(recovery_lock);
+      }
       return true;
+   }
 
    // The durable reason record is authoritative if the cached terminal flag
    // is stale, expired, or left behind by an interrupted clear operation.
