@@ -4020,13 +4020,14 @@ int V29_LoadExecutionIntent(const string symbol,
 
 bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
 {
-   const datetime from_time=intent.created_at-120;
+   const datetime from_time=intent.created_at-30;
    const datetime now=TimeCurrent();
    if(now<=0 || from_time<=0 || !HistorySelect(from_time,now))
       return false;
    const ENUM_ORDER_TYPE wanted=(intent.direction==1 ?
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
-   const string expected_comment=StringFormat("V29 S%I64u",intent.setup_id);
+   const string expected_comment=StringFormat("V29%I64u%I64d",
+      intent.setup_id,(long)intent.signal_time);
    ulong candidate=0;
    int candidates=0;
 
@@ -4230,7 +4231,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    request.deviation=(ulong)MathMax(0,deviation_points);
    request.type_filling=filling;
    request.type_time=ORDER_TIME_GTC;
-   request.comment=StringFormat("V29 S%I64u",setup_id);
+   request.comment=StringFormat("V29%I64u%I64d",setup_id,(long)signal_time);
 
    ResetLastError();
    if(!OrderCheck(request,check) ||
@@ -6302,6 +6303,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
+   if(g_v29_persistence_corrupt)
+   {
+      V28_BlockNewEntries(g_v29_persistence_reason);
+      return false;
+   }
    if(g_block_new_entries || V28_IsGlobalEntryBlocked() || g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
       return false;
 
