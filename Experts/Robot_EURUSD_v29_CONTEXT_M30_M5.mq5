@@ -3756,7 +3756,9 @@ bool V28_SendProtectedMarketOrder(const string symbol,
          outcome.position_ticket,symbol,magic_number,
          deviation_points,close_reason);
       outcome.emergency_close_confirmed=closed;
-      outcome.block_new_entries=true;
+      // A verified full close resolves this individual overrun. Keep the
+      // global entry gate closed only when the close itself is uncertain.
+      outcome.block_new_entries=!closed;
       outcome.reason=StringFormat(
          "Actual fill invalidates SL side or exceeds risk budget (risk %.2f / max %.2f). %s",
          actual_risk,max_risk_money,close_reason);
