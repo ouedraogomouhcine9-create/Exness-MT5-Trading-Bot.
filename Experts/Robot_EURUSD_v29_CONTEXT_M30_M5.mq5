@@ -316,15 +316,28 @@ bool V29_LogTradingEvent(const string symbol,
    const double lease=now+5.0;
    const double expected=GlobalVariableGet(lock_key);
    if(expected>now || !GlobalVariableSetOnCondition(lock_key,lease,expected))
+   {
+      Print("V29 JOURNAL WARNING | journal lock unavailable; event deferred.");
       return false;
+   }
+   if(GlobalVariableCheck(dedup_variable))
+   {
+      GlobalVariableSetOnCondition(lock_key,0.0,lease);
+      return true;
+   }
 
    const bool written=V29_AppendEventCsv(file_name,symbol,setup_id,
       direction,timeframe,step,status,reason,diagnostics);
+   if(written)
+   {
+      if(GlobalVariableSet(dedup_variable,
+         (double)MathMax(1,(int)TimeLocal()))>0)
+         GlobalVariableFlush();
+      else
+         Print("V29 JOURNAL WARNING | event saved but dedup marker could not be written.");
+   }
    GlobalVariableSetOnCondition(lock_key,0.0,lease);
    if(!written) return false;
-
-   if(GlobalVariableSet(dedup_variable,(double)MathMax(1,(int)TimeLocal()))>0)
-      GlobalVariableFlush();
    PrintFormat("V29 EVENT | %s | setup=%I64u | %s | %s | %s",
       status,setup_id,step,
       (direction>0 ? "BUY" : (direction<0 ? "SELL" : "N/A")),reason);
