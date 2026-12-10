@@ -3731,6 +3731,171 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    return false;
 }
 
+enum V29_IntentState
+{
+   V29_INTENT_PREPARED=1,
+   V29_INTENT_SENT=2,
+   V29_INTENT_FILLED=3,
+   V29_INTENT_REJECTED=4,
+   V29_INTENT_UNCERTAIN=5
+};
+
+struct V29_ExecutionIntent
+{
+   string symbol;
+   ulong setup_id;
+   datetime signal_time;
+   int direction;
+   double volume;
+   double stop_loss;
+   double take_profit;
+   double worst_fill_price;
+   int tp_mode;
+   double be_trigger_r;
+   bool trailing_enabled;
+   double trailing_atr_multiple;
+   datetime created_at;
+   ulong order_ticket;
+   ulong deal_ticket;
+   uint retcode;
+   int state;
+};
+
+string V29_IntentFileName(const string symbol,
+                          const ulong setup_id,
+                          const datetime signal_time)
+{
+   return V29_StateFileName("INTENT",symbol,
+      StringFormat("%I64u_%I64d",setup_id,(long)signal_time));
+}
+
+bool V29_SaveExecutionIntent(const V29_ExecutionIntent &intent)
+{
+   if(intent.symbol=="" || intent.setup_id==0 || intent.signal_time<=0 ||
+      (intent.direction!=1 && intent.direction!=-1) ||
+      intent.volume<=0.0 || intent.stop_loss<=0.0 ||
+      intent.worst_fill_price<=0.0 || intent.created_at<=0 ||
+      intent.state<V29_INTENT_PREPARED ||
+      intent.state>V29_INTENT_UNCERTAIN)
+      return false;
+   const string body=StringFormat(
+      "%s|%I64u|%I64d|%d|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g|%I64d|%I64u|%I64u|%u|%d",
+      intent.symbol,intent.setup_id,(long)intent.signal_time,intent.direction,
+      intent.volume,intent.stop_loss,intent.take_profit,
+      intent.worst_fill_price,intent.tp_mode,intent.be_trigger_r,
+      (intent.trailing_enabled ? 1 : 0),intent.trailing_atr_multiple,
+      (long)intent.created_at,intent.order_ticket,intent.deal_ticket,
+      intent.retcode,intent.state);
+   return V29_WriteAtomicRecord(V29_IntentFileName(
+      intent.symbol,intent.setup_id,intent.signal_time),body);
+}
+
+int V29_LoadExecutionIntent(const string symbol,
+                            const ulong setup_id,
+                            const datetime signal_time,
+                            V29_ExecutionIntent &intent)
+{
+   string body;
+   const int status=V29_ReadAtomicRecord(
+      V29_IntentFileName(symbol,setup_id,signal_time),body);
+   if(status!=1) return status;
+   string fields[];
+   if(StringSplit(body,'|',fields)!=17 || fields[0]!=symbol ||
+      (ulong)StringToInteger(fields[1])!=setup_id ||
+      (datetime)StringToInteger(fields[2])!=signal_time)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Execution-intent snapshot fields or identity are invalid";
+      return -1;
+   }
+   intent.symbol=fields[0];
+   intent.setup_id=(ulong)StringToInteger(fields[1]);
+   intent.signal_time=(datetime)StringToInteger(fields[2]);
+   intent.direction=(int)StringToInteger(fields[3]);
+   intent.volume=StringToDouble(fields[4]);
+   intent.stop_loss=StringToDouble(fields[5]);
+   intent.take_profit=StringToDouble(fields[6]);
+   intent.worst_fill_price=StringToDouble(fields[7]);
+   intent.tp_mode=(int)StringToInteger(fields[8]);
+   intent.be_trigger_r=StringToDouble(fields[9]);
+   intent.trailing_enabled=(StringToInteger(fields[10])!=0);
+   intent.trailing_atr_multiple=StringToDouble(fields[11]);
+   intent.created_at=(datetime)StringToInteger(fields[12]);
+   intent.order_ticket=(ulong)StringToInteger(fields[13]);
+   intent.deal_ticket=(ulong)StringToInteger(fields[14]);
+   intent.retcode=(uint)StringToInteger(fields[15]);
+   intent.state=(int)StringToInteger(fields[16]);
+   if((intent.direction!=1 && intent.direction!=-1) ||
+      intent.volume<=0.0 || intent.stop_loss<=0.0 ||
+      intent.worst_fill_price<=0.0 || intent.created_at<=0 ||
+      intent.state<V29_INTENT_PREPARED ||
+      intent.state>V29_INTENT_UNCERTAIN)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Execution-intent snapshot failed semantic validation";
+      return -1;
+   }
+   return 1;
+}
+
+bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
+{
+   const datetime from_time=intent.created_at-120;
+   const datetime now=TimeCurrent();
+   if(now<=0 || from_time<=0 || !HistorySelect(from_time,now))
+      return false;
+   const ENUM_ORDER_TYPE wanted=(intent.direction==1 ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   const string expected_comment=StringFormat("V29 S%I64u",intent.setup_id);
+   ulong candidate=0;
+   int candidates=0;
+
+   for(int i=0;i<OrdersTotal();i++)
+   {
+      const ulong ticket=OrderGetTicket(i);
+      if(ticket==0) return false;
+      if((ulong)OrderGetInteger(ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
+         OrderGetString(ORDER_SYMBOL)!=intent.symbol ||
+         (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE)!=wanted ||
+         OrderGetString(ORDER_COMMENT)!=expected_comment ||
+         (datetime)OrderGetInteger(ORDER_TIME_SETUP)<from_time)
+         continue;
+      candidate=ticket;
+      candidates++;
+   }
+   for(int i=0;i<HistoryOrdersTotal();i++)
+   {
+      const ulong ticket=HistoryOrderGetTicket(i);
+      if(ticket==0) return false;
+      if((ulong)HistoryOrderGetInteger(ticket,ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
+         HistoryOrderGetString(ticket,ORDER_SYMBOL)!=intent.symbol ||
+         (ENUM_ORDER_TYPE)HistoryOrderGetInteger(ticket,ORDER_TYPE)!=wanted ||
+         HistoryOrderGetString(ticket,ORDER_COMMENT)!=expected_comment ||
+         (datetime)HistoryOrderGetInteger(ticket,ORDER_TIME_SETUP)<from_time)
+         continue;
+      if(candidate!=0 && candidate!=ticket) { candidates++; continue; }
+      candidate=ticket;
+      candidates++;
+   }
+   if(candidates!=1 || candidate==0)
+      return false;
+
+   intent.order_ticket=candidate;
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0) return false;
+      if((ulong)HistoryDealGetInteger(deal,DEAL_ORDER)==candidate &&
+         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==EA_MAGIC_NUMBER &&
+         HistoryDealGetString(deal,DEAL_SYMBOL)==intent.symbol)
+      {
+         intent.deal_ticket=deal;
+         break;
+      }
+   }
+   return true;
+}
+
 // Send a market order only after all upstream checks and while the
 // caller owns the shared entry lock. This function never releases it.
 // Close a position by ticket and verify that the server removed it.
@@ -3803,6 +3968,11 @@ bool V28_SendProtectedMarketOrder(const string symbol,
                                   const ulong magic_number,
                                   const int deviation_points,
                                   const ulong setup_id,
+                                  const datetime signal_time,
+                                  const int tp_mode,
+                                  const double be_trigger_r,
+                                  const bool trailing_enabled,
+                                  const double trailing_atr_multiple,
                                   V28_TradeExecutionResult &outcome)
 {
    outcome.request_checked=false;
@@ -3820,7 +3990,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    outcome.reason="Execution not started";
 
    if(symbol=="" || volume<=0.0 || stop_loss<=0.0 ||
-      magic_number==0 || setup_id==0 || max_risk_money<=0.0 ||
+      magic_number==0 || setup_id==0 || signal_time<=0 || max_risk_money<=0.0 ||
       (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
    {
       outcome.reason="Invalid order parameters";
@@ -3894,6 +4064,31 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
    outcome.request_checked=true;
 
+   V29_ExecutionIntent intent;
+   intent.symbol=symbol;
+   intent.setup_id=setup_id;
+   intent.signal_time=signal_time;
+   intent.direction=(order_type==ORDER_TYPE_BUY ? 1 : -1);
+   intent.volume=volume;
+   intent.stop_loss=stop_loss;
+   intent.take_profit=take_profit;
+   intent.worst_fill_price=worst_fill_price;
+   intent.tp_mode=tp_mode;
+   intent.be_trigger_r=be_trigger_r;
+   intent.trailing_enabled=trailing_enabled;
+   intent.trailing_atr_multiple=trailing_atr_multiple;
+   intent.created_at=TimeCurrent();
+   intent.order_ticket=0;
+   intent.deal_ticket=0;
+   intent.retcode=0;
+   intent.state=V29_INTENT_PREPARED;
+   if(!V29_SaveExecutionIntent(intent))
+   {
+      outcome.reason="Could not persist execution intent before OrderSend; request not sent";
+      outcome.block_new_entries=true;
+      return false;
+   }
+
    // Keep the exact checked quote in the request. Refreshing it after
    // OrderCheck would invalidate the check and reset the deviation anchor.
    // From this point onward, a transport failure may leave the server
@@ -3905,6 +4100,24 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    outcome.retcode=result.retcode;
    outcome.order_ticket=result.order;
    outcome.deal_ticket=result.deal;
+   intent.order_ticket=result.order;
+   intent.deal_ticket=result.deal;
+   intent.retcode=result.retcode;
+   intent.state=(!sent || result.retcode==TRADE_RETCODE_TIMEOUT ||
+                 result.retcode==TRADE_RETCODE_CONNECTION ?
+                    V29_INTENT_UNCERTAIN : V29_INTENT_SENT);
+   if(sent && result.retcode!=TRADE_RETCODE_DONE &&
+      result.retcode!=TRADE_RETCODE_DONE_PARTIAL &&
+      result.retcode!=TRADE_RETCODE_PLACED &&
+      result.retcode!=TRADE_RETCODE_TIMEOUT &&
+      result.retcode!=TRADENCODE_CONNECTION)
+      intent.state=V29_INTENT_REJECTED;
+   if(!V29_SaveExecutionIntent(intent))
+   {
+      outcome.reason="OrderSend returned, but execution tickets could not be persisted; reconciliation required";
+      outcome.block_new_entries=true;
+      return false;
+   }
 
    if(!sent || (result.retcode!=TRADE_RETCODE_DONE &&
                 result.retcode!=TRADE_RETCODE_DONE_PARTIAL &&
@@ -3926,6 +4139,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
                           magic_number,execution) ||
       !execution.reliable)
    {
+      intent.state=V29_INTENT_UNCERTAIN;
+      V29_SaveExecutionIntent(intent);
       outcome.reason="Execution reconciliation uncertain: "+execution.reason;
       outcome.block_new_entries=true;
       return false;
@@ -3939,6 +4154,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       execution.state==V28_EXEC_CANCELLED ||
       execution.state==V28_EXEC_PENDING)
    {
+      intent.state=(execution.state==V28_EXEC_PENDING ? V29_INTENT_SENT : V29_INTENT_REJECTED);
+      V29_SaveExecutionIntent(intent);
       outcome.reason="No confirmed market fill: "+execution.reason;
       outcome.block_new_entries=(execution.state==V28_EXEC_PENDING);
       return false;
@@ -3947,6 +4164,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    if(execution.state!=V28_EXEC_FILLED &&
       execution.state!=V28_EXEC_PARTIAL)
    {
+      intent.state=V29_INTENT_UNCERTAIN;
+      V29_SaveExecutionIntent(intent);
       outcome.reason="Unexpected execution state; entries blocked";
       outcome.block_new_entries=true;
       return false;
@@ -3956,6 +4175,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       !V28_FindPositionByIdentifier(execution.position_identifier,
                                     outcome.position_ticket))
    {
+      intent.state=V29_INTENT_UNCERTAIN;
+      V29_SaveExecutionIntent(intent);
       outcome.reason="Fill reported but live position cannot be reconciled";
       outcome.block_new_entries=true;
       return false;
@@ -3965,6 +4186,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
                                    magic_number,stop_loss,
                                    deviation_points,outcome))
    {
+      intent.state=V29_INTENT_UNCERTAIN;
+      V29_SaveExecutionIntent(intent);
       outcome.block_new_entries=true;
       return false;
    }
@@ -4008,12 +4231,21 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       // A verified full close resolves this individual overrun. Keep the
       // global entry gate closed only when the close itself is uncertain.
       outcome.block_new_entries=!closed;
+      intent.state=(closed ? V29_INTENT_REJECTED : V29_INTENT_UNCERTAIN);
+      V29_SaveExecutionIntent(intent);
       outcome.reason=StringFormat(
          "Actual fill invalidates SL side or exceeds risk budget (risk %.2f / max %.2f). %s",
          actual_risk,max_risk_money,close_reason);
       return false;
    }
 
+   intent.state=V29_INTENT_FILLED;
+   if(!V29_SaveExecutionIntent(intent))
+   {
+      outcome.reason="Position is protected, but final execution-intent state could not be persisted";
+      outcome.block_new_entries=true;
+      return false;
+   }
    outcome.reason=(execution.state==V28_EXEC_PARTIAL ?
       "Partial fill reconciled; remaining position protection verified" :
       "Full fill reconciled; server-side SL protection verified");
@@ -6052,7 +6284,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       success=V28_SendProtectedMarketOrder(
          InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
          final_risk_entry,final_risk.estimated_risk_money,
-         EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,execution);
+         EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,
+         g_m5.signal_time,(int)InpTakeProfitMode,InpBreakEvenTriggerR,
+         InpEnableATRTrailing,InpTrailingATRMultiple,execution);
 
       if(success && execution.position_ticket>0 &&
          PositionSelectByTicket(execution.position_ticket))
