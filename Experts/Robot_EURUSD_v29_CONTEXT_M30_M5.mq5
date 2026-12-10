@@ -6313,9 +6313,13 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
          g_last_entry_signal_time=0;
          g_entry_count=0;
+         g_pending_entry_signal_time=0;
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
                             g_m30.direction,g_m30.bos_confirmation_time);
          V28_SaveCurrentM30Setup();
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
+            "wick-only event recorded; waiting for M30 structure confirmation");
          PrintFormat("V29 M30 wick-only branch | id=%I64u",g_m30.setup_id);
          return true;
       }
@@ -6385,7 +6389,9 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
       {
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                            g_m30.direction,g_m30.bos_confirmation_time);
+                            g_m30.direction,
+                            (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
+                                                         g_m30.bos_confirmation_time));
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
@@ -7017,7 +7023,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             g_pending_entry_signal_time=0;
             g_setup_entry_status=V28_ENTRY_UNPROCESSED;
             V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                               g_m30.direction,g_m30.bos_confirmation_time);
+                               g_m30.direction,
+                               (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
+                                                            g_m30.bos_confirmation_time));
             if(!V28_SaveCurrentM30Setup())
                V28_BlockNewEntries("Rejected M5 signal could not be durably consumed");
          }
