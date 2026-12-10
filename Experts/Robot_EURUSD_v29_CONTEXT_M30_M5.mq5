@@ -2,6 +2,17 @@
 #property version "0.31"
 #property description "v29 EURUSD context H4/H1, M30 two-way setups, M5 execution, demo guard."
 
+/*
+SPECIFICATION CONTROL
+Historical V28 rules are archival references only; they do not override the
+current V29 specification below.
+ACTIVE V29: H4/H1 provide context only and never veto an entry; M30 creates
+independent BUY/SELL setups; M5 confirms and triggers entries. A single active
+M30 setup may produce multiple independent M5 entries, with three concurrent
+positions by default, 0.50% individual risk, and a 1.50% aggregate risk ceiling.
+Points 19-20 add durable state/reconciliation and diagnostics without changing
+M30/M5 strategy logic. V28 remains untouched.
+*/
 #define EA_MAGIC_NUMBER 2026120801
 
 //+------------------------------------------------------------------+
@@ -6081,7 +6092,14 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
 bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
 {
    if(bar.time<=0 || atr_m30<=0.0)
+   {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M30,"M30_DATA","WAIT",
+         "Closed M30 candle or aligned ATR is unavailable",
+         StringFormat("bar_time=%s | ATR=%.8f",
+            TimeToString(bar.time,TIME_DATE|TIME_MINUTES),atr_m30));
       return false;
+   }
 
    // Keep monitoring the protected M30 swing after retest confirmation.
    // A later M30 close through that swing must cancel the pending M5 trigger.
@@ -6101,7 +6119,10 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          g_setup_entry_status=V28_ENTRY_REJECTED;
          V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
          V28_SaveCurrentM30Setup();
-         Print("V28: M30 protected swing invalidated; pending M5 entry cancelled.");
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_SETUP","REJECTED",g_m30.reason,
+            "protected swing invalidated before M5 entry");
+         Print("V29: M30 protected swing invalidated; pending M5 entry cancelled.");
          return true;
       }
    }
@@ -6142,7 +6163,12 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
       else
       {
          if(g_m30.phase==V28_M30_EXPIRED)
+         {
             V28_SaveCurrentM30Setup();
+            V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+               PERIOD_M30,"M30_SETUP","EXPIRED",g_m30.reason,
+               "post-wick confirmation window elapsed");
+         }
       }
       return true;
    }
@@ -6165,6 +6191,13 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
       {
          V28_SaveCurrentM30Setup();
       }
+      const string m30_status=(g_m30.phase==V28_M30_INVALID ? "REJECTED" :
+         (g_m30.phase==V28_M30_EXPIRED ? "EXPIRED" : "WAIT"));
+      if(g_m30.reason!="")
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M30,"M30_SETUP",m30_status,g_m30.reason,
+            StringFormat("closed_bar=%s | ATR=%.8f",
+               TimeToString(bar.time,TIME_DATE|TIME_MINUTES),atr_m30));
    }
    return true;
 }
@@ -6405,6 +6438,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    if(!V28_TryAcquireEntryLock(120))
    {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"ENTRY_LOCK","BLOCKED",
+         "Shared entry lock is unavailable",
+         "no order request was sent");
       Print("V29 entry blocked: global entry lock unavailable.");
       return false;
    }
@@ -6773,7 +6810,13 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
       g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
       return true;
    if(atr_m5<=0.0)
+   {
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"M5_DATA","WAIT",
+         "Aligned closed M5 ATR is unavailable",
+         StringFormat("closed_bar=%s",TimeToString(bar.time,TIME_DATE|TIME_MINUTES)));
       return false;
+   }
 
    datetime activation=(g_m30.confirmation_time>0 ?
       g_m30.confirmation_time : g_m30.bos_confirmation_time);
@@ -6923,6 +6966,8 @@ int OnInit()
       Print("V29 INIT FAILED: account identity unavailable.");
       return INIT_FAILED;
    }
+   if(!g_account.hedging && InpMaxOpenPositions>1)
+      Print("V29 ACCOUNT MODE NOTE: netting/exchange account; the same-symbol conflict guard effectively limits this EA to one live position.");
 
    string magic_reason;
    if(!V28_CheckMagicNumberAvailable(EA_MAGIC_NUMBER,magic_reason))
