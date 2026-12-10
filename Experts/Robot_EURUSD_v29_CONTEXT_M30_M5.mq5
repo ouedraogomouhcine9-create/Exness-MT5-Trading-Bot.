@@ -3983,6 +3983,8 @@ struct V29_ExecutionIntent
    double stop_loss;
    double take_profit;
    double worst_fill_price;
+   double max_risk_money;
+   double aggregate_cap_percent;
    int tp_mode;
    double be_trigger_r;
    bool trailing_enabled;
@@ -4007,15 +4009,18 @@ bool V29_SaveExecutionIntent(const V29_ExecutionIntent &intent)
    if(intent.symbol=="" || intent.setup_id==0 || intent.signal_time<=0 ||
       (intent.direction!=1 && intent.direction!=-1) ||
       intent.volume<=0.0 || intent.stop_loss<=0.0 ||
-      intent.worst_fill_price<=0.0 || intent.created_at<=0 ||
+      intent.worst_fill_price<=0.0 || intent.max_risk_money<=0.0 ||
+      intent.aggregate_cap_percent<=0.0 || intent.aggregate_cap_percent>2.0 ||
+      intent.created_at<=0 ||
       intent.state<V29_INTENT_PREPARED ||
       intent.state>V29_INTENT_UNCERTAIN)
       return false;
    const string body=StringFormat(
-      "%s|%I64u|%I64d|%d|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g|%I64d|%I64u|%I64u|%u|%d",
+      "%s|%I64u|%I64d|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g|%I64d|%I64u|%I64u|%u|%d",
       intent.symbol,intent.setup_id,(long)intent.signal_time,intent.direction,
       intent.volume,intent.stop_loss,intent.take_profit,
-      intent.worst_fill_price,intent.tp_mode,intent.be_trigger_r,
+      intent.worst_fill_price,intent.max_risk_money,intent.aggregate_cap_percent,
+      intent.tp_mode,intent.be_trigger_r,
       (intent.trailing_enabled ? 1 : 0),intent.trailing_atr_multiple,
       (long)intent.created_at,intent.order_ticket,intent.deal_ticket,
       intent.retcode,intent.state);
@@ -4033,7 +4038,7 @@ int V29_LoadExecutionIntent(const string symbol,
       V29_IntentFileName(symbol,setup_id,signal_time),body);
    if(status!=1) return status;
    string fields[];
-   if(StringSplit(body,'|',fields)!=17 || fields[0]!=symbol ||
+   if(StringSplit(body,'|',fields)!=19 || fields[0]!=symbol ||
       (ulong)StringToInteger(fields[1])!=setup_id ||
       (datetime)StringToInteger(fields[2])!=signal_time)
    {
@@ -4049,15 +4054,17 @@ int V29_LoadExecutionIntent(const string symbol,
    intent.stop_loss=StringToDouble(fields[5]);
    intent.take_profit=StringToDouble(fields[6]);
    intent.worst_fill_price=StringToDouble(fields[7]);
-   intent.tp_mode=(int)StringToInteger(fields[8]);
-   intent.be_trigger_r=StringToDouble(fields[9]);
-   intent.trailing_enabled=(StringToInteger(fields[10])!=0);
-   intent.trailing_atr_multiple=StringToDouble(fields[11]);
-   intent.created_at=(datetime)StringToInteger(fields[12]);
-   intent.order_ticket=(ulong)StringToInteger(fields[13]);
-   intent.deal_ticket=(ulong)StringToInteger(fields[14]);
-   intent.retcode=(uint)StringToInteger(fields[15]);
-   intent.state=(int)StringToInteger(fields[16]);
+   intent.max_risk_money=StringToDouble(fields[8]);
+   intent.aggregate_cap_percent=StringToDouble(fields[9]);
+   intent.tp_mode=(int)StringToInteger(fields[10]);
+   intent.be_trigger_r=StringToDouble(fields[11]);
+   intent.trailing_enabled=(StringToInteger(fields[12])!=0);
+   intent.trailing_atr_multiple=StringToDouble(fields[13]);
+   intent.created_at=(datetime)StringToInteger(fields[14]);
+   intent.order_ticket=(ulong)StringToInteger(fields[15]);
+   intent.deal_ticket=(ulong)StringToInteger(fields[16]);
+   intent.retcode=(uint)StringToInteger(fields[17]);
+   intent.state=(int)StringToInteger(fields[18]);
    if((intent.direction!=1 && intent.direction!=-1) ||
       intent.volume<=0.0 || intent.stop_loss<=0.0 ||
       intent.worst_fill_price<=0.0 || intent.created_at<=0 ||
@@ -4269,6 +4276,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
                                   const double take_profit,
                                   const double worst_fill_price,
                                   const double max_risk_money,
+                                  const double aggregate_cap_percent,
                                   const ulong magic_number,
                                   const int deviation_points,
                                   const ulong setup_id,
@@ -4295,6 +4303,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
 
    if(symbol=="" || volume<=0.0 || stop_loss<=0.0 ||
       magic_number==0 || setup_id==0 || signal_time<=0 || max_risk_money<=0.0 ||
+      aggregate_cap_percent<=0.0 || aggregate_cap_percent>2.0 ||
       (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
    {
       outcome.reason="Invalid order parameters";
@@ -4377,6 +4386,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    intent.stop_loss=stop_loss;
    intent.take_profit=take_profit;
    intent.worst_fill_price=worst_fill_price;
+   intent.max_risk_money=max_risk_money;
+   intent.aggregate_cap_percent=aggregate_cap_percent;
    intent.tp_mode=tp_mode;
    intent.be_trigger_r=be_trigger_r;
    intent.trailing_enabled=trailing_enabled;
@@ -6893,7 +6904,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       success=V28_SendProtectedMarketOrder(
          InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
          final_risk_entry,final_risk.estimated_risk_money,
-         EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,
+         InpAggregateRiskCapPercent,EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,
          g_m5.signal_time,(int)InpTakeProfitMode,InpBreakEvenTriggerR,
          InpEnableATRTrailing,InpTrailingATRMultiple,execution);
 
