@@ -4099,6 +4099,69 @@ struct V28_PositionPlan
    long revision;
 };
 
+string V29_PositionPlanFileName(const string symbol,
+                               const ulong position_identifier)
+{
+   return V29_StateFileName("PLAN",symbol,
+      StringFormat("%I64u",position_identifier));
+}
+
+bool V29_SavePositionPlanSnapshot(const V28_PositionPlan &plan)
+{
+   const string body=StringFormat(
+      "%I64u|%s|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g",
+      plan.position_identifier,plan.symbol,plan.direction,
+      plan.initial_entry,plan.initial_sl,plan.initial_tp,
+      plan.initial_volume,plan.initial_risk_distance,plan.tp_mode,
+      plan.be_trigger_r,(plan.trailing_enabled ? 1 : 0),
+      plan.trailing_atr_multiple);
+   return V29_WriteAtomicRecord(
+      V29_PositionPlanFileName(plan.symbol,plan.position_identifier),body);
+}
+
+// Returns 1 for a valid plan, 0 when absent, and -1 when corrupt.
+int V29_LoadPositionPlanSnapshot(const string symbol,
+                                 const ulong position_identifier,
+                                 V28_PositionPlan &plan)
+{
+   string body;
+   const int status=V29_ReadAtomicRecord(
+      V29_PositionPlanFileName(symbol,position_identifier),body);
+   if(status!=1) return status;
+   string fields[];
+   if(StringSplit(body,'|',fields)!=12 ||
+      fields[1]!=symbol ||
+      (ulong)StringToInteger(fields[0])!=position_identifier)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Position plan snapshot fields or identity are invalid";
+      return -1;
+   }
+   plan.position_identifier=position_identifier;
+   plan.symbol=fields[1];
+   plan.direction=(int)StringToInteger(fields[2]);
+   plan.initial_entry=StringToDouble(fields[3]);
+   plan.initial_sl=StringToDouble(fields[4]);
+   plan.initial_tp=StringToDouble(fields[5]);
+   plan.initial_volume=StringToDouble(fields[6]);
+   plan.initial_risk_distance=StringToDouble(fields[7]);
+   plan.tp_mode=(int)StringToInteger(fields[8]);
+   plan.be_trigger_r=StringToDouble(fields[9]);
+   plan.trailing_enabled=(StringToInteger(fields[10])!=0);
+   plan.trailing_atr_multiple=StringToDouble(fields[11]);
+   plan.revision=(long)TimeLocal();
+   if((plan.direction!=1 && plan.direction!=-1) ||
+      plan.initial_entry<=0.0 || plan.initial_sl<=0.0 ||
+      plan.initial_volume<=0.0 || plan.initial_risk_distance<=0.0 ||
+      plan.be_trigger_r<0.0 || plan.trailing_atr_multiple<0.0)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Position plan snapshot failed semantic validation";
+      return -1;
+   }
+   return 1;
+}
+
 // Compute target from initial risk or a confirmed opposite M30 swing.
 bool V28_ComputeTakeProfit(const string symbol,
                            const int direction,
@@ -4173,6 +4236,11 @@ bool V28_SavePositionPlan(const ulong magic_number,
       plan.be_trigger_r<0.0 || plan.trailing_atr_multiple<0.0)
       return false;
 
+   if(!V29_SavePositionPlanSnapshot(plan))
+   {
+      Print("V29 CRITICAL: durable position-plan snapshot write failed.");
+      return false;
+   }
    const string base=V28_PositionPlanKey(
       magic_number,plan.position_identifier,"P");
    const string revision_key=base+".rev";
@@ -4200,6 +4268,11 @@ bool V28_LoadPositionPlan(const ulong magic_number,
                           const string symbol,
                           V28_PositionPlan &plan)
 {
+   const int snapshot_status=V29_LoadPositionPlanSnapshot(
+      symbol,position_identifier,plan);
+   if(snapshot_status==1) return true;
+   if(snapshot_status<0) return false;
+
    const string base=V28_PositionPlanKey(
       magic_number,position_identifier,"P");
    const string keys[11]=
@@ -4230,6 +4303,98 @@ bool V28_LoadPositionPlan(const ulong magic_number,
       plan.initial_risk_distance<=0.0 ||
       (plan.direction!=1 && plan.direction!=-1))
       return false;
+   if(!V29_SavePositionPlanSnapshot(plan))
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy position plan could not be migrated to durable storage";
+      return false;
+   }
+   return true;
+}
+
+// Reconstruct the original SL/risk reference from server history when a local
+// plan is missing. Unknown BE/trailing settings are deliberately disabled:
+// the existing server-side SL remains authoritative and is never loosened.
+bool V29_ReconstructPositionPlanFromHistory(const ulong magic_number,
+                                             const ulong position_identifier,
+                                             const string symbol,
+                                             V28_PositionPlan &plan)
+{
+   if(magic_number==0 || position_identifier==0 || symbol=="" ||
+      !HistorySelectByPosition(position_identifier))
+      return false;
+
+   double total_volume=0.0;
+   double weighted_entry=0.0;
+   ulong entry_order=0;
+   datetime first_entry_time=0;
+   int direction=0;
+
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0) return false;
+      if((ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)!=position_identifier ||
+         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=magic_number ||
+         HistoryDealGetString(deal,DEAL_SYMBOL)!=symbol)
+         continue;
+      const ENUM_DEAL_ENTRY deal_entry=(ENUM_DEAL_ENTRY)
+         HistoryDealGetInteger(deal,DEAL_ENTRY);
+      if(deal_entry!=DEAL_ENTRY_IN) continue;
+      const ENUM_DEAL_TYPE deal_type=(ENUM_DEAL_TYPE)
+         HistoryDealGetInteger(deal,DEAL_TYPE);
+      if(deal_type!=DEAL_TYPE_BUY && deal_type!=DEAL_TYPE_SELL)
+         return false;
+      const int deal_direction=(deal_type==DEAL_TYPE_BUY ? 1 : -1);
+      if(direction!=0 && direction!=deal_direction) return false;
+      direction=deal_direction;
+      const double volume=HistoryDealGetDouble(deal,DEAL_VOLUME);
+      const double price=HistoryDealGetDouble(deal,DEAL_PRICE);
+      if(volume<=0.0 || price<=0.0) return false;
+      total_volume+=volume;
+      weighted_entry+=volume*price;
+      const datetime deal_time=(datetime)HistoryDealGetInteger(deal,DEAL_TIME);
+      if(first_entry_time==0 || deal_time<first_entry_time)
+      {
+         first_entry_time=deal_time;
+         entry_order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+      }
+   }
+
+   if(total_volume<=0.0 || weighted_entry<=0.0 ||
+      entry_order==0 || !HistoryOrderSelect(entry_order))
+      return false;
+
+   if((ulong)HistoryOrderGetInteger(entry_order,ORDER_MAGIC)!=magic_number ||
+      HistoryOrderGetString(entry_order,ORDER_SYMBOL)!=symbol)
+      return false;
+   const double original_sl=HistoryOrderGetDouble(entry_order,ORDER_SL);
+   const double original_tp=HistoryOrderGetDouble(entry_order,ORDER_TP);
+   const double initial_entry=weighted_entry/total_volume;
+   const double risk_distance=MathAbs(initial_entry-original_sl);
+   if(original_sl<=0.0 || risk_distance<=0.0 ||
+      (direction==1 && original_sl>=initial_entry) ||
+      (direction==-1 && original_sl<=initial_entry))
+      return false;
+
+   plan.position_identifier=position_identifier;
+   plan.symbol=symbol;
+   plan.direction=direction;
+   plan.initial_entry=initial_entry;
+   plan.initial_sl=original_sl;
+   plan.initial_tp=original_tp;
+   plan.initial_volume=total_volume;
+   plan.initial_risk_distance=risk_distance;
+   plan.tp_mode=V28_TP_1R;
+   plan.be_trigger_r=1000000.0; // unknown historical BE setting: disable movement
+   plan.trailing_enabled=false;
+   plan.trailing_atr_multiple=0.0;
+   plan.revision=(long)TimeLocal();
+
+   if(!V29_SavePositionPlanSnapshot(plan))
+      return false;
+   PrintFormat("V29 POSITION PLAN RECOVERED FROM SERVER HISTORY | position=%I64u | original SL retained | BE/trailing not restored",
+               position_identifier);
    return true;
 }
 
@@ -4302,9 +4467,11 @@ bool V28_ManagePosition(const ulong ticket,
 
    const ulong identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
    V28_PositionPlan plan;
-   if(!V28_LoadPositionPlan(magic_number,identifier,symbol,plan))
+   if(!V28_LoadPositionPlan(magic_number,identifier,symbol,plan) &&
+      !V29_ReconstructPositionPlanFromHistory(
+         magic_number,identifier,symbol,plan))
    {
-      reason="Initial risk plan missing or corrupt; no automatic SL movement";
+      reason="Initial plan missing/corrupt; server-side SL retained; BE/trailing not restored";
       return false;
    }
 
