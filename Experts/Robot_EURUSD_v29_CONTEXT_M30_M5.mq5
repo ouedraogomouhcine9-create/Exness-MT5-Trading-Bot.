@@ -91,6 +91,7 @@ bool g_v29_persistence_corrupt=false;
 string g_v29_persistence_reason="";
 bool g_v29_reconciliation_resolved=false;
 bool g_v29_unresolved_intent=false;
+bool g_v29_reconciliation_deferred=false;
 
 uint V29_TextChecksum(const string value)
 {
@@ -6224,8 +6225,8 @@ bool V29_ReconcilePendingIntent(const int direction)
 
    if(!V28_TryAcquireEntryLock(120))
    {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: startup reconciliation lock is unavailable");
+      g_v29_reconciliation_deferred=true;
+      Print("V29: startup intent reconciliation deferred because another instance holds the shared entry lock; no permanent block is created for lock contention alone.");
       return false;
    }
 
@@ -6236,8 +6237,22 @@ bool V29_ReconcilePendingIntent(const int direction)
    const bool reconciled=V29_ReconcilePendingIntentUnlocked(direction);
    const bool released=V28_ReleaseEntryLock();
    if(!released)
+   {
+      g_v29_reconciliation_deferred=true;
       Print("V29 WARNING: startup reconciliation lock release failed; the 120-second lease will expire. No permanent entry block is created for release failure alone.");
+   }
    return reconciled;
+}
+
+bool V29_ReconcileAllPendingIntents()
+{
+   g_v29_unresolved_intent=false;
+   g_v29_reconciliation_resolved=false;
+   g_v29_reconciliation_deferred=false;
+   const bool buy_ok=V29_ReconcilePendingIntent(V28_SETUP_BUY);
+   const bool sell_ok=V29_ReconcilePendingIntent(V28_SETUP_SELL);
+   return (buy_ok && sell_ok && !g_v29_unresolved_intent &&
+           !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt);
 }
 
 string V29_BarCursorKey(const string symbol,
@@ -6760,6 +6775,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(g_v29_persistence_corrupt)
    {
       V28_BlockNewEntries(g_v29_persistence_reason);
+      return false;
+   }
+   if(g_v29_reconciliation_deferred)
+   {
+      V28_LogTemporaryEntryBlock("Startup reconciliation is waiting for the shared entry lock");
       return false;
    }
    if(g_block_new_entries || V28_IsGlobalEntryBlocked() || g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
@@ -7529,9 +7549,9 @@ int OnInit()
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
-   V29_ReconcilePendingIntent(V28_SETUP_BUY);
-   V29_ReconcilePendingIntent(V28_SETUP_SELL);
+   V29_ReconcileAllPendingIntents();
    if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
+      !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt &&
       V28_ClearGlobalEntryBlockAfterReconciliation())
       g_block_new_entries=false;
    V28_ActivateDirection(V28_SETUP_BUY);
