@@ -504,11 +504,17 @@ bool V28_IsGlobalEntryBlocked()
 {
    if(g_v28_entry_block_key=="")
       return true;
-   if(GlobalVariableCheck(g_v28_entry_block_key))
-      return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
+   if(GlobalVariableCheck(g_v28_entry_block_key) &&
+      GlobalVariableGet(g_v28_entry_block_key)>0.0)
+      return true;
+
+   const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
+      AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
+   if(GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0)
+      return true;
 
    // The terminal global can expire after four weeks. Rehydrate the gate
-   // from its durable reason record instead of silently opening entries.
+   // from its durable reason record whenever the cached flag is not active.
    const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
    string body;
    const int record_status=V29_ReadAtomicRecord(reason_file,body);
@@ -522,15 +528,15 @@ bool V28_IsGlobalEntryBlocked()
          return true;
       }
       const string reason=StringSubstr(body,separator+1);
-      if(StringFind(reason,"CLEARED_AFTER_SERVER_RECONCILIATION")>=0)
+      if(reason=="CLEARED_AFTER_SERVER_RECONCILIATION")
       {
-         GlobalVariableSet(g_v28_entry_block_key,0.0);
-         GlobalVariableFlush();
+         if(!GlobalVariableCheck(g_v28_entry_block_key))
+            GlobalVariableSet(g_v28_entry_block_key,0.0);
          return false;
       }
       GlobalVariableSet(g_v28_entry_block_key,1.0);
       GlobalVariableFlush();
-      Print("V29: durable global entry block restored after terminal-variable expiry: "+reason);
+      Print("V29: durable global entry block restored from its reason record: "+reason);
       return true;
    }
    if(record_status<0)
@@ -540,6 +546,8 @@ bool V28_IsGlobalEntryBlocked()
          g_v29_persistence_reason="Durable global entry-block record is corrupt";
       return true;
    }
+   if(GlobalVariableCheck(g_v28_entry_block_key))
+      return false;
    return true; // Missing gate state is not safe.
 }
 
