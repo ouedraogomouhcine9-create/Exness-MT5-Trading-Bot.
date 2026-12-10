@@ -7386,6 +7386,8 @@ void OnTick()
       V28_BlockNewEntries("Execution or account state uncertain");
 
    V28_ManageAllOwnedPositions();
+   if(g_v29_persistence_corrupt && !g_block_new_entries)
+      V28_BlockNewEntries(g_v29_persistence_reason);
 }
 
 void OnTimer()
@@ -7394,6 +7396,8 @@ void OnTimer()
                                             InpMaxDeviationPoints))
       V28_BlockNewEntries("Execution or account state uncertain");
    V28_ManageAllOwnedPositions();
+   if(g_v29_persistence_corrupt && !g_block_new_entries)
+      V28_BlockNewEntries(g_v29_persistence_reason);
 }
 
 void OnTradeTransaction(const MqlTradeTransaction &trans,
