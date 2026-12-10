@@ -4067,7 +4067,9 @@ int V29_LoadExecutionIntent(const string symbol,
    intent.state=(int)StringToInteger(fields[18]);
    if((intent.direction!=1 && intent.direction!=-1) ||
       intent.volume<=0.0 || intent.stop_loss<=0.0 ||
-      intent.worst_fill_price<=0.0 || intent.created_at<=0 ||
+      intent.worst_fill_price<=0.0 || intent.max_risk_money<=0.0 ||
+      intent.aggregate_cap_percent<=0.0 || intent.aggregate_cap_percent>2.0 ||
+      intent.created_at<=0 ||
       intent.state<V29_INTENT_PREPARED ||
       intent.state>V29_INTENT_UNCERTAIN)
    {
