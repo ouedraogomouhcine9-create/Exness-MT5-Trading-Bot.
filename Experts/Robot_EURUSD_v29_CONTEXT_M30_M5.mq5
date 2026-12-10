@@ -502,10 +502,45 @@ bool V28_SetGlobalEntryBlock(const string reason)
 
 bool V28_IsGlobalEntryBlocked()
 {
-   if(g_v28_entry_block_key=="" ||
-      !GlobalVariableCheck(g_v28_entry_block_key))
-      return true; // Missing gate state is not safe.
-   return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
+   if(g_v28_entry_block_key=="")
+      return true;
+   if(GlobalVariableCheck(g_v28_entry_block_key))
+      return (GlobalVariableGet(g_v28_entry_block_key)>0.0);
+
+   // The terminal global can expire after four weeks. Rehydrate the gate
+   // from its durable reason record instead of silently opening entries.
+   const string reason_file=V29_StateFileName("BLOCK","ACCOUNT","GLOBAL");
+   string body;
+   const int record_status=V29_ReadAtomicRecord(reason_file,body);
+   if(record_status==1)
+   {
+      const int separator=StringFind(body,"|");
+      if(separator<0)
+      {
+         g_v29_persistence_corrupt=true;
+         g_v29_persistence_reason="Durable global entry-block record is malformed";
+         return true;
+      }
+      const string reason=StringSubstr(body,separator+1);
+      if(StringFind(reason,"CLEARED_AFTER_SERVER_RECONCILIATION")>=0)
+      {
+         GlobalVariableSet(g_v28_entry_block_key,0.0);
+         GlobalVariableFlush();
+         return false;
+      }
+      GlobalVariableSet(g_v28_entry_block_key,1.0);
+      GlobalVariableFlush();
+      Print("V29: durable global entry block restored after terminal-variable expiry: "+reason);
+      return true;
+   }
+   if(record_status<0)
+   {
+      g_v29_persistence_corrupt=true;
+      if(g_v29_persistence_reason=="")
+         g_v29_persistence_reason="Durable global entry-block record is corrupt";
+      return true;
+   }
+   return true; // Missing gate state is not safe.
 }
 
 bool V28_ClearGlobalEntryBlockAfterReconciliation()
