@@ -6236,11 +6236,7 @@ bool V29_ReconcilePendingIntent(const int direction)
    const bool reconciled=V29_ReconcilePendingIntentUnlocked(direction);
    const bool released=V28_ReleaseEntryLock();
    if(!released)
-   {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: startup reconciliation lock could not be released");
-      return false;
-   }
+      Print("V29 WARNING: startup reconciliation lock release failed; the 120-second lease will expire. No permanent entry block is created for release failure alone.");
    return reconciled;
 }
 
