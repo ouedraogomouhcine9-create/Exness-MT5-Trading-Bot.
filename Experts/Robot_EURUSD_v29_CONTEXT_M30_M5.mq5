@@ -367,7 +367,6 @@ bool V28_ClearGlobalEntryBlockAfterReconciliation()
       GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
       return false;
    GlobalVariableFlush();
-   g_block_new_entries=false;
    V29_WriteAtomicRecord(reason_file,
       StringFormat("%I64d|CLEARED_AFTER_SERVER_RECONCILIATION",
                    (long)TimeCurrent()));
@@ -5675,9 +5674,7 @@ datetime V29_LoadBarCursor(const string symbol,
       const datetime legacy=(datetime)GlobalVariableGet(legacy_key);
       if(legacy>0)
       {
-         const string legacy_body=StringFormat("%d|%d|%I64d",
-            (int)timeframe,direction,(long)legacy);
-         if(!V29_WriteAtomicRecord(file_name,legacy_body))
+         if(!V29_SaveBarCursor(symbol,timeframe,direction,legacy))
          {
             g_v29_persistence_corrupt=true;
             g_v29_persistence_reason="Legacy bar cursor could not be migrated to durable storage";
@@ -6800,8 +6797,9 @@ int OnInit()
    V28_RestoreM30Setup(V28_SETUP_SELL);
    V29_ReconcilePendingIntent(V28_SETUP_BUY);
    V29_ReconcilePendingIntent(V28_SETUP_SELL);
-   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent)
-      V28_ClearGlobalEntryBlockAfterReconciliation();
+   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
+      V28_ClearGlobalEntryBlockAfterReconciliation())
+      g_block_new_entries=false;
    V28_ActivateDirection(V28_SETUP_BUY);
 
    g_last_h1_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_H1,0);
