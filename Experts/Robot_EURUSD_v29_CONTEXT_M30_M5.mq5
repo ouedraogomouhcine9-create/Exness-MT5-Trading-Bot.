@@ -292,8 +292,8 @@ bool V29_LogTradingEvent(const string symbol,
 {
    if(symbol=="" || step=="" || status=="" || reason=="")
       return false;
-   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s",
-      setup_id,direction,(int)timeframe,step,reason);
+   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s|%s",
+      setup_id,direction,(int)timeframe,step,status,reason);
    const uint dedup_hash=V29_TextChecksum(dedup_key);
    const string account_hash=StringFormat("%u",
       V28_SymbolHash(StringFormat("%I64d",AccountInfoInteger(ACCOUNT_LOGIN))));
