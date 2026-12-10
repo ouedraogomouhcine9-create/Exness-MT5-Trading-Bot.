@@ -5925,29 +5925,118 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
    {
       if(snapshot.position_found)
       {
-         V28_PositionPlan plan;
-         plan.position_identifier=snapshot.position_identifier;
-         plan.symbol=InpSymbol;
-         plan.direction=intent.direction;
-         plan.initial_entry=snapshot.average_fill_price;
-         plan.initial_sl=intent.stop_loss;
-         plan.initial_tp=intent.take_profit;
-         plan.initial_volume=snapshot.filled_volume;
-         plan.initial_risk_distance=MathAbs(
-            plan.initial_entry-plan.initial_sl);
-         plan.tp_mode=intent.tp_mode;
-         plan.be_trigger_r=intent.be_trigger_r;
-         plan.trailing_enabled=intent.trailing_enabled;
-         plan.trailing_atr_multiple=intent.trailing_atr_multiple;
-         plan.revision=(long)TimeLocal();
-         if(plan.position_identifier==0 ||
-            plan.initial_entry<=0.0 || plan.initial_sl<=0.0 ||
-            plan.initial_risk_distance<=0.0 ||
-            !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
+         if(snapshot.position_ticket==0)
          {
             g_v29_unresolved_intent=true;
-            V28_BlockNewEntries("Execution or account state uncertain: filled position plan could not be restored");
+            V28_BlockNewEntries("Execution or account state uncertain: filled position ticket is missing");
             return false;
+         }
+
+         V28_TradeExecutionResult protection;
+         const bool protected_ok=V28_ProtectOrEmergencyClose(
+            snapshot.position_ticket,InpSymbol,EA_MAGIC_NUMBER,
+            intent.stop_loss,InpMaxDeviationPoints,protection);
+         if(protection.emergency_close_confirmed)
+            return V29_ConsumeRejectedIntent(intent,direction,pending_time,
+               "Recovered fill could not be protected and was emergency-closed",false);
+         if(!protected_ok || !protection.protection_confirmed)
+         {
+            g_v29_unresolved_intent=true;
+            V28_BlockNewEntries("Execution or account state uncertain: recovered position protection is not confirmed");
+            return false;
+         }
+
+         if(PositionSelectByTicket(snapshot.position_ticket))
+         {
+            const ENUM_POSITION_TYPE position_type=
+               (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+            const ENUM_ORDER_TYPE order_type=(position_type==POSITION_TYPE_BUY ?
+               ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+            const double live_volume=PositionGetDouble(POSITION_VOLUME);
+            const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+            const double live_sl=PositionGetDouble(POSITION_SL);
+            double pnl_at_sl=0.0;
+            const bool risk_calc_ok=(live_volume>0.0 && live_entry>0.0 &&
+               live_sl>0.0 && OrderCalcProfit(order_type,InpSymbol,
+                  live_volume,live_entry,live_sl,pnl_at_sl));
+            const double actual_risk=(risk_calc_ok ? MathMax(0.0,-pnl_at_sl) : 1.0e100);
+
+            double inventory_risk=0.0;
+            int inventory_count=0;
+            string inventory_reason="";
+            const bool inventory_ok=V28_BuildOwnedInventory(
+               inventory_risk,inventory_count,inventory_reason);
+            const double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+            const double aggregate_cap_money=equity*
+               intent.aggregate_cap_percent/100.0;
+            const double individual_tolerance=MathMax(
+               0.01,intent.max_risk_money*0.001);
+            const double aggregate_tolerance=MathMax(
+               0.01,aggregate_cap_money*0.001);
+            const bool risk_within_budget=(risk_calc_ok && inventory_ok &&
+               equity>0.0 &&
+               actual_risk<=intent.max_risk_money+individual_tolerance &&
+               inventory_risk<=aggregate_cap_money+aggregate_tolerance);
+
+            if(!risk_within_budget)
+            {
+               string risk_reason="Recovered fill failed post-execution risk validation";
+               if(!risk_calc_ok)
+                  risk_reason="Actual risk at the server SL could not be calculated after restart";
+               else if(!inventory_ok)
+                  risk_reason="Owned-position risk inventory is unreliable after restart: "+inventory_reason;
+               else if(actual_risk>intent.max_risk_money+individual_tolerance)
+                  risk_reason="Recovered fill exceeds its persisted individual risk budget";
+               else if(inventory_risk>aggregate_cap_money+aggregate_tolerance)
+                  risk_reason="Recovered fill exceeds the persisted aggregate risk ceiling";
+
+               string close_reason="";
+               if(!V28_ForceClosePosition(snapshot.position_ticket,InpSymbol,
+                     EA_MAGIC_NUMBER,InpMaxDeviationPoints,close_reason))
+               {
+                  g_v29_unresolved_intent=true;
+                  V28_BlockNewEntries("Execution or account state uncertain: "+risk_reason+
+                     " | emergency close not confirmed | "+close_reason);
+                  return false;
+               }
+
+               double residual_risk=0.0;
+               int residual_count=0;
+               string residual_reason="";
+               const bool residual_ok=V28_BuildOwnedInventory(
+                  residual_risk,residual_count,residual_reason);
+               const bool residual_within=(residual_ok && equity>0.0 &&
+                  residual_risk<=aggregate_cap_money+aggregate_tolerance);
+               if(!residual_within)
+                  risk_reason+="; residual account risk remains uncertain: "+residual_reason;
+               return V29_ConsumeRejectedIntent(intent,direction,pending_time,
+                  risk_reason,!residual_within);
+            }
+
+            V28_PositionPlan plan;
+            plan.position_identifier=snapshot.position_identifier;
+            plan.symbol=InpSymbol;
+            plan.direction=intent.direction;
+            plan.initial_entry=snapshot.average_fill_price;
+            plan.initial_sl=intent.stop_loss;
+            plan.initial_tp=intent.take_profit;
+            plan.initial_volume=snapshot.filled_volume;
+            plan.initial_risk_distance=MathAbs(
+               plan.initial_entry-plan.initial_sl);
+            plan.tp_mode=intent.tp_mode;
+            plan.be_trigger_r=intent.be_trigger_r;
+            plan.trailing_enabled=intent.trailing_enabled;
+            plan.trailing_atr_multiple=intent.trailing_atr_multiple;
+            plan.revision=(long)TimeLocal();
+            if(plan.position_identifier==0 ||
+               plan.initial_entry<=0.0 || plan.initial_sl<=0.0 ||
+               plan.initial_risk_distance<=0.0 ||
+               !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
+            {
+               g_v29_unresolved_intent=true;
+               V28_BlockNewEntries("Execution or account state uncertain: filled position plan could not be restored");
+               return false;
+            }
          }
       }
 
