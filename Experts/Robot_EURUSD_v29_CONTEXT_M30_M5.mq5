@@ -6208,31 +6208,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
 
    if(snapshot.state==V28_EXEC_REJECTED ||
       snapshot.state==V28_EXEC_CANCELLED)
-   {
-      intent.state=V29_INTENT_REJECTED;
-      if(!V29_SaveExecutionIntent(intent))
-      {
-         g_v29_unresolved_intent=true;
-         V28_BlockNewEntries("Execution or account state uncertain: rejected intent status could not be persisted");
-         return false;
-      }
-      g_last_entry_signal_time=pending_time;
-      g_pending_entry_signal_time=0;
-      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-      V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                         g_m30.direction,g_m30.bos_confirmation_time);
-      if(!V28_SaveCurrentM30Setup())
-      {
-         g_v29_unresolved_intent=true;
-         V28_BlockNewEntries("Execution or account state uncertain: rejected signal could not be committed");
-         return false;
-      }
-      g_v29_reconciliation_resolved=true;
-      V28_StoreActiveDirection();
-      PrintFormat("V29 recovered definitive non-fill after restart | setup=%I64u | order=%I64u | signal consumed",
-         g_m30.setup_id,intent.order_ticket);
-      return true;
-   }
+      return V29_ConsumeRejectedIntent(intent,direction,pending_time,
+         "Server confirmed the entry order was rejected or cancelled without a fill",false);
 
    g_v29_unresolved_intent=true;
    V28_BlockNewEntries("Execution or account state uncertain: server order is still pending or ambiguous");
