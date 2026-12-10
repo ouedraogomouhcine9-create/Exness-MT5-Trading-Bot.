@@ -583,9 +583,48 @@ bool V28_IsGlobalEntryBlocked()
       const string reason=StringSubstr(body,separator+1);
       if(reason=="CLEARED_AFTER_SERVER_RECONCILIATION")
       {
-         if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+         // Revalidate the clear marker under the same lock used by block
+         // writers. A stale read must never clear a newer safety block.
+         double clear_lock_lease=0.0;
+         if(!V29_AcquireBlockStateLock(clear_lock_lease))
             return true;
+
+         string latest_body;
+         const int latest_status=V29_ReadAtomicRecord(reason_file,latest_body);
+         const int latest_separator=(latest_status==1 ?
+            StringFind(latest_body,"|") : -1);
+         const string latest_reason=(latest_separator>=0 ?
+            StringSubstr(latest_body,latest_separator+1) : "");
+         if(latest_status!=1 ||
+            latest_reason!="CLEARED_AFTER_SERVER_RECONCILIATION" ||
+            (GlobalVariableCheck(reason_guard) &&
+             GlobalVariableGet(reason_guard)>0.0))
+         {
+            GlobalVariableSet(g_v28_entry_block_key,1.0);
+            GlobalVariableFlush();
+            V29_ReleaseBlockStateLock(clear_lock_lease);
+            return true;
+         }
+
+         if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
+         {
+            V29_ReleaseBlockStateLock(clear_lock_lease);
+            return true;
+         }
          GlobalVariableFlush();
+
+         // A lock-contention fallback may set this guard without owning the
+         // state lock. Recheck it before allowing the entry gate to open.
+         if(GlobalVariableCheck(reason_guard) &&
+            GlobalVariableGet(reason_guard)>0.0)
+         {
+            GlobalVariableSet(g_v28_entry_block_key,1.0);
+            GlobalVariableFlush();
+            V29_ReleaseBlockStateLock(clear_lock_lease);
+            return true;
+         }
+
+         V29_ReleaseBlockStateLock(clear_lock_lease);
          return false;
       }
       GlobalVariableSet(g_v28_entry_block_key,1.0);
@@ -7144,6 +7183,15 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          // Do not write after losing the lease; another owner can safely retry.
          reason="Entry lock ownership lost before OrderSend; signal remains pending";
          V28_LogTemporaryEntryBlock(reason);
+      }
+      else if(g_block_new_entries || V28_IsGlobalEntryBlocked())
+      {
+         // Recheck the durable account gate after acquiring/renewing the
+         // shared entry lock, immediately before persisting IN_PROGRESS.
+         reason="Global entry block became active during final locked validation";
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M5,"FINAL_VALIDATION","BLOCKED",reason,
+            "no OrderSend request was issued");
       }
       else
       {
