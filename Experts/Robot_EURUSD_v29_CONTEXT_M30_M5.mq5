@@ -4957,6 +4957,10 @@ bool V29_ReconstructPositionPlanFromHistory(const ulong magic_number,
       return false;
    g_v29_persistence_corrupt=true;
    g_v29_persistence_reason="Position plan recovered from history, but BE/trailing settings are unavailable; server SL retained";
+   V29_LogTradingEvent(symbol,0,direction,PERIOD_CURRENT,
+      "POSITION_PLAN","BLOCKED",g_v29_persistence_reason,
+      StringFormat("position=%I64u | original server SL retained | BE/trailing disabled",
+         position_identifier));
    PrintFormat("V29 POSITION PLAN RECOVERED FROM SERVER HISTORY | position=%I64u | original SL retained | BE/trailing not restored | new entries blocked",
                position_identifier);
    return true;
