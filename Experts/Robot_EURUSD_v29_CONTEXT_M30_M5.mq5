@@ -213,7 +213,7 @@ string V29_CursorStateFile(const string symbol,
 bool V29_SaveSetupSnapshot(const V28_PersistedSetup &setup)
 {
    const string body=StringFormat(
-      "%s|%I64u|%d|%I64d|%I64d|%I64d|%I64d|%I64d|%I64d|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%d|%d|%I64d|%d",
+      "%s|%I64u|%d|%I64d|%I64d|%I64d|%I64d|%I64d|%I64d|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%d|%d|%I64d|%d|%I64d",
       setup.symbol,setup.setup_id,setup.direction,
       (long)setup.created_at,(long)setup.timer_start_time,
       (long)setup.first_retest_at,(long)setup.confirmation_time,
@@ -5073,27 +5073,58 @@ datetime V29_LoadBarCursor(const string symbol,
                            const ENUM_TIMEFRAMES timeframe,
                            const int direction)
 {
-   const string key=V29_BarCursorKey(symbol,timeframe,direction);
-   if(GlobalVariableCheck(key))
+   const string file_name=V29_CursorStateFile(symbol,timeframe,direction);
+   string body;
+   const int file_status=V29_ReadAtomicRecord(file_name,body);
+   if(file_status<0) return 0;
+   if(file_status==1)
    {
-      const datetime saved=(datetime)GlobalVariableGet(key);
-      if(saved>0)
+      string fields[];
+      if(StringSplit(body,'|',fields)!=3 ||
+         (int)StringToInteger(fields[0])!=(int)timeframe ||
+         (int)StringToInteger(fields[1])!=direction)
       {
-         const int saved_shift=iBarShift(symbol,timeframe,saved,true);
-         if(saved_shift>=1)
-            return saved;
-         // Keep the cursor and wait for history; silently jumping to the
-         // latest candle would permanently discard the unprocessed interval.
+         g_v29_persistence_corrupt=true;
+         g_v29_persistence_reason="Bar cursor snapshot fields are incomplete or mismatched";
+         return 0;
+      }
+      const datetime saved=(datetime)StringToInteger(fields[2]);
+      if(saved<=0)
+      {
+         g_v29_persistence_corrupt=true;
+         g_v29_persistence_reason="Bar cursor snapshot contains an invalid timestamp";
+         return 0;
+      }
+      const int saved_shift=iBarShift(symbol,timeframe,saved,true);
+      if(saved_shift<1)
          PrintFormat("V29 cursor history unavailable | TF=%d | saved=%s",
                      (int)timeframe,TimeToString(saved,TIME_DATE|TIME_MINUTES));
-         return saved;
+      return saved;
+   }
+
+   // One-time migration from the former terminal-global cursor store.
+   const string legacy_key=V29_BarCursorKey(symbol,timeframe,direction);
+   if(GlobalVariableCheck(legacy_key))
+   {
+      const datetime legacy=(datetime)GlobalVariableGet(legacy_key);
+      if(legacy>0)
+      {
+         const string legacy_body=StringFormat("%d|%d|%I64d",
+            (int)timeframe,direction,(long)legacy);
+         if(!V29_WriteAtomicRecord(file_name,legacy_body))
+         {
+            g_v29_persistence_corrupt=true;
+            g_v29_persistence_reason="Legacy bar cursor could not be migrated to durable storage";
+            return 0;
+         }
+         return legacy;
       }
    }
+
+   // No file and no legacy cursor is a genuine first-start state.
    const datetime latest=iTime(symbol,timeframe,1);
    if(latest>0 && V29_SaveBarCursor(symbol,timeframe,direction,latest))
       return latest;
-   // A cursor that was not durably initialized must remain zero so OnTick
-   // can retry initialization; never treat an unsaved candle as processed.
    return 0;
 }
 
@@ -5102,25 +5133,71 @@ bool V29_SaveBarCursor(const string symbol,
                        const int direction,
                        const datetime bar_time)
 {
-   if(bar_time<=0) return false;
+   if(symbol=="" || bar_time<=0) return false;
    const string key=V29_BarCursorKey(symbol,timeframe,direction);
-   ResetLastError();
-   if(GlobalVariableSet(key,(double)bar_time)==0)
+   const string file_name=V29_CursorStateFile(symbol,timeframe,direction);
+   const string lock_base=V28_SetupKey(
+      symbol,StringFormat("CUR.%d.%d",(int)timeframe,direction));
+   double lease_value=0.0;
+   if(!V28_AcquireSetupWriteLock(lock_base,lease_value))
+      return false;
+
+   bool saved=false;
+   string body;
+   const int file_status=V29_ReadAtomicRecord(file_name,body);
+   if(file_status<0)
    {
-      PrintFormat("V29 cursor persistence FAILED | TF=%d | direction=%d | bar=%s | error=%d",
-                  (int)timeframe,direction,
-                  TimeToString(bar_time,TIME_DATE|TIME_MINUTES),GetLastError());
+      V28_ReleaseSetupWriteLock(lock_base,lease_value);
       return false;
    }
-   GlobalVariableFlush();
-   if(!GlobalVariableCheck(key) ||
-      (datetime)GlobalVariableGet(key)!=bar_time)
+   if(file_status==1)
    {
-      PrintFormat("V29 cursor persistence verification FAILED | TF=%d | direction=%d | bar=%s",
-                  (int)timeframe,direction,TimeToString(bar_time,TIME_DATE|TIME_MINUTES));
+      string fields[];
+      if(StringSplit(body,'|',fields)!=3 ||
+         (int)StringToInteger(fields[0])!=(int)timeframe ||
+         (int)StringToInteger(fields[1])!=direction)
+      {
+         g_v29_persistence_corrupt=true;
+         g_v29_persistence_reason="Bar cursor snapshot identity mismatch during write";
+         V28_ReleaseSetupWriteLock(lock_base,lease_value);
+         return false;
+      }
+      const datetime current=(datetime)StringToInteger(fields[2]);
+      if(current>bar_time)
+      {
+         PrintFormat("V29 cursor regression rejected | TF=%d | direction=%d | current=%s | incoming=%s",
+            (int)timeframe,direction,
+            TimeToString(current,TIME_DATE|TIME_MINUTES),
+            TimeToString(bar_time,TIME_DATE|TIME_MINUTES));
+         V28_ReleaseSetupWriteLock(lock_base,lease_value);
+         return false;
+      }
+      if(current==bar_time)
+      {
+         V28_ReleaseSetupWriteLock(lock_base,lease_value);
+         return true;
+      }
+   }
+   else if(GlobalVariableCheck(key) &&
+           (datetime)GlobalVariableGet(key)>bar_time)
+   {
+      V28_ReleaseSetupWriteLock(lock_base,lease_value);
       return false;
    }
-   return true;
+
+   const string next_body=StringFormat("%d|%d|%I64d",
+      (int)timeframe,direction,(long)bar_time);
+   saved=V29_WriteAtomicRecord(file_name,next_body);
+   if(saved)
+   {
+      // Keep the old terminal-global value as a cache/rollback aid only.
+      if(GlobalVariableSet(key,(double)bar_time)==0)
+         Print("V29 WARNING: durable cursor saved, but legacy terminal-global cache could not be updated.");
+      else
+         GlobalVariableFlush();
+   }
+   V28_ReleaseSetupWriteLock(lock_base,lease_value);
+   return saved;
 }
 
 bool V29_GetNextClosedBarAfter(const string symbol,
@@ -6150,6 +6227,9 @@ int OnInit()
       g_last_m30_closed_bar[side]=V29_LoadBarCursor(InpSymbol,PERIOD_M30,direction);
       g_last_m5_closed_bar[side]=V29_LoadBarCursor(InpSymbol,PERIOD_M5,direction);
    }
+
+   if(g_v29_persistence_corrupt)
+      V28_BlockNewEntries(g_v29_persistence_reason);
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                            InpMaxDeviationPoints))
