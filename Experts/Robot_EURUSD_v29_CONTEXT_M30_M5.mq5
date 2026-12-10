@@ -773,7 +773,12 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    setup.symbol=symbol;
    setup.setup_id=(ulong)GlobalVariableGet(base+".id");
    setup.direction=(int)GlobalVariableGet(base+".dir");
-   if(setup.direction!=direction) return false;
+   if(setup.direction!=direction)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 setup direction does not match its storage key";
+      return false;
+   }
    setup.created_at=(datetime)GlobalVariableGet(base+".created");
    setup.timer_start_time=(datetime)GlobalVariableGet(base+".timer");
    setup.first_retest_at=(datetime)GlobalVariableGet(base+".retest");
@@ -790,12 +795,21 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    setup.entry_status=(int)GlobalVariableGet(base+".entry");
    // Backward compatibility: older valid setup snapshots have no multi-entry fields.
    // Preserve their terminal entry status; never silently reopen an old execution.
-   if(GlobalVariableCheck(base+".lastsignal") &&
-      GlobalVariableCheck(base+".entrycount"))
+   const bool has_last_signal=GlobalVariableCheck(base+".lastsignal");
+   const bool has_entry_count=GlobalVariableCheck(base+".entrycount");
+   const bool has_pending_signal=GlobalVariableCheck(base+".pending");
+   if(has_last_signal!=has_entry_count ||
+      (has_pending_signal && (!has_last_signal || !has_entry_count)))
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy M30 multi-entry metadata is incomplete";
+      return false;
+   }
+   if(has_last_signal && has_entry_count)
    {
       setup.last_entry_signal_time=(datetime)GlobalVariableGet(base+".lastsignal");
       setup.entry_count=(int)GlobalVariableGet(base+".entrycount");
-      setup.pending_entry_signal_time=(datetime)(GlobalVariableCheck(base+".pending") ? GlobalVariableGet(base+".pending") : 0.0);
+      setup.pending_entry_signal_time=(datetime)(has_pending_signal ? GlobalVariableGet(base+".pending") : 0.0);
    }
    else
    {
@@ -4670,7 +4684,9 @@ bool V28_SavePositionPlan(const ulong magic_number,
    if(GlobalVariableSet(base+".trail",(plan.trailing_enabled ? 1.0 : 0.0))==0)
       return false;
    if(GlobalVariableSet(base+".atr",plan.trailing_atr_multiple)==0) return false;
-   if(GlobalVariableSet(revision_key,(double)TimeLocal())==0) return false;
+   const long next_revision=(long)TimeLocal()*1000000+
+      (long)(GetMicrosecondCount()%1000000);
+   if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
 
    GlobalVariableFlush();
    return true;
@@ -4705,6 +4721,13 @@ bool V28_LoadPositionPlan(const ulong magic_number,
       return false;
    }
 
+   const double revision_before=GlobalVariableGet(base+".rev");
+   if(revision_before<=0.0)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy position plan has an invalid commit marker";
+      return false;
+   }
    plan.position_identifier=position_identifier;
    plan.symbol=symbol;
    plan.initial_entry=GlobalVariableGet(base+".entry");
@@ -4717,7 +4740,14 @@ bool V28_LoadPositionPlan(const ulong magic_number,
    plan.be_trigger_r=GlobalVariableGet(base+".be");
    plan.trailing_enabled=(GlobalVariableGet(base+".trail")>0.5);
    plan.trailing_atr_multiple=GlobalVariableGet(base+".atr");
-   plan.revision=(long)GlobalVariableGet(base+".rev");
+   const double revision_after=GlobalVariableGet(base+".rev");
+   if(revision_after<=0.0 || revision_after!=revision_before)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="Legacy position plan changed during read";
+      return false;
+   }
+   plan.revision=(long)revision_after;
 
    if(plan.revision<=0 || plan.initial_entry<=0.0 ||
       plan.initial_sl<=0.0 || plan.initial_volume<=0.0 ||
@@ -5744,7 +5774,9 @@ bool V29_ReconcilePendingIntent(const int direction)
       g_pending_entry_signal_time=0;
       g_setup_entry_status=V28_ENTRY_UNPROCESSED;
       V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                         g_m30.direction,g_m30.bos_confirmation_time);
+                         g_m30.direction,
+                         (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
+                                                      g_m30.bos_confirmation_time));
       if(!V28_SaveCurrentM30Setup())
       {
          g_v29_unresolved_intent=true;
@@ -6728,7 +6760,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                g_pending_entry_signal_time=0;
                g_setup_entry_status=V28_ENTRY_UNPROCESSED;
                V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                                  g_m30.direction,g_m30.bos_confirmation_time);
+                                  g_m30.direction,
+                                  (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
+                                                               g_m30.bos_confirmation_time));
             }
             else
                g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
