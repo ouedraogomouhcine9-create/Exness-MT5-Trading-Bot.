@@ -5827,6 +5827,45 @@ bool V28_RestoreM30Setup(const int direction)
    return true;
 }
 
+bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
+                                   const int direction,
+                                   const datetime pending_time,
+                                   const string reason,
+                                   const bool keep_global_block)
+{
+   intent.state=V29_INTENT_REJECTED;
+   if(!V29_SaveExecutionIntent(intent))
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: rejected execution intent could not be persisted");
+      return false;
+   }
+
+   g_last_entry_signal_time=pending_time;
+   g_pending_entry_signal_time=0;
+   g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+   V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+      g_m30.direction,
+      (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
+                                   g_m30.bos_confirmation_time));
+   if(!V28_SaveCurrentM30Setup())
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: rejected signal could not be committed");
+      return false;
+   }
+
+   g_v29_reconciliation_resolved=true;
+   V28_StoreActiveDirection();
+   V29_LogTradingEvent(InpSymbol,g_m30.setup_id,direction,
+      PERIOD_M5,"ORDER_RECOVERY","REJECTED",reason,
+      "server fill was closed or rejected during restart reconciliation");
+   if(keep_global_block)
+      V28_BlockNewEntries(reason);
+   Print("V29 recovered execution was rejected and the M5 signal was consumed: "+reason);
+   return true;
+}
+
 bool V29_ReconcilePendingIntentUnlocked(const int direction)
 {
    V28_ActivateDirection(direction);
