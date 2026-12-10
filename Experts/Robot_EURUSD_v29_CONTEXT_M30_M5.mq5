@@ -4032,6 +4032,20 @@ int V29_LoadExecutionIntent(const string symbol,
    return 1;
 }
 
+bool V29_AddUniqueIntentOrder(const ulong ticket,
+                              ulong &candidate_orders[],
+                              int &candidate_count)
+{
+   if(ticket==0) return true;
+   for(int i=0;i<candidate_count;i++)
+      if(candidate_orders[i]==ticket) return true;
+   if(candidate_count>=8) return false;
+   if(ArrayResize(candidate_orders,candidate_count+1)!=candidate_count+1)
+      return false;
+   candidate_orders[candidate_count++]=ticket;
+   return true;
+}
+
 bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
 {
    const datetime from_time=intent.created_at-30;
@@ -4040,11 +4054,17 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
       return false;
    const ENUM_ORDER_TYPE wanted=(intent.direction==1 ?
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   const ENUM_DEAL_TYPE wanted_deal=(intent.direction==1 ?
+      DEAL_TYPE_BUY : DEAL_TYPE_SELL);
+   const ENUM_POSITION_TYPE wanted_position=(intent.direction==1 ?
+      POSITION_TYPE_BUY : POSITION_TYPE_SELL);
    const string expected_comment=StringFormat("V29%I64u%I64d",
       intent.setup_id,(long)intent.signal_time);
-   ulong candidate=0;
-   int candidates=0;
+   ulong candidate_orders[];
+   ArrayResize(candidate_orders,0);
+   int candidate_count=0;
 
+   // Search active orders first.
    for(int i=0;i<OrdersTotal();i++)
    {
       const ulong ticket=OrderGetTicket(i);
@@ -4055,9 +4075,11 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
          OrderGetString(ORDER_COMMENT)!=expected_comment ||
          (datetime)OrderGetInteger(ORDER_TIME_SETUP)<from_time)
          continue;
-      candidate=ticket;
-      candidates++;
+      if(!V29_AddUniqueIntentOrder(ticket,candidate_orders,candidate_count))
+         return false;
    }
+
+   // Search historical orders.
    for(int i=0;i<HistoryOrdersTotal();i++)
    {
       const ulong ticket=HistoryOrderGetTicket(i);
@@ -4068,19 +4090,67 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
          HistoryOrderGetString(ticket,ORDER_COMMENT)!=expected_comment ||
          (datetime)HistoryOrderGetInteger(ticket,ORDER_TIME_SETUP)<from_time)
          continue;
-      if(candidate!=0 && candidate!=ticket) { candidates++; continue; }
-      candidate=ticket;
-      candidates++;
+      if(!V29_AddUniqueIntentOrder(ticket,candidate_orders,candidate_count))
+         return false;
    }
-   if(candidates!=1 || candidate==0)
-      return false;
 
-   intent.order_ticket=candidate;
+   // Deals may survive even when the matching order response was not saved.
    for(int i=0;i<HistoryDealsTotal();i++)
    {
       const ulong deal=HistoryDealGetTicket(i);
       if(deal==0) return false;
-      if((ulong)HistoryDealGetInteger(deal,DEAL_ORDER)==candidate &&
+      if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=EA_MAGIC_NUMBER ||
+         HistoryDealGetString(deal,DEAL_SYMBOL)!=intent.symbol ||
+         HistoryDealGetString(deal,DEAL_COMMENT)!=expected_comment ||
+         (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)!=wanted_deal ||
+         (datetime)HistoryDealGetInteger(deal,DEAL_TIME)<from_time)
+         continue;
+      const ulong order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+      if(!V29_AddUniqueIntentOrder(order,candidate_orders,candidate_count))
+         return false;
+   }
+
+   // Also search live positions, then link them back through their history.
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      const ulong position_ticket=PositionGetTicket(i);
+      if(position_ticket==0) return false;
+      if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER ||
+         PositionGetString(POSITION_SYMBOL)!=intent.symbol ||
+         (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE)!=wanted_position ||
+         PositionGetString(POSITION_COMMENT)!=expected_comment ||
+         (datetime)PositionGetInteger(POSITION_TIME)<from_time)
+         continue;
+      const ulong position_id=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      if(position_id==0 || !HistorySelectByPosition(position_id))
+         return false;
+      for(int j=0;j<HistoryDealsTotal();j++)
+      {
+         const ulong deal=HistoryDealGetTicket(j);
+         if(deal==0) return false;
+         if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==EA_MAGIC_NUMBER &&
+            HistoryDealGetString(deal,DEAL_SYMBOL)==intent.symbol &&
+            (ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)==position_id)
+         {
+            const ulong order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+            if(!V29_AddUniqueIntentOrder(order,candidate_orders,candidate_count))
+               return false;
+         }
+      }
+   }
+
+   if(candidate_count!=1)
+      return false;
+   intent.order_ticket=candidate_orders[0];
+
+   // Refresh the full history window after any HistorySelectByPosition call.
+   if(!HistorySelect(from_time,now))
+      return false;
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0) return false;
+      if((ulong)HistoryDealGetInteger(deal,DEAL_ORDER)==intent.order_ticket &&
          (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==EA_MAGIC_NUMBER &&
          HistoryDealGetString(deal,DEAL_SYMBOL)==intent.symbol)
       {
