@@ -3455,11 +3455,22 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
 
    double remaining_sl=0.0;
    if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
-                                  remaining_sl))
+                                  remaining_sl) &&
+      PositionSelectByTicket(position_ticket))
    {
-      outcome.protection_confirmed=true;
-      outcome.reason="Emergency close was incomplete, but remaining position is protected";
-      return true;
+      const double remaining_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+      const bool remaining_sl_meets_intended=
+         (live_type==POSITION_TYPE_BUY ?
+            (remaining_sl>=intended_sl-sl_tolerance &&
+             remaining_sl<remaining_entry) :
+            (remaining_sl<=intended_sl+sl_tolerance &&
+             remaining_sl>remaining_entry));
+      if(remaining_sl_meets_intended)
+      {
+         outcome.protection_confirmed=true;
+         outcome.reason="Emergency close incomplete; remaining volume retains intended structural SL";
+         return true;
+      }
    }
 
    outcome.block_new_entries=true;
