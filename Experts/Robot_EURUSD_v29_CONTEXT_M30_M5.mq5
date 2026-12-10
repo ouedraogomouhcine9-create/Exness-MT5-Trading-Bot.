@@ -46,6 +46,8 @@ struct V28_PersistedSetup
    int state;
    int retest_confirmation_mode;
    int entry_status;
+   datetime last_entry_signal_time;
+   int entry_count;
    long revision;
 };
 
@@ -255,7 +257,8 @@ bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
       setup.retest_zone_high<setup.retest_zone_low ||
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
-      setup.entry_status>V28_ENTRY_EXPIRED)
+      setup.entry_status>V28_ENTRY_EXPIRED ||
+      setup.last_entry_signal_time<0 || setup.entry_count<0)
       return false;
 
    const string base=V28_SetupKey(setup.symbol,(setup.direction==V28_SETUP_BUY ? "B" : "L"));
@@ -285,6 +288,8 @@ bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
    if(GlobalVariableSet(base+".state",(double)setup.state)==0) return false;
    if(GlobalVariableSet(base+".confirm",(double)setup.retest_confirmation_mode)==0) return false;
    if(GlobalVariableSet(base+".entry",(double)setup.entry_status)==0) return false;
+   if(GlobalVariableSet(base+".lastsignal",(double)setup.last_entry_signal_time)==0) return false;
+   if(GlobalVariableSet(base+".entrycount",(double)setup.entry_count)==0) return false;
 
    // Commit marker is made valid only after every field was written.
    if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
@@ -333,6 +338,13 @@ bool V28_SaveSetup(const V28_PersistedSetup &setup)
              setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
              setup.entry_status!=V28_ENTRY_EXECUTED &&
              setup.entry_status!=V28_ENTRY_REJECTED) ||
+            (setup.last_entry_signal_time<current.last_entry_signal_time) ||
+            (current.entry_status!=V28_ENTRY_UNPROCESSED &&
+             current.entry_status!=V28_ENTRY_IN_PROGRESS &&
+             setup.entry_status!=current.entry_status &&
+             !(setup.last_entry_signal_time>current.last_entry_signal_time &&
+               setup.entry_count>current.entry_count &&
+               setup.entry_status==V28_ENTRY_UNPROCESSED)) ||
             (incoming_phase_rank<current_phase_rank) ||
             ((current.state==V28_STATE_CANCELLED ||
               current.state==V28_STATE_EXPIRED) && incoming_active));
@@ -390,6 +402,19 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    setup.state=(int)GlobalVariableGet(base+".state");
    setup.retest_confirmation_mode=(int)GlobalVariableGet(base+".confirm");
    setup.entry_status=(int)GlobalVariableGet(base+".entry");
+   // Backward compatibility: older valid setup snapshots have no multi-entry fields.
+   // Preserve their terminal entry status; never silently reopen an old execution.
+   if(GlobalVariableCheck(base+".lastsignal") &&
+      GlobalVariableCheck(base+".entrycount"))
+   {
+      setup.last_entry_signal_time=(datetime)GlobalVariableGet(base+".lastsignal");
+      setup.entry_count=(int)GlobalVariableGet(base+".entrycount");
+   }
+   else
+   {
+      setup.last_entry_signal_time=0;
+      setup.entry_count=(setup.entry_status==V28_ENTRY_EXECUTED ? 1 : 0);
+   }
    const double revision_after=GlobalVariableGet(base+".rev");
    setup.revision=(long)revision_after;
 
@@ -409,7 +434,8 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
       setup.retest_zone_high<setup.retest_zone_low ||
       setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
       setup.entry_status<V28_ENTRY_UNPROCESSED ||
-      setup.entry_status>V28_ENTRY_EXPIRED)
+      setup.entry_status>V28_ENTRY_EXPIRED ||
+      setup.last_entry_signal_time<0 || setup.entry_count<0)
       return false;
 
    return true;
@@ -4447,7 +4473,7 @@ input string InpSymbol="EURUSD";
 input bool   InpEnableNewEntries=false;
 input double InpRiskPercent=0.50;
 input double InpAggregateRiskCapPercent=1.50;
-input int    InpMaxOpenPositions=1;
+input int    InpMaxOpenPositions=3; // Point 18: three concurrent EA positions by default
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=10.0;
 input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
@@ -4504,6 +4530,10 @@ V28_M30Setup g_m30_by_direction[2];
 V28_M5Trigger g_m5_by_direction[2];
 int g_entry_status_by_direction[2]={V28_ENTRY_UNPROCESSED,V28_ENTRY_UNPROCESSED};
 datetime g_restored_activation_by_direction[2]={0,0};
+datetime g_last_entry_signal_time_by_direction[2]={0,0};
+int g_entry_count_by_direction[2]={0,0};
+datetime g_last_entry_signal_time=0;
+int g_entry_count=0;
 int g_active_setup_direction=0;
 V28_MarketBias g_h4_bias=V28_BIAS_NEUTRAL;
 
@@ -4532,6 +4562,8 @@ void V28_ActivateDirection(const int direction)
    g_m5=g_m5_by_direction[index];
    g_setup_entry_status=g_entry_status_by_direction[index];
    g_restored_activation_time=g_restored_activation_by_direction[index];
+   g_last_entry_signal_time=g_last_entry_signal_time_by_direction[index];
+   g_entry_count=g_entry_count_by_direction[index];
    g_active_setup_direction=direction;
 }
 
@@ -4545,6 +4577,8 @@ void V28_StoreActiveDirection()
    g_m5_by_direction[index]=g_m5;
    g_entry_status_by_direction[index]=g_setup_entry_status;
    g_restored_activation_by_direction[index]=g_restored_activation_time;
+   g_last_entry_signal_time_by_direction[index]=g_last_entry_signal_time;
+   g_entry_count_by_direction[index]=g_entry_count;
 }
 
 void V28_BlockNewEntries(const string reason)
@@ -4685,6 +4719,8 @@ bool V28_SaveCurrentM30Setup()
    p.retest_zone_high=g_m30.retest_zone_high;
    p.retest_confirmation_mode=g_m30.retest_confirmation_mode;
    p.entry_status=g_setup_entry_status;
+   p.last_entry_signal_time=g_last_entry_signal_time;
+   p.entry_count=g_entry_count;
 
    if(g_m30.phase==V28_M30_POST_WICK) p.state=V28_STATE_POST_WICK;
    else if(g_m30.phase==V28_M30_WAIT_RETEST) p.state=V28_STATE_WAITING_RETEST;
@@ -4767,6 +4803,8 @@ bool V28_RestoreM30Setup(const int direction)
    g_m30.retest_zone_high=p.retest_zone_high;
    g_m30.retest_confirmation_mode=p.retest_confirmation_mode;
    g_setup_entry_status=p.entry_status;
+   g_last_entry_signal_time=p.last_entry_signal_time;
+   g_entry_count=p.entry_count;
    if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
    {
       // The previous terminal session may have stopped during OrderSend.
@@ -5002,6 +5040,8 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
       if(started)
       {
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         g_last_entry_signal_time=0;
+         g_entry_count=0;
          V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
                             g_m30.direction,g_m30.bos_confirmation_time);
          V28_SaveCurrentM30Setup();
@@ -5031,6 +5071,10 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          g_m30.retest_zone_low=g_m30.bos_level;
          g_m30.retest_zone_high=g_m30.bos_level;
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         g_last_entry_signal_time=0;
+         g_entry_count=0;
+         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                            g_m30.direction,g_m30.bos_confirmation_time);
          V28_SaveCurrentM30Setup();
          PrintFormat("V29 M30 wick-only branch | id=%I64u",g_m30.setup_id);
          return true;
@@ -5589,13 +5633,24 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             V28_BlockNewEntries("Execution or account state uncertain");
             Print("V29 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
          }
-         g_setup_entry_status=V28_ENTRY_EXECUTED;
+         // Consume this exact M5 signal durably, then re-arm M5 for a distinct
+         // pivot. The original M30 activation/expiry clock is not extended.
+         g_last_entry_signal_time=g_m5.signal_time;
+         g_entry_count++;
+         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
+                            g_m30.direction,g_m30.bos_confirmation_time);
          if(!V28_SaveCurrentM30Setup())
          {
+            // The server fill is real; if its consumed-signal marker cannot
+            // be persisted, fail closed rather than risk a duplicate entry.
             V28_BlockNewEntries("Execution or account state uncertain");
-            Print("V29 CRITICAL: executed position found, but final setup status could not be persisted. New entries blocked.");
+            Print("V29 CRITICAL: filled entry signal could not be durably consumed. New entries blocked.");
          }
-         Print("V29 execution: "+execution.reason);
+         PrintFormat("V29 execution recorded | setup=%I64u | entry_count=%d | signal=%s | %s",
+                     g_m30.setup_id,g_entry_count,
+                     TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
+                     execution.reason);
          }
       }
       else
@@ -5673,6 +5728,10 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    datetime fresh_pivot_after=activation;
    if(g_restored_activation_time>fresh_pivot_after)
       fresh_pivot_after=g_restored_activation_time;
+   // Each additional entry requires a genuinely new M5 pivot after the
+   // previous entry signal, while retaining the original M30 activation.
+   if(g_last_entry_signal_time>fresh_pivot_after)
+      fresh_pivot_after=g_last_entry_signal_time;
 
    const bool signal_confirmed=V28_ProcessM5Trigger(
       InpSymbol,g_m30.setup_id,g_m30.direction,activation,
@@ -5825,6 +5884,8 @@ int OnInit()
       V28_ResetM5Trigger(g_m5_by_direction[side],InpSymbol,0,0,0);
       g_entry_status_by_direction[side]=V28_ENTRY_UNPROCESSED;
       g_restored_activation_by_direction[side]=0;
+      g_last_entry_signal_time_by_direction[side]=0;
+      g_entry_count_by_direction[side]=0;
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
