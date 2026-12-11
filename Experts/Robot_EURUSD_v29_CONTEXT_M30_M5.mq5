@@ -1080,38 +1080,21 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    return true;
 }
 
-bool V28_UpdateSetupEntryStatusUnlocked(const string symbol,const int direction,const int new_status)
+bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const int new_status)
 {
    if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) ||
       new_status<V28_ENTRY_UNPROCESSED ||
       new_status>V28_ENTRY_EXPIRED)
       return false;
 
-   const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
-   const string revision_key=base+".rev";
-   if(!GlobalVariableCheck(revision_key) ||
-      !GlobalVariableCheck(base+".id"))
+   // Update through the same locked, versioned snapshot path as every other
+   // setup mutation. Directly editing only legacy Global Variables would
+   // leave an existing atomic snapshot stale and it would win on next load.
+   V28_PersistedSetup setup;
+   if(!V28_LoadSetup(symbol,direction,setup))
       return false;
-
-   // Fail closed if the terminal stops between the two writes.
-   if(GlobalVariableSet(revision_key,0.0)==0) return false;
-   if(GlobalVariableSet(base+".entry",(double)new_status)==0) return false;
-   if(GlobalVariableSet(revision_key,(double)TimeLocal())==0) return false;
-   GlobalVariableFlush();
-   return true;
-}
-
-bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const int new_status)
-{
-   if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL))
-      return false;
-   const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
-   double lease_value=0.0;
-   if(!V28_AcquireSetupWriteLock(base,lease_value))
-      return false;
-   const bool saved=V28_UpdateSetupEntryStatusUnlocked(symbol,direction,new_status);
-   V28_ReleaseSetupWriteLock(base,lease_value);
-   return saved;
+   setup.entry_status=new_status;
+   return V28_SaveSetup(setup);
 }
 
 #endif // V28_EA_ACCOUNT_COORDINATION_MQH
