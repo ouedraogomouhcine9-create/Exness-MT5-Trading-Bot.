@@ -5623,7 +5623,7 @@ enum V29_M5TriggerExpiryMode
 };
 
 input string InpSymbol="EURUSD";
-input bool   InpEnableNewEntries=false;
+input bool   InpEnableNewEntries=true;
 input double InpRiskPercent=0.50;
 input double InpAggregateRiskCapPercent=1.50;
 input int    InpMaxOpenPositions=3; // Point 18: three concurrent EA positions by default
@@ -5700,8 +5700,8 @@ bool g_magic_approved=false;
 int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
 datetime g_restored_activation_time=0;
 int g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
-datetime g_last_entry_wait_log=0;
-string g_last_entry_wait_reason="";
+datetime g_last_entry_wait_log_by_direction[2]={0,0};
+string g_last_entry_wait_reason_by_direction[2]={"",""};
 
 // The processing engine uses one active context at a time. BUY and SELL
 // retain independent setup, trigger, status and restart-activation state.
@@ -5901,17 +5901,22 @@ bool V28_SaveCurrentM30Setup()
 
 void V28_LogTemporaryEntryBlock(const string reason)
 {
+   const int index=V28_DirectionIndex(g_active_setup_direction);
    const datetime now=TimeCurrent();
-   if(reason!=g_last_entry_wait_reason ||
-      now<=0 || g_last_entry_wait_log<=0 ||
-      now-g_last_entry_wait_log>=60)
+   const bool reason_changed=(reason!=g_last_entry_wait_reason_by_direction[index]);
+   const bool interval_elapsed=(now>0 &&
+      (g_last_entry_wait_log_by_direction[index]<=0 ||
+       now-g_last_entry_wait_log_by_direction[index]>=60));
+   if(reason_changed || interval_elapsed)
    {
-      Print("V29 entry waiting (signal remains eligible): "+reason);
+      const string side=(g_active_setup_direction==V28_SETUP_BUY ? "BUY" : "SELL");
+      Print("V29 "+side+" entry waiting (signal remains eligible): "+reason);
       V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
          PERIOD_M5,"ENTRY_GATE","WAIT",reason,
-         "confirmed signal remains eligible only while fresh");
-      g_last_entry_wait_reason=reason;
-      g_last_entry_wait_log=now;
+         "direction-specific throttle; confirmed signal remains eligible only while fresh");
+      g_last_entry_wait_reason_by_direction[index]=reason;
+      if(now>0)
+         g_last_entry_wait_log_by_direction[index]=now;
    }
 }
 
@@ -6808,6 +6813,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       // Keep the confirmed signal pending. If the user enables entries
       // later, OnTick can process it while it is still fresh.
+      V28_LogTemporaryEntryBlock("New entries disabled by InpEnableNewEntries=false");
       return false;
    }
 
@@ -6821,8 +6827,18 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       V28_LogTemporaryEntryBlock("Startup reconciliation is waiting for the shared entry lock");
       return false;
    }
-   if(g_block_new_entries || V28_IsGlobalEntryBlocked() || g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
+   if(g_block_new_entries || V28_IsGlobalEntryBlocked())
+   {
+      V28_LogTemporaryEntryBlock("Global entry gate is active; new entries remain blocked");
       return false;
+   }
+   if(g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
+   {
+      V28_LogTemporaryEntryBlock(StringFormat(
+         "Current setup is not eligible for execution (entry_status=%d)",
+         g_setup_entry_status));
+      return false;
+   }
 
    if(g_account.login<=0 ||
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
@@ -7050,9 +7066,16 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       // Do not rewrite the persisted record from stale local RAM: it may
       // contain a cancellation/expiry written by another EA instance.
-      g_m30.phase=V28_M30_INVALID;
+      g_m30.phase=(persisted_setup.state==V28_STATE_EXPIRED ?
+         V28_M30_EXPIRED : V28_M30_INVALID);
       g_m5.state=V28_M5_CANCELLED;
-      g_setup_entry_status=V28_ENTRY_REJECTED;
+      g_setup_entry_status=(persisted_setup.state==V28_STATE_EXPIRED ?
+         V28_ENTRY_EXPIRED : V28_ENTRY_REJECTED);
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M5,"PERSISTED_SETUP","BLOCKED",
+         "Persisted M30 setup is no longer waiting for an M5 entry",
+         StringFormat("persisted_state=%d; stale local entry was not submitted",
+            (int)persisted_setup.state));
       V28_ReleaseEntryLock();
       return false;
    }
@@ -7061,6 +7084,12 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       g_setup_entry_status=persisted_setup.entry_status;
       if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
          V28_BlockNewEntries("Another instance has an unresolved IN_PROGRESS setup");
+      else
+         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+            PERIOD_M5,"PERSISTED_SETUP","BLOCKED",
+            "Persisted entry status is not UNPROCESSED",
+            StringFormat("persisted_entry_status=%d; no order request was sent",
+               (int)persisted_setup.entry_status));
       V28_ReleaseEntryLock();
       return false;
    }
@@ -7090,8 +7119,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       if(!V28_SaveSetup(persisted_setup))
          V28_BlockNewEntries("Could not persist M30-invalidated setup under entry lock");
       g_m30.phase=V28_M30_INVALID;
+      g_m30.reason="Protected M30 structure invalidated during final locked validation";
       g_m5.state=V28_M5_CANCELLED;
       g_setup_entry_status=V28_ENTRY_REJECTED;
+      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         PERIOD_M30,"FINAL_VALIDATION","REJECTED",g_m30.reason,
+         StringFormat("closed_m30=%s; no order request was sent",
+            TimeToString(locked_m30_bar.time,TIME_DATE|TIME_MINUTES)));
       V28_ReleaseEntryLock();
       return false;
    }
