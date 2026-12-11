@@ -5658,7 +5658,7 @@ enum V29_M5TriggerExpiryMode
    V29_M5_EXPIRY_036_BARS=2  // 36 bougies M5 = 3 heures
 };
 
-input string InpSymbol="EURUSD";
+input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
 input double InpRiskPercent=0.50;
 input double InpAggregateRiskCapPercent=1.50;
