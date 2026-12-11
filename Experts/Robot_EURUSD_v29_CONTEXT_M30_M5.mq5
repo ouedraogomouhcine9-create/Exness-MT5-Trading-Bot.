@@ -5853,6 +5853,19 @@ bool V28_BuildOwnedInventory(double &risk_money,int &count)
    return true;
 }
 
+// Diagnostic overload used by startup reconciliation. Keep the two-argument
+// API for existing entry paths while exposing a reason to recovery callers.
+bool V28_BuildOwnedInventory(double &risk_money,int &count,string &reason)
+{
+   reason="";
+   if(!V28_BuildOwnedInventory(risk_money,count))
+   {
+      reason="Could not read every owned position or calculate its risk at the server SL";
+      return false;
+   }
+   return true;
+}
+
 //+------------------------------------------------------------------+
 //| M30 setup persistence                                            |
 //+------------------------------------------------------------------+
