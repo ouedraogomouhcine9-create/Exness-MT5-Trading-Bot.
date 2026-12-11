@@ -482,7 +482,8 @@ bool V28_InitEntryLock(const ulong magic_number)
 // account history and explicitly clears the corresponding MT5 Global Variable.
 bool V29_AcquireBlockStateLock(double &lease_value)
 {
-   const string lock_key=StringFormat("V29.BLOCK.LOCK.%u.%u",
+   const string lock_key=StringFormat("V29.BLOCK.LOCK.%I64d.%u.%u",
+      AccountInfoInteger(ACCOUNT_LOGIN),
       V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
       V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)));
    // Create the temporary lock only when it does not yet exist.
@@ -503,7 +504,8 @@ bool V29_AcquireBlockStateLock(double &lease_value)
 
 void V29_ReleaseBlockStateLock(const double lease_value)
 {
-   const string lock_key=StringFormat("V29.BLOCK.LOCK.%u.%u",
+   const string lock_key=StringFormat("V29.BLOCK.LOCK.%I64d.%u.%u",
+      AccountInfoInteger(ACCOUNT_LOGIN),
       V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
       V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)));
    GlobalVariableSetOnCondition(lock_key,0.0,lease_value);
