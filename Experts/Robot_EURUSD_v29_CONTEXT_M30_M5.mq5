@@ -345,7 +345,7 @@ bool V29_LogTradingEvent(const string symbol,
    {
       if(GlobalVariableSet(dedup_variable,
          (double)MathMax(1,(int)TimeLocal()))>0)
-         GlobalVariableFlush();
+         GlobalVariablesFlush();
       else
          Print("V29 JOURNAL WARNING | event saved but dedup marker could not be written.");
    }
@@ -459,7 +459,7 @@ bool V28_InitEntryLock(const ulong magic_number)
          PrintFormat("V29 ENTRY BLOCK INIT FAILED | error=%d",GetLastError());
          return false;
       }
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
    }
 
    if(!GlobalVariableCheck(g_v28_lock_key))
@@ -470,7 +470,7 @@ bool V28_InitEntryLock(const ulong magic_number)
          PrintFormat("V29 LOCK INIT FAILED | error=%d",GetLastError());
          return false;
       }
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
    }
    g_v28_lock_owned=false;
    g_v28_lock_lease_value=0.0;
@@ -528,7 +528,7 @@ bool V28_SetGlobalEntryBlock(const string reason)
       GlobalVariableSet(reason_guard,1.0);
       GlobalVariableSet(g_v28_entry_block_key,
                         (double)MathMax(1,(int)TimeLocal()));
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       Print("V29 CRITICAL: block-state lock unavailable; fail-closed terminal gate activated.");
       return false;
    }
@@ -541,7 +541,7 @@ bool V28_SetGlobalEntryBlock(const string reason)
       GlobalVariableSet(reason_guard,1.0);
       GlobalVariableSet(g_v28_entry_block_key,
                         (double)MathMax(1,(int)TimeLocal()));
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       V29_ReleaseBlockStateLock(block_lock_lease);
       Print("V29 WARNING: global block reason could not be saved to durable diagnostics.");
       Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
@@ -552,12 +552,12 @@ bool V28_SetGlobalEntryBlock(const string reason)
    if(GlobalVariableSet(g_v28_entry_block_key,
                         (double)MathMax(1,(int)TimeLocal()))==0)
    {
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       V29_ReleaseBlockStateLock(block_lock_lease);
       Print("V29 CRITICAL: durable block reason saved but terminal block flag could not be set.");
       return false;
    }
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    V29_ReleaseBlockStateLock(block_lock_lease);
    Print("V29 GLOBAL ENTRY BLOCK SET: "+reason);
    return true;
@@ -581,7 +581,7 @@ bool V28_IsGlobalEntryBlocked()
          {
             GlobalVariableSet(reason_guard,0.0);
             GlobalVariableSet(g_v28_entry_block_key,1.0);
-            GlobalVariableFlush();
+            GlobalVariablesFlush();
          }
          V29_ReleaseBlockStateLock(recovery_lock);
       }
@@ -623,7 +623,7 @@ bool V28_IsGlobalEntryBlocked()
              GlobalVariableGet(reason_guard)>0.0))
          {
             GlobalVariableSet(g_v28_entry_block_key,1.0);
-            GlobalVariableFlush();
+            GlobalVariablesFlush();
             V29_ReleaseBlockStateLock(clear_lock_lease);
             return true;
          }
@@ -633,7 +633,7 @@ bool V28_IsGlobalEntryBlocked()
             V29_ReleaseBlockStateLock(clear_lock_lease);
             return true;
          }
-         GlobalVariableFlush();
+         GlobalVariablesFlush();
 
          // A lock-contention fallback may set this guard without owning the
          // state lock. Recheck it before allowing the entry gate to open.
@@ -641,7 +641,7 @@ bool V28_IsGlobalEntryBlocked()
             GlobalVariableGet(reason_guard)>0.0)
          {
             GlobalVariableSet(g_v28_entry_block_key,1.0);
-            GlobalVariableFlush();
+            GlobalVariablesFlush();
             V29_ReleaseBlockStateLock(clear_lock_lease);
             return true;
          }
@@ -650,7 +650,7 @@ bool V28_IsGlobalEntryBlocked()
          return false;
       }
       GlobalVariableSet(g_v28_entry_block_key,1.0);
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       return true;
    }
    if(record_status<0)
@@ -712,11 +712,11 @@ bool V28_ClearGlobalEntryBlockAfterReconciliation()
    }
    if(GlobalVariableSet(g_v28_entry_block_key,0.0)==0)
    {
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       V29_ReleaseBlockStateLock(block_lock_lease);
       return false;
    }
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    V29_ReleaseBlockStateLock(block_lock_lease);
    Print("V29: previous execution-uncertainty block cleared after successful server reconciliation.");
    return true;
@@ -743,7 +743,7 @@ bool V28_TryAcquireEntryLock(const int lease_seconds)
 
    g_v28_lock_lease_value=new_lease;
    g_v28_lock_owned=true;
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    return true;
 }
 
@@ -774,7 +774,7 @@ bool V28_RenewEntryLock(const int lease_seconds)
    }
 
    g_v28_lock_lease_value=renewed_lease;
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    return true;
 }
 
@@ -785,7 +785,7 @@ bool V28_ReleaseEntryLock()
 
    const bool released=GlobalVariableSetOnCondition(
       g_v28_lock_key,0.0,g_v28_lock_lease_value);
-   if(released) GlobalVariableFlush();
+   if(released) GlobalVariablesFlush();
 
    g_v28_lock_owned=false;
    g_v28_lock_lease_value=0.0;
@@ -816,7 +816,7 @@ bool V28_AcquireSetupWriteLock(const string base,double &lease_value)
       return false;
 
    lease_value=new_lease;
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    return true;
 }
 
@@ -826,7 +826,7 @@ void V28_ReleaseSetupWriteLock(const string base,const double lease_value)
    const string lock_key=base+".wlock";
    if(GlobalVariableCheck(lock_key) &&
       GlobalVariableSetOnCondition(lock_key,0.0,lease_value))
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
 }
 
 bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
@@ -885,7 +885,7 @@ bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
 
    // Commit marker is made valid only after every field was written.
    if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    return true;
 }
 
@@ -3399,7 +3399,7 @@ bool V28_CheckMagicNumberAvailable(const ulong magic_number,
       reason="Could not persist Magic Number approval";
       return false;
    }
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    reason="No prior or active use found; Magic Number approved on this terminal";
    return true;
 }
@@ -5026,7 +5026,7 @@ bool V28_SavePositionPlan(const ulong magic_number,
       (long)(GetMicrosecondCount()%1000000);
    if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
 
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
    return true;
 }
 
@@ -5595,7 +5595,7 @@ bool V28_AllowNewSignalAfterLossPause(const ulong magic_number,
          reason="Could not persist loss-pause release";
          return false;
       }
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       reason=streak_reason+"; fresh signal releases pause for this attempt";
       return true;
    }
@@ -5603,7 +5603,7 @@ bool V28_AllowNewSignalAfterLossPause(const ulong magic_number,
    if(GlobalVariableCheck(key) && GlobalVariableGet(key)>0.5)
    {
       GlobalVariableSet(key,0.0);
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
    }
 
    reason=streak_reason+"; no loss pause active";
@@ -5629,7 +5629,7 @@ bool V28_RefreshLossPause(const ulong magic_number,
          reason="Could not persist three-loss pause";
          return false;
       }
-      GlobalVariableFlush();
+      GlobalVariablesFlush();
       reason=StringFormat("%s; pause new entries until a fresh valid signal",reason);
    }
    return true;
@@ -6146,7 +6146,7 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
             "Previously emergency-closed fill confirmed absent after restart",false);
       if(snapshot.position_found)
       {
-         if(snapshot.position_ticket==0)
+         if(snapshot.live_position_ticket==0)
          {
             g_v29_unresolved_intent=true;
             V28_BlockNewEntries("Execution or account state uncertain: filled position ticket is missing");
@@ -6155,7 +6155,7 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
 
          V28_TradeExecutionResult protection;
          const bool protected_ok=V28_ProtectOrEmergencyClose(
-            snapshot.position_ticket,InpSymbol,EA_MAGIC_NUMBER,
+            snapshot.live_position_ticket,InpSymbol,EA_MAGIC_NUMBER,
             intent.stop_loss,InpMaxDeviationPoints,protection);
          if(protection.emergency_close_confirmed)
             return V29_ConsumeRejectedIntent(intent,direction,pending_time,
@@ -6167,7 +6167,7 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
             return false;
          }
 
-         if(PositionSelectByTicket(snapshot.position_ticket))
+         if(PositionSelectByTicket(snapshot.live_position_ticket))
          {
             const ENUM_POSITION_TYPE position_type=
                (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
@@ -6221,7 +6221,7 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                   risk_reason="Recovered fill exceeds the persisted aggregate risk ceiling";
 
                string close_reason="";
-               if(!V28_ForceClosePosition(snapshot.position_ticket,InpSymbol,
+               if(!V28_ForceClosePosition(snapshot.live_position_ticket,InpSymbol,
                      EA_MAGIC_NUMBER,InpMaxDeviationPoints,close_reason))
                {
                   g_v29_unresolved_intent=true;
@@ -6480,7 +6480,7 @@ bool V29_SaveBarCursor(const string symbol,
       if(GlobalVariableSet(key,(double)bar_time)==0)
          Print("V29 WARNING: durable cursor saved, but legacy terminal-global cache could not be updated.");
       else
-         GlobalVariableFlush();
+         GlobalVariablesFlush();
    }
    V28_ReleaseSetupWriteLock(lock_base,lease_value);
    return saved;
@@ -7884,7 +7884,7 @@ void OnTick()
       V28_StoreActiveDirection();
    }
    g_v29_analysis_cutoff=0;
-   GlobalVariableFlush();
+   GlobalVariablesFlush();
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
