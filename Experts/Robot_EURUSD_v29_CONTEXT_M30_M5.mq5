@@ -293,8 +293,13 @@ bool V29_LogTradingEvent(const string symbol,
 {
    if(symbol=="" || step=="" || status=="" || reason=="")
       return false;
-   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s|%s",
-      setup_id,direction,(int)timeframe,step,status,reason);
+   // WAIT events follow the caller's 60-second throttle. Include a
+   // server-time minute bucket so permanent deduplication does not suppress
+   // every later reminder for an unchanged, still-active block.
+   const long wait_bucket=(status=="WAIT" ?
+      (long)(TimeCurrent()/60) : 0);
+   const string dedup_key=StringFormat("%I64u|%d|%d|%s|%s|%s|%I64d",
+      setup_id,direction,(int)timeframe,step,status,reason,wait_bucket);
    const uint dedup_hash=V29_TextChecksum(dedup_key);
    const string account_hash=StringFormat("%u",
       V28_SymbolHash(StringFormat("%I64d",AccountInfoInteger(ACCOUNT_LOGIN))));
