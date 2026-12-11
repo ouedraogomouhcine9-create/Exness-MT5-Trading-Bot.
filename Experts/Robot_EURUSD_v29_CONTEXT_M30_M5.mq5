@@ -316,8 +316,15 @@ bool V29_LogTradingEvent(const string symbol,
    const string file_name=V29_EventCsvFileName(symbol);
    const string lock_key=StringFormat("V29.JL.%s.%s.%s.%s",
       account_hash,server_hash,symbol_hash,magic_hash);
-   if(file_name=="" || !GlobalVariableTemp(lock_key))
+   if(file_name=="")
       return false;
+   // Reuse an existing temporary lock; only create it on first use.
+   if(!GlobalVariableCheck(lock_key))
+   {
+      GlobalVariableTemp(lock_key);
+      if(!GlobalVariableCheck(lock_key))
+         return false;
+   }
    const double now=(double)TimeLocal();
    const double lease=now+5.0;
    const double expected=GlobalVariableGet(lock_key);
@@ -478,8 +485,14 @@ bool V29_AcquireBlockStateLock(double &lease_value)
    const string lock_key=StringFormat("V29.BLOCK.LOCK.%u.%u",
       V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
       V28_SymbolHash(StringFormat("%I64u",EA_MAGIC_NUMBER)));
-   if(!GlobalVariableTemp(lock_key))
-      return false;
+   // Create the temporary lock only when it does not yet exist.
+   // A failed create is acceptable when another instance created it first.
+   if(!GlobalVariableCheck(lock_key))
+   {
+      GlobalVariableTemp(lock_key);
+      if(!GlobalVariableCheck(lock_key))
+         return false;
+   }
    const double now=(double)TimeLocal();
    const double current=GlobalVariableGet(lock_key);
    if(current>now)
