@@ -1147,16 +1147,25 @@ struct V28_ExecutionSnapshot
 //| Find a live position by its stable POSITION_IDENTIFIER.          |
 //+------------------------------------------------------------------+
 bool V28_FindPositionByIdentifier(const ulong identifier,
-                                  ulong &ticket_out)
+                                  ulong &ticket_out,
+                                  bool &scan_reliable)
 {
    ticket_out=0;
-   if(identifier==0) return false;
-
+   scan_reliable=true;
+   if(identifier==0)
+   {
+      scan_reliable=false;
+      return false;
+   }
    const int total=PositionsTotal();
    for(int i=0;i<total;i++)
    {
       const ulong ticket=PositionGetTicket(i);
-      if(ticket==0) continue;
+      if(ticket==0)
+      {
+         scan_reliable=false;
+         return false;
+      }
 
       const ulong current_id=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
       if(current_id==identifier)
@@ -1179,32 +1188,45 @@ bool V28_ReadLivePosition(const ulong identifier,
                           ulong &ticket_out,
                           ENUM_POSITION_TYPE &type_out,
                           double &volume_out,
-                          double &sl_out)
+                          double &sl_out,
+                          bool &scan_reliable)
 {
    ticket_out=0;
    volume_out=0.0;
    sl_out=0.0;
    type_out=(ENUM_POSITION_TYPE)-1;
+   scan_reliable=true;
    if(identifier==0 || expected_symbol=="" || expected_magic==0)
+   {
+      scan_reliable=false;
       return false;
-
+   }
    ulong ticket=0;
-   if(!V28_FindPositionByIdentifier(identifier,ticket))
+   if(!V28_FindPositionByIdentifier(identifier,ticket,scan_reliable))
       return false;
    if(!PositionSelectByTicket(ticket))
+   {
+      scan_reliable=false;
       return false;
+   }
 
    if((ulong)PositionGetInteger(POSITION_IDENTIFIER)!=identifier ||
       PositionGetString(POSITION_SYMBOL)!=expected_symbol ||
       (ulong)PositionGetInteger(POSITION_MAGIC)!=expected_magic)
+   {
+      scan_reliable=false;
       return false;
+   }
 
    type_out=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
    volume_out=PositionGetDouble(POSITION_VOLUME);
    sl_out=PositionGetDouble(POSITION_SL);
    if(volume_out<=0.0 ||
       (type_out!=POSITION_TYPE_BUY && type_out!=POSITION_TYPE_SELL))
+   {
+      scan_reliable=false;
       return false;
+   }
 
    ticket_out=ticket;
    return true;
@@ -1393,6 +1415,7 @@ bool V28_ReconcileOrder(const ulong order_ticket,
 
    if(position_id>0)
    {
+      bool position_scan_reliable=true;
       snapshot.position_found=V28_ReadLivePosition(
          position_id,
          expected_symbol,
@@ -1400,10 +1423,16 @@ bool V28_ReconcileOrder(const ulong order_ticket,
          snapshot.live_position_ticket,
          snapshot.live_position_type,
          snapshot.live_position_volume,
-         snapshot.live_position_sl
+         snapshot.live_position_sl,
+         position_scan_reliable
       );
+      if(!position_scan_reliable)
+      {
+         snapshot.reason="Live position inventory could not be read reliably during execution reconciliation";
+         return false;
+      }
       // A filled deal can belong to a position that has already been
-      // closed. Absence is recorded, not mistaken for proof of failure.
+      // closed. Absence is accepted only after a complete reliable scan.
    }
 
    if(!snapshot.order_found && !snapshot.deal_found)
@@ -4654,9 +4683,12 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
+   bool position_scan_reliable=true;
    if(!execution.position_found ||
       !V28_FindPositionByIdentifier(execution.position_identifier,
-                                    outcome.position_ticket))
+                                    outcome.position_ticket,
+                                    position_scan_reliable) ||
+      !position_scan_reliable)
    {
       intent.state=V29_INTENT_UNCERTAIN;
       V29_SaveExecutionIntent(intent);
