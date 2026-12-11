@@ -1,5 +1,5 @@
 #property strict
-#property version "000.310"
+#property version "001.310"
 #property description "v29 EURUSD context H4/H1, M30 two-way setups, M5 execution, demo guard."
 
 /*
