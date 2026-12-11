@@ -1072,12 +1072,11 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
       return false;
    }
 
-   if(!V29_SaveSetupSnapshot(setup))
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 setup could not be migrated to atomic storage";
-      return false;
-   }
+   // This is a read path and may run without the per-setup write lock.
+   // Do not publish a migrated snapshot here: another instance could commit
+   // a newer setup after the revision check above and before this file write.
+   // The next V28_SaveSetup call performs the migration while holding the
+   // per-setup write lock, so the legacy record remains safe until then.
    return true;
 }
 
