@@ -1,5 +1,5 @@
 #property strict
-#property version "1.316"
+#property version "1.317"
 #property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
 
 /*
