@@ -2605,13 +2605,18 @@ enum V28_M5State
 struct V28_M5Trigger
 {
    string symbol;
-   ulong m30_setup_id;
+   ulong m5_setup_id;
    int direction;
    V28_M5State state;
    datetime activation_time;
    datetime last_processed_bar;
+   datetime pivot_reference_time;
+   double pivot_reference_price;
+   int pivot_reference_type;
    datetime wick_time;
    double wick_extreme;
+   double wick_range_ratio;
+   double reclaim_atr;
    datetime corrective_pivot_time;
    double corrective_pivot_price;
    datetime signal_time;
@@ -2819,19 +2824,121 @@ int V29_LoadM5PersistentState(const string symbol,
    return 1;
 }
 
+ulong V29_CreateM5SetupId(const datetime activation_time,const int direction)
+{
+   if(activation_time<=0 ||
+      (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL))
+      return 0;
+   const ulong base=(ulong)activation_time*1000000;
+   return base+(direction==V28_SETUP_BUY ? 1 : 2);
+}
+
+void V29_M5TriggerToPersistent(const V28_M5Trigger &trigger,
+                               const int entry_status,
+                               const int entry_count,
+                               const datetime consumed_signal_time,
+                               const datetime pending_signal_time,
+                               V29_M5PersistentState &state)
+{
+   state.symbol=trigger.symbol;
+   state.m5_setup_id=trigger.m5_setup_id;
+   state.direction=trigger.direction;
+   state.trigger_state=(int)trigger.state;
+   state.created_at=trigger.activation_time;
+   state.activation_time=trigger.activation_time;
+   const int expiry_bars=(InpM5TriggerExpiryMode==V29_M5_EXPIRY_012_BARS ?
+      InpM5TriggerExpiryBars_012 :
+      (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
+       InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024));
+   state.expires_at=trigger.activation_time+
+      (datetime)(expiry_bars*PeriodSeconds(PERIOD_M5));
+   state.pivot_reference_time=trigger.pivot_reference_time;
+   state.pivot_reference_price=trigger.pivot_reference_price;
+   state.pivot_reference_type=trigger.pivot_reference_type;
+   state.sweep_time=trigger.wick_time;
+   state.sweep_extreme=trigger.wick_extreme;
+   state.wick_range_ratio=trigger.wick_range_ratio;
+   state.reclaim_atr=trigger.reclaim_atr;
+   state.corrective_pivot_time=trigger.corrective_pivot_time;
+   state.corrective_pivot_price=trigger.corrective_pivot_price;
+   state.last_processed_bar=trigger.last_processed_bar;
+   state.signal_time=trigger.signal_time;
+   state.signal_close=trigger.signal_close;
+   state.trigger_level=trigger.trigger_level;
+   state.consumed_signal_time=consumed_signal_time;
+   state.entry_status=entry_status;
+   state.entry_count=entry_count;
+   state.pending_entry_signal_time=pending_signal_time;
+}
+
+void V29_PersistentToM5Trigger(const V29_M5PersistentState &state,
+                               V28_M5Trigger &trigger)
+{
+   trigger.symbol=state.symbol;
+   trigger.m5_setup_id=state.m5_setup_id;
+   trigger.direction=state.direction;
+   trigger.state=(V28_M5State)state.trigger_state;
+   trigger.activation_time=state.activation_time;
+   trigger.last_processed_bar=state.last_processed_bar;
+   trigger.pivot_reference_time=state.pivot_reference_time;
+   trigger.pivot_reference_price=state.pivot_reference_price;
+   trigger.pivot_reference_type=state.pivot_reference_type;
+   trigger.wick_time=state.sweep_time;
+   trigger.wick_extreme=state.sweep_extreme;
+   trigger.wick_range_ratio=state.wick_range_ratio;
+   trigger.reclaim_atr=state.reclaim_atr;
+   trigger.corrective_pivot_time=state.corrective_pivot_time;
+   trigger.corrective_pivot_price=state.corrective_pivot_price;
+   trigger.signal_time=state.signal_time;
+   trigger.signal_close=state.signal_close;
+   trigger.trigger_level=state.trigger_level;
+   trigger.reason="Restored independent M5 state";
+}
+
+bool V29_SaveM5TriggerSnapshot(const V28_M5Trigger &trigger,
+                               const int entry_status,
+                               const int entry_count,
+                               const datetime consumed_signal_time,
+                               const datetime pending_signal_time)
+{
+   if(trigger.m5_setup_id==0 || trigger.activation_time<=0)
+      return false;
+   V29_M5PersistentState state;
+   V29_M5TriggerToPersistent(trigger,entry_status,entry_count,
+      consumed_signal_time,pending_signal_time,state);
+   return V29_SaveM5PersistentState(state);
+}
+
+int V29_RestoreM5TriggerSnapshot(const string symbol,
+                                 const int direction,
+                                 V28_M5Trigger &trigger)
+{
+   V29_M5PersistentState state;
+   const int status=V29_LoadM5PersistentState(symbol,direction,state);
+   if(status!=1) return status;
+   V29_PersistentToM5Trigger(state,trigger);
+   return 1;
+}
+
+
 void V28_ResetM5Trigger(V28_M5Trigger &trigger,
                         const string symbol,
-                        const ulong m30_setup_id,
+                        const ulong m5_setup_id,
                         const int direction,
                         const datetime activation_time)
 {
    trigger.symbol=symbol;
-   trigger.m30_setup_id=m30_setup_id;
+   trigger.m5_setup_id=m5_setup_id;
    trigger.direction=direction;
    trigger.state=V28_M5_WAIT_STRUCTURE;
    trigger.activation_time=activation_time;
    trigger.last_processed_bar=0;
+   trigger.pivot_reference_time=0;
+   trigger.pivot_reference_price=0.0;
+   trigger.pivot_reference_type=0;
    trigger.wick_time=0;
+   trigger.wick_range_ratio=0.0;
+   trigger.reclaim_atr=0.0;
    trigger.wick_extreme=0.0;
    trigger.corrective_pivot_time=0;
    trigger.corrective_pivot_price=0.0;
@@ -2884,9 +2991,9 @@ bool V28_M5_GetLatestPivot(const string symbol,
 
 // Process exactly one CLOSED M5 bar per call.
 bool V28_ProcessM5Trigger(const string symbol,
-                          const ulong active_m30_setup_id,
+                          const ulong active_m5_setup_id,
                           const int direction,
-                          const datetime m30_activation_time,
+                          const datetime m5_activation_time,
                           const datetime fresh_pivot_after,
                           const MqlRates &closed_bar,
                           const int pivot_size,
@@ -2899,7 +3006,7 @@ bool V28_ProcessM5Trigger(const string symbol,
                           const int expiry_bars,
                           V28_M5Trigger &trigger)
 {
-   if(symbol=="" || active_m30_setup_id==0 ||
+   if(symbol=="" || active_m5_setup_id==0 ||
       (direction!=1 && direction!=-1) ||
       pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
       break_buffer_atr<0.0 || min_sweep_atr<0.0 ||
@@ -2907,11 +3014,11 @@ bool V28_ProcessM5Trigger(const string symbol,
       min_reclaim_atr<0.0 || expiry_bars<1)
       return false;
 
-   if(trigger.m30_setup_id!=active_m30_setup_id ||
+   if(trigger.m5_setup_id!=active_m5_setup_id ||
       trigger.symbol!=symbol || trigger.direction!=direction)
    {
-      V28_ResetM5Trigger(trigger,symbol,active_m30_setup_id,
-                         direction,m30_activation_time);
+      V28_ResetM5Trigger(trigger,symbol,active_m5_setup_id,
+                         direction,m5_activation_time);
    }
 
    if(trigger.state==V28_M5_SIGNAL_CONFIRMED ||
@@ -3046,6 +3153,9 @@ bool V28_ProcessM5Trigger(const string symbol,
    }
 
    trigger.trigger_level=pivot.price;
+   trigger.pivot_reference_time=pivot.pivot_time;
+   trigger.pivot_reference_price=pivot.price;
+   trigger.pivot_reference_type=(want_high ? 1 : -1);
    trigger.state=V28_M5_WATCH_BREAK;
 
    // A wick alone never triggers an entry. Qualify the sweep using its
@@ -3060,6 +3170,8 @@ bool V28_ProcessM5Trigger(const string symbol,
          MathMax(closed_bar.open,closed_bar.close);
       const double wick_ratio=upper_wick/candle_range;
       const double reclaim_distance=pivot.price-closed_bar.close;
+      trigger.wick_range_ratio=wick_ratio;
+      trigger.reclaim_atr=reclaim_distance/atr_m5;
       if(sweep_distance>=min_sweep_atr*atr_m5 &&
          wick_ratio>=min_wick_range_ratio &&
          reclaim_distance>=min_reclaim_atr*atr_m5)
@@ -3084,6 +3196,8 @@ bool V28_ProcessM5Trigger(const string symbol,
          closed_bar.low;
       const double wick_ratio=lower_wick/candle_range;
       const double reclaim_distance=closed_bar.close-pivot.price;
+      trigger.wick_range_ratio=wick_ratio;
+      trigger.reclaim_atr=reclaim_distance/atr_m5;
       if(sweep_distance>=min_sweep_atr*atr_m5 &&
          wick_ratio>=min_wick_range_ratio &&
          reclaim_distance>=min_reclaim_atr*atr_m5)
@@ -7738,6 +7852,14 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    // Keep the original activation for the M5 expiry deadline. After a
    // restart, separately require a newly confirmed pivot to avoid using
    // structure formed while the terminal was offline.
+   if(g_m5.m5_setup_id==0)
+   {
+      const ulong new_m5_id=V29_CreateM5SetupId(activation,g_m30.direction);
+      if(new_m5_id==0) return false;
+      V28_ResetM5Trigger(g_m5,InpSymbol,new_m5_id,
+                         g_m30.direction,activation);
+   }
+
    datetime fresh_pivot_after=activation;
    if(g_restored_activation_time>fresh_pivot_after)
       fresh_pivot_after=g_restored_activation_time;
@@ -7757,6 +7879,14 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
        (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
          InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
       g_m5);
+
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,
+         g_pending_entry_signal_time))
+   {
+      V28_BlockNewEntries("Independent M5 trigger state could not be persisted");
+      return false;
+   }
 
    if(g_m5.reason!="")
    {
@@ -7917,6 +8047,23 @@ int OnInit()
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
+   for(int side=0;side<2;side++)
+   {
+      const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
+      const int m5_restore=V29_RestoreM5TriggerSnapshot(
+         InpSymbol,direction,g_m5_by_direction[side]);
+      if(m5_restore<0)
+         V28_BlockNewEntries("Independent M5 state is corrupt or incompatible");
+      else if(m5_restore==1)
+      {
+         g_restored_activation_by_direction[side]=
+            g_m5_by_direction[side].activation_time;
+         PrintFormat("V29 M5 state restored | direction=%s | m5_id=%I64u | state=%d",
+            (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
+            g_m5_by_direction[side].m5_setup_id,
+            (int)g_m5_by_direction[side].state);
+      }
+   }
    V29_ReconcileAllPendingIntents();
    if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
       !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt &&
