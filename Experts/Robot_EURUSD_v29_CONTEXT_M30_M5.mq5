@@ -7869,7 +7869,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
       fresh_pivot_after=g_last_entry_signal_time;
 
    const bool signal_confirmed=V28_ProcessM5Trigger(
-      InpSymbol,g_m30.setup_id,g_m30.direction,activation,
+      InpSymbol,g_m5.m5_setup_id,g_m30.direction,activation,
       fresh_pivot_after,bar,
       InpM5PivotSize,InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
