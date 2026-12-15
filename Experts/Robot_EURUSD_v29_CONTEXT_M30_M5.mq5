@@ -7272,10 +7272,17 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
    {
       V28_LogTemporaryEntryBlock(StringFormat(
-         "Current setup is not eligible for execution (entry_status=%d)",
+         "Current M5 signal is not eligible for execution (entry_status=%d)",
          g_setup_entry_status));
       return false;
    }
+
+   if(g_m5.state!=V28_M5_SIGNAL_CONFIRMED || g_m5.m5_setup_id==0 ||
+      (g_m5.direction!=V28_SETUP_BUY && g_m5.direction!=V28_SETUP_SELL))
+      return false;
+   const int direction=g_m5.direction;
+   const ulong m5_id=g_m5.m5_setup_id;
+   const datetime m5_activation=g_m5.activation_time;
 
    if(g_account.login<=0 ||
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
@@ -7291,12 +7298,6 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   if(g_m5.state!=V28_M5_SIGNAL_CONFIRMED || g_m5.m5_setup_id==0 ||
-      (g_m5.direction!=V28_SETUP_BUY && g_m5.direction!=V28_SETUP_SELL))
-      return false;
-   const int direction=g_m5.direction;
-   const ulong m5_id=g_m5.m5_setup_id;
-   const datetime m5_activation=g_m5.activation_time;
    const datetime now=TimeCurrent();
    if(now<=0 || g_m5.signal_time<=0 ||
       now-g_m5.signal_time>PeriodSeconds(PERIOD_M5))
@@ -7305,10 +7306,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
-         "BOS/M5 signal timing is not reliable",
+         "M5 signal timing is not reliable",
          StringFormat("now=%s | signal=%s",TimeToString(now,TIME_DATE|TIME_MINUTES),
             TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES)));
-      Print("V29 entry rejected: BOS/M5 signal timing is not reliable.");
+      Print("V29 entry rejected: M5 signal timing is not reliable.");
       return false;
    }
 
@@ -7435,9 +7436,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
-         "No confirmed M30 structural target beyond entry",
+         "No confirmed M5 structural target beyond entry",
          "structural TP mode selected; no order request was sent");
-      Print("V29 entry rejected: no confirmed M30 structural target beyond entry.");
+      Print("V29 entry rejected: no confirmed M5 structural target beyond entry.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
       V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       return false;
@@ -7725,7 +7726,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             Print("V29 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
          }
          // Consume this exact M5 signal durably, then re-arm M5 for a distinct
-         // pivot. The original M30 activation/expiry clock is not extended.
+         // pivot. The M5 activation/expiry clock is not extended.
          g_last_entry_signal_time=g_m5.signal_time;
          g_entry_count++;
          g_pending_entry_signal_time=0;
