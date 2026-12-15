@@ -7279,30 +7279,29 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
          !=ACCOUNT_TRADE_MODE_DEMO)
    {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","BLOCKED",
          "Entries are permitted on demo accounts only",
          "no order request was sent");
       Print("V29 SAFETY: entries are permitted on demo accounts only.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       return false;
    }
 
-   if((g_m30.phase!=V28_M30_CONFIRMED &&
-       g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
-      g_m30.setup_id==0 ||
-      g_m5.state!=V28_M5_SIGNAL_CONFIRMED)
+   if(g_m5.state!=V28_M5_SIGNAL_CONFIRMED || g_m5.m5_setup_id==0 ||
+      (g_m5.direction!=V28_SETUP_BUY && g_m5.direction!=V28_SETUP_SELL))
       return false;
-
+   const int direction=g_m5.direction;
+   const ulong m5_id=g_m5.m5_setup_id;
+   const datetime m5_activation=g_m5.activation_time;
    const datetime now=TimeCurrent();
    if(now<=0 || g_m5.signal_time<=0 ||
-      now-g_m5.signal_time>PeriodSeconds(PERIOD_M5) ||
-      g_m30.bos_confirmation_time<=0)
+      now-g_m5.signal_time>PeriodSeconds(PERIOD_M5))
    {
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "BOS/M5 signal timing is not reliable",
          StringFormat("now=%s | signal=%s",TimeToString(now,TIME_DATE|TIME_MINUTES),
@@ -7339,7 +7338,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   const ENUM_ORDER_TYPE order_type=(g_m30.direction==1 ?
+   const ENUM_ORDER_TYPE order_type=(direction==1 ?
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
    const double active_spread_limit=(news.mode==V28_NEWS_MODE_NEWS ?
       InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
@@ -7358,7 +7357,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    if(!V28_CheckAccountModeForEntry(g_account,InpSymbol,
-                                    g_m30.direction,reason))
+                                    direction,reason))
    {
       V28_LogTemporaryEntryBlock("Account mode/position conflict: "+reason);
       return false;
@@ -7379,7 +7378,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    double stop_loss=0.0;
-   if(!V28_BuildStructuralStop(InpSymbol,g_m30.direction,
+   if(!V28_BuildStructuralStop(InpSymbol,direction,
                                g_m5.signal_time,InpM5PivotSize,
                                InpStructureLookback,atr_m5,
                                InpM5SL_ATR_Margin,stop_loss))
@@ -7390,17 +7389,17 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_FVGZone fvg;
    if(!V28_PassOptionalFVG(InpUseOptionalFVG,InpSymbol,
-                           InpFVGTimeframe,g_m30.direction,
+                           InpFVGTimeframe,direction,
                            InpStructureLookback,InpFVGMinimumGapATR,
                            14,fvg))
    {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"OPTIONAL_FVG","REJECTED",
          "Optional FVG filter did not pass",
          "the optional filter rejected this M5 signal");
       Print("V29 entry rejected: optional FVG filter did not pass.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       return false;
    }
 
@@ -7429,29 +7428,29 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    double structural_target=0.0;
    if(InpTakeProfitMode==V28_TP_STRUCTURAL &&
-      !V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
+      !V28_GetStructuralTarget(direction,g_m5.signal_time,
                                risk_entry,structural_target))
    {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "No confirmed M30 structural target beyond entry",
          "structural TP mode selected; no order request was sent");
       Print("V29 entry rejected: no confirmed M30 structural target beyond entry.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       return false;
    }
 
    double take_profit=0.0;
-   if(!V28_ComputeTakeProfit(InpSymbol,g_m30.direction,risk_entry,stop_loss,
+   if(!V28_ComputeTakeProfit(InpSymbol,direction,risk_entry,stop_loss,
                              InpTakeProfitMode,structural_target,1.0,take_profit))
    {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "Take-profit calculation failed","no order request was sent");
       Print("V29 entry rejected: take-profit calculation failed.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V28_SaveCurrentM30Setup();
+      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       return false;
    }
 
@@ -7467,7 +7466,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    if(!V28_TryAcquireEntryLock(120))
    {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"ENTRY_LOCK","BLOCKED",
          "Shared entry lock is unavailable",
          "no order request was sent");
@@ -7478,92 +7477,54 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    // Re-read the durable setup record only after acquiring the shared lock.
    // This prevents a second EA instance with stale RAM state from submitting
    // the same setup after a lease takeover or terminal scheduling delay.
-   V28_PersistedSetup persisted_setup;
-   if(!V28_LoadSetup(InpSymbol,g_m30.direction,persisted_setup) ||
-      persisted_setup.setup_id!=g_m30.setup_id ||
-      persisted_setup.direction!=g_m30.direction)
+   // Reload the authoritative M5 snapshot under the shared entry lock.
+   const int side=V28_DirectionIndex(direction);
+   V28_M5Trigger persisted_m5;
+   int persisted_status=V28_ENTRY_UNPROCESSED;
+   int persisted_count=0;
+   datetime persisted_consumed=0;
+   datetime persisted_pending=0;
+   const int restore_result=V29_RestoreM5TriggerSnapshot(
+      InpSymbol,direction,persisted_m5,persisted_status,
+      persisted_count,persisted_consumed,persisted_pending);
+   if(restore_result!=1 || persisted_m5.m5_setup_id!=m5_id ||
+      persisted_m5.direction!=direction ||
+      persisted_m5.signal_time!=g_m5.signal_time)
    {
-      V28_BlockNewEntries("Persisted M30 setup missing or inconsistent under entry lock");
+      V28_BlockNewEntries("Persisted M5 snapshot missing or inconsistent under entry lock");
       V28_ReleaseEntryLock();
       return false;
    }
-   // The lock-protected snapshot is authoritative across EA instances.
-   if(persisted_setup.last_entry_signal_time>0 &&
-      persisted_setup.last_entry_signal_time>=g_m5.signal_time)
+   if(persisted_consumed>=g_m5.signal_time && persisted_consumed>0)
    {
-      g_last_entry_signal_time=persisted_setup.last_entry_signal_time;
-      g_entry_count=persisted_setup.entry_count;
+      g_last_entry_signal_time=persisted_consumed;
+      g_entry_count=persisted_count;
       V28_ReleaseEntryLock();
       V28_LogTemporaryEntryBlock("M5 signal was already consumed by another instance.");
       return false;
    }
-   if(persisted_setup.state!=V28_STATE_WAITING_M5)
+   if(persisted_status!=V28_ENTRY_UNPROCESSED)
    {
-      // Do not rewrite the persisted record from stale local RAM: it may
-      // contain a cancellation/expiry written by another EA instance.
-      g_m30.phase=(persisted_setup.state==V28_STATE_EXPIRED ?
-         V28_M30_EXPIRED : V28_M30_INVALID);
-      g_m5.state=V28_M5_CANCELLED;
-      g_setup_entry_status=(persisted_setup.state==V28_STATE_EXPIRED ?
-         V28_ENTRY_EXPIRED : V28_ENTRY_REJECTED);
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-         PERIOD_M5,"PERSISTED_SETUP","BLOCKED",
-         "Persisted M30 setup is no longer waiting for an M5 entry",
-         StringFormat("persisted_state=%d; stale local entry was not submitted",
-            (int)persisted_setup.state));
-      V28_ReleaseEntryLock();
-      return false;
-   }
-   if(persisted_setup.entry_status!=V28_ENTRY_UNPROCESSED)
-   {
-      g_setup_entry_status=persisted_setup.entry_status;
+      g_setup_entry_status=persisted_status;
       if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
-         V28_BlockNewEntries("Another instance has an unresolved IN_PROGRESS setup");
+         V28_BlockNewEntries("Another instance has an unresolved IN_PROGRESS M5 signal");
       else
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M5,"PERSISTED_SETUP","BLOCKED",
-            "Persisted entry status is not UNPROCESSED",
+         V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
+            "PERSISTED_M5","BLOCKED",
+            "Persisted M5 entry status is not UNPROCESSED",
             StringFormat("persisted_entry_status=%d; no order request was sent",
-               (int)persisted_setup.entry_status));
+               (int)persisted_status));
       V28_ReleaseEntryLock();
       return false;
    }
+   g_m5_by_direction[side]=persisted_m5;
+   g_entry_status_by_direction[side]=persisted_status;
+   g_entry_count_by_direction[side]=persisted_count;
+   g_last_entry_signal_time_by_direction[side]=persisted_consumed;
+   g_pending_entry_signal_time_by_direction[side]=persisted_pending;
+   V28_ActivateDirection(direction);
 
-   // H4 is contextual only in V29; no directional veto is applied here.
-
-   // Recheck the last fully closed M30 candle against the persisted
-   // protected swing, even if this EA instance missed the latest tick/bar.
-   MqlRates locked_m30_bar;
-   double locked_m30_atr=0.0;
-   if(!V28_GetOneClosedBar(InpSymbol,PERIOD_M30,locked_m30_bar) ||
-      !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,locked_m30_atr))
-   {
-      V28_BlockNewEntries("M30 data unavailable during final locked validation");
-      V28_ReleaseEntryLock();
-      return false;
-   }
-   const double locked_invalidation=
-      InpM30InvalidationBufferATR*locked_m30_atr;
-   const bool locked_m30_invalid=(persisted_setup.direction==V28_SETUP_BUY ?
-      locked_m30_bar.close<persisted_setup.protected_level-locked_invalidation :
-      locked_m30_bar.close>persisted_setup.protected_level+locked_invalidation);
-   if(locked_m30_invalid)
-   {
-      persisted_setup.state=V28_STATE_CANCELLED;
-      persisted_setup.entry_status=V28_ENTRY_REJECTED;
-      if(!V28_SaveSetup(persisted_setup))
-         V28_BlockNewEntries("Could not persist M30-invalidated setup under entry lock");
-      g_m30.phase=V28_M30_INVALID;
-      g_m30.reason="Protected M30 structure invalidated during final locked validation";
-      g_m5.state=V28_M5_CANCELLED;
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-         PERIOD_M30,"FINAL_VALIDATION","REJECTED",g_m30.reason,
-         StringFormat("closed_m30=%s; no order request was sent",
-            TimeToString(locked_m30_bar.time,TIME_DATE|TIME_MINUTES)));
-      V28_ReleaseEntryLock();
-      return false;
-   }
+   // M30, H1 and H4 are informational only; none can veto M5 execution.
 
    bool success=false;
    // Keep the durable setup UNPROCESSED while validating. The shared lease
@@ -7584,7 +7545,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       V28_KeepSignalPendingForRetry(reason);
    }
    else if(!V28_CheckAccountModeForEntry(g_account,InpSymbol,
-                                         g_m30.direction,reason))
+                                         direction,reason))
    {
       V28_KeepSignalPendingForRetry("Final locked account check: "+reason);
    }
@@ -7615,7 +7576,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          final_entry-InpMaxDeviationPoints*point);
       double final_structural_target=0.0;
       const bool final_target_ok=(InpTakeProfitMode!=V28_TP_STRUCTURAL ||
-         V28_GetStructuralTarget(g_m30.direction,g_m5.signal_time,
+         V28_GetStructuralTarget(direction,g_m5.signal_time,
                                   final_risk_entry,final_structural_target));
 
       const bool final_risk_ok=(final_risk_entry>0.0 &&
@@ -7635,13 +7596,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          V28_KeepSignalPendingForRetry(reason);
       }
       else if(!final_target_ok ||
-              !V28_ComputeTakeProfit(InpSymbol,g_m30.direction,final_risk_entry,
+              !V28_ComputeTakeProfit(InpSymbol,direction,final_risk_entry,
                                      stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
       {
          reason="Final structural target or take-profit calculation failed";
          g_setup_entry_status=V28_ENTRY_REJECTED;
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+         V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",reason,
          "final locked validation failed before OrderSend");
       Print("V29 final permanent signal check failed: "+reason);
@@ -7658,7 +7619,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          // Recheck the durable account gate after acquiring/renewing the
          // shared entry lock, immediately before persisting IN_PROGRESS.
          reason="Global entry block became active during final locked validation";
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         V29_LogTradingEvent(InpSymbol,m5_id,direction,
             PERIOD_M5,"FINAL_VALIDATION","BLOCKED",reason,
             "no OrderSend request was issued");
       }
@@ -7666,7 +7627,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       {
       g_pending_entry_signal_time=g_m5.signal_time;
       g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-      if(!V28_SaveCurrentM30Setup())
+      if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
       {
          // The anti-duplicate marker must be durable before OrderSend.
          V28_BlockNewEntries("Execution or account state uncertain");
@@ -7678,7 +7639,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       success=V28_SendProtectedMarketOrder(
          InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
          final_risk_entry,final_risk.estimated_risk_money,
-         InpAggregateRiskCapPercent,EA_MAGIC_NUMBER,InpMaxDeviationPoints,g_m30.setup_id,
+         InpAggregateRiskCapPercent,EA_MAGIC_NUMBER,InpMaxDeviationPoints,m5_id,
          g_m5.signal_time,(int)InpTakeProfitMode,InpBreakEvenTriggerR,
          InpEnableATRTrailing,InpTrailingATRMultiple,execution);
 
@@ -7718,14 +7679,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                g_last_entry_signal_time=g_m5.signal_time;
                g_pending_entry_signal_time=0;
                g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-               V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                                  g_m30.direction,
-                                  (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
-                                                               g_m30.bos_confirmation_time));
+               V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
             }
             else
                g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-            if(!V28_SaveCurrentM30Setup())
+            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
                V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
             if(!closed || !residual_inventory_ok ||
                residual_risk>aggregate_cap_money+aggregate_tolerance)
@@ -7770,24 +7728,20 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          g_entry_count++;
          g_pending_entry_signal_time=0;
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-         const datetime original_m30_activation=
-            (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
-                                         g_m30.bos_confirmation_time);
-         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                            g_m30.direction,original_m30_activation);
-         if(!V28_SaveCurrentM30Setup())
+         V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
+         if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
          {
             // The server fill is real; if its consumed-signal marker cannot
             // be persisted, fail closed rather than risk a duplicate entry.
             V28_BlockNewEntries("Execution or account state uncertain");
             Print("V29 CRITICAL: filled entry signal could not be durably consumed. New entries blocked.");
          }
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         V29_LogTradingEvent(InpSymbol,m5_id,direction,
             PERIOD_M5,"ORDER_SEND","EXECUTED",execution.reason,
             StringFormat("position=%I64u | volume=%.2f | entries_on_setup=%d",
                execution.position_ticket,execution.filled_volume,g_entry_count));
          PrintFormat("V29 execution recorded | setup=%I64u | entry_count=%d | signal=%s | %s",
-                     g_m30.setup_id,g_entry_count,
+                     m5_id,g_entry_count,
                      TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
                      execution.reason);
          }
@@ -7799,7 +7753,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          if(execution.block_new_entries)
          {
             g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-            V28_SaveCurrentM30Setup();
+            V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
             V28_BlockNewEntries("Execution or account state uncertain");
          }
          else
@@ -7807,14 +7761,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             g_last_entry_signal_time=g_m5.signal_time;
             g_pending_entry_signal_time=0;
             g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-            V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                               g_m30.direction,
-                               (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
-                                                            g_m30.bos_confirmation_time));
-            if(!V28_SaveCurrentM30Setup())
+            V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
+            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
                V28_BlockNewEntries("Rejected M5 signal could not be durably consumed");
          }
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         V29_LogTradingEvent(InpSymbol,m5_id,direction,
             PERIOD_M5,"ORDER_SEND",
             (execution.block_new_entries ? "UNCERTAIN" : "REJECTED"),
             execution.reason,
@@ -7856,7 +7807,7 @@ bool V29_EnsureSignalFreshForExecution()
    {
       g_setup_entry_status=V28_ENTRY_REJECTED;
       g_m5.reason="Historical M5 signal discarded as stale during catch-up";
-      V28_SaveCurrentM30Setup();
+      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
       PrintFormat("V29 stale M5 signal discarded | signal=%s | latest=%s",
                   TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES),
                   TimeToString(latest_m5_close,TIME_DATE|TIME_MINUTES));
