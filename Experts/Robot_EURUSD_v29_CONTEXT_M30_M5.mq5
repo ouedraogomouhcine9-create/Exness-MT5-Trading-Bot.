@@ -7244,6 +7244,20 @@ void V28_CheckIntrabarRetest()
 //+------------------------------------------------------------------+
 //| Entry validation, sizing, execution and persistence              |
 //+------------------------------------------------------------------+
+bool V29_CommitM5ExecutionSnapshot(const string failure_reason)
+{
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,
+         g_pending_entry_signal_time))
+   {
+      V28_BlockNewEntries(failure_reason);
+      Print("V29 CRITICAL: M5 execution snapshot could not be committed: "+failure_reason);
+      return false;
+   }
+   V28_StoreActiveDirection();
+   return true;
+}
+
 bool V28_ExecuteConfirmedSignal(const double atr_m5)
 {
    if(!InpEnableNewEntries)
