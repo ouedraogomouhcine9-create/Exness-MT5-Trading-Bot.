@@ -1,5 +1,5 @@
 #property strict
-#property version "1.312"
+#property version "1.313"
 #property description "v29 EURUSD context H4/H1, M30 two-way setups, M5 execution, demo guard."
 
 /*
@@ -2694,13 +2694,18 @@ bool V28_ProcessM5Trigger(const string symbol,
                           const int lookback,
                           const double atr_m5,
                           const double break_buffer_atr,
+                          const double min_sweep_atr,
+                          const double min_wick_range_ratio,
+                          const double min_reclaim_atr,
                           const int expiry_bars,
                           V28_M5Trigger &trigger)
 {
    if(symbol=="" || active_m30_setup_id==0 ||
       (direction!=1 && direction!=-1) ||
       pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
-      break_buffer_atr<0.0 || expiry_bars<1)
+      break_buffer_atr<0.0 || min_sweep_atr<0.0 ||
+      min_wick_range_ratio<0.0 || min_wick_range_ratio>1.0 ||
+      min_reclaim_atr<0.0 || expiry_bars<1)
       return false;
 
    if(trigger.m30_setup_id!=active_m30_setup_id ||
@@ -2844,28 +2849,57 @@ bool V28_ProcessM5Trigger(const string symbol,
    trigger.trigger_level=pivot.price;
    trigger.state=V28_M5_WATCH_BREAK;
 
-   // Wick-only break starts the post-wick branch; it is not a signal.
-   if(direction==1 && closed_bar.high>pivot.price &&
-      closed_bar.close<=pivot.price)
+   // A wick alone never triggers an entry. Qualify the sweep using its
+   // ATR distance, wick share of candle range, and close reclaim.
+   // Rejected sweeps remain in WATCH_BREAK; direct close-break stays independent.
+   const double candle_range=closed_bar.high-closed_bar.low;
+   if(candle_range>0.0 && direction==1 &&
+      closed_bar.high>pivot.price && closed_bar.close<=pivot.price)
    {
-      trigger.state=V28_M5_POST_WICK;
-      trigger.wick_time=closed_bar.time;
-      trigger.wick_extreme=closed_bar.high;
-      trigger.corrective_pivot_time=0;
-      trigger.corrective_pivot_price=0.0;
-      trigger.reason="Bullish wick-only sweep; waiting for a new HL";
-      return false;
+      const double sweep_distance=closed_bar.high-pivot.price;
+      const double upper_wick=closed_bar.high-
+         MathMax(closed_bar.open,closed_bar.close);
+      const double wick_ratio=upper_wick/candle_range;
+      const double reclaim_distance=pivot.price-closed_bar.close;
+      if(sweep_distance>=min_sweep_atr*atr_m5 &&
+         wick_ratio>=min_wick_range_ratio &&
+         reclaim_distance>=min_reclaim_atr*atr_m5)
+      {
+         trigger.state=V28_M5_POST_WICK;
+         trigger.wick_time=closed_bar.time;
+         trigger.wick_extreme=closed_bar.high;
+         trigger.corrective_pivot_time=0;
+         trigger.corrective_pivot_price=0.0;
+         trigger.reason="Qualified bullish sweep; waiting for a new HL";
+         return false;
+      }
+      trigger.reason=StringFormat(
+         "Bullish sweep rejected by filters (sweep=%.3f ATR, wick=%.2f, reclaim=%.3f ATR)",
+         sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
    }
-   if(direction==-1 && closed_bar.low<pivot.price &&
-      closed_bar.close>=pivot.price)
+   if(candle_range>0.0 && direction==-1 &&
+      closed_bar.low<pivot.price && closed_bar.close>=pivot.price)
    {
-      trigger.state=V28_M5_POST_WICK;
-      trigger.wick_time=closed_bar.time;
-      trigger.wick_extreme=closed_bar.low;
-      trigger.corrective_pivot_time=0;
-      trigger.corrective_pivot_price=0.0;
-      trigger.reason="Bearish wick-only sweep; waiting for a new LH";
-      return false;
+      const double sweep_distance=pivot.price-closed_bar.low;
+      const double lower_wick=MathMin(closed_bar.open,closed_bar.close)-
+         closed_bar.low;
+      const double wick_ratio=lower_wick/candle_range;
+      const double reclaim_distance=closed_bar.close-pivot.price;
+      if(sweep_distance>=min_sweep_atr*atr_m5 &&
+         wick_ratio>=min_wick_range_ratio &&
+         reclaim_distance>=min_reclaim_atr*atr_m5)
+      {
+         trigger.state=V28_M5_POST_WICK;
+         trigger.wick_time=closed_bar.time;
+         trigger.wick_extreme=closed_bar.low;
+         trigger.corrective_pivot_time=0;
+         trigger.corrective_pivot_price=0.0;
+         trigger.reason="Qualified bearish sweep; waiting for a new LH";
+         return false;
+      }
+      trigger.reason=StringFormat(
+         "Bearish sweep rejected by filters (sweep=%.3f ATR, wick=%.2f, reclaim=%.3f ATR)",
+         sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
    }
 
    // Direct method: only a close beyond a confirmed, unconsumed pivot.
@@ -5695,6 +5729,9 @@ input int    InpM5TriggerExpiryBars_012=12;
 input int    InpM5TriggerExpiryBars_024=24;
 input int    InpM5TriggerExpiryBars_036=36;
 input double InpM5BreakBufferATR=0.10;
+input double InpM5MinSweepATR=0.05; // Experimental minimum distance beyond pivot
+input double InpM5MinWickRangeRatio=0.35; // Experimental minimum wick/range ratio
+input double InpM5MinReclaimATR=0.02; // Experimental close reclaim beyond pivot
 input double InpM5SL_ATR_Margin=0.20;
 
 input bool   InpUseOptionalFVG=false;
@@ -7515,6 +7552,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
       fresh_pivot_after,bar,
       InpM5PivotSize,InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
+      InpM5MinSweepATR,InpM5MinWickRangeRatio,InpM5MinReclaimATR,
       (InpM5TriggerExpiryMode==V29_M5_EXPIRY_012_BARS ?
          InpM5TriggerExpiryBars_012 :
        (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
