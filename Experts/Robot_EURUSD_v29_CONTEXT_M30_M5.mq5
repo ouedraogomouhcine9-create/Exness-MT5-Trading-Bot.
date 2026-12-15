@@ -6985,8 +6985,7 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          g_last_entry_signal_time=0;
          g_entry_count=0;
          g_pending_entry_signal_time=0;
-         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                            g_m30.direction,g_m30.bos_confirmation_time);
+         // M30 context must never reset or invalidate the independent M5 engine.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
@@ -7020,8 +7019,7 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          g_last_entry_signal_time=0;
          g_entry_count=0;
          g_pending_entry_signal_time=0;
-         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                            g_m30.direction,g_m30.bos_confirmation_time);
+         // M30 context must never reset or invalidate the independent M5 engine.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
@@ -7060,7 +7058,7 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          g_m30.phase=V28_M30_INVALID;
          g_m30.reason="Protected M30 swing invalidated while M5 entry was pending";
          g_setup_entry_status=V28_ENTRY_REJECTED;
-         V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
+         // M30 invalidation is informational; independent M5 state is untouched.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","REJECTED",g_m30.reason,
@@ -7094,10 +7092,7 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          bar.time+PeriodSeconds(PERIOD_M30),bar.close,g_m30))
       {
          g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-         V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                            g_m30.direction,
-                            (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
-                                                         g_m30.bos_confirmation_time));
+         // M30 confirmation does not activate or reset the M5 engine.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
@@ -7856,9 +7851,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    }
 
    const datetime activation=g_m5.activation_time;
-   datetime fresh_pivot_after=activation;
-   if(g_restored_activation_time>fresh_pivot_after)
-      fresh_pivot_after=g_restored_activation_time;
+   const datetime fresh_pivot_after=activation;
 
    const bool signal_confirmed=V28_ProcessM5Trigger(
       InpSymbol,g_m5.m5_setup_id,direction,activation,
@@ -8021,6 +8014,11 @@ int OnInit()
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
+   V29_ReconcileAllPendingIntents();
+   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
+      !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt &&
+      V28_ClearGlobalEntryBlockAfterReconciliation())
+      g_block_new_entries=false;
    for(int side=0;side<2;side++)
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
@@ -8048,11 +8046,6 @@ int OnInit()
             V28_BlockNewEntries("Initial independent M5 state could not be saved");
       }
    }
-   V29_ReconcileAllPendingIntents();
-   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
-      !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt &&
-      V28_ClearGlobalEntryBlockAfterReconciliation())
-      g_block_new_entries=false;
    V28_ActivateDirection(V28_SETUP_BUY);
 
    g_last_h1_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_H1,0);
