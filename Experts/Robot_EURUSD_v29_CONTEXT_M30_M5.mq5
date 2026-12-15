@@ -210,174 +210,6 @@ bool V29_WriteAtomicRecord(const string file_name,const string body)
    return true;
 }
 
-// M5 state storage uses a dedicated filename and lock namespace per
-// symbol/direction. The generic atomic-record envelope supplies checksum,
-// temporary-file write, flush, verification and atomic replacement.
-string V29_M5StateFileName(const string symbol,const int direction)
-{
-   if(direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) return "";
-   return V29_StateFileName("M5STATE",symbol,
-      (direction==V28_SETUP_BUY ? "BUY_V1" : "SELL_V1"));
-}
-
-string V29_M5StateLockBase(const string symbol,const int direction)
-{
-   return V28_SetupKey(symbol,
-      StringFormat("M5STATE.V1.%d",direction));
-}
-
-bool V29_SaveM5PersistentState(V29_M5PersistentState &state)
-{
-   if(state.symbol=="" || state.m5_setup_id==0 ||
-      (double)state.m5_setup_id>9007199254740991.0 ||
-      (state.direction!=V28_SETUP_BUY && state.direction!=V28_SETUP_SELL) ||
-      state.trigger_state<V28_M5_INACTIVE ||
-      state.trigger_state>V28_M5_CANCELLED ||
-      state.created_at<=0 || state.activation_time<=0 ||
-      state.expires_at<=state.activation_time ||
-      state.pivot_reference_time<0 || state.pivot_reference_price<0.0 ||
-      (state.pivot_reference_type!=-1 && state.pivot_reference_type!=0 &&
-       state.pivot_reference_type!=1) ||
-      state.sweep_time<0 || state.sweep_extreme<0.0 ||
-      state.wick_range_ratio<0.0 || state.reclaim_atr<0.0 ||
-      state.corrective_pivot_time<0 || state.corrective_pivot_price<0.0 ||
-      state.last_processed_bar<0 || state.signal_time<0 ||
-      state.signal_close<0.0 || state.trigger_level<0.0 ||
-      state.consumed_signal_time<0 ||
-      state.entry_status<V28_ENTRY_UNPROCESSED ||
-      state.entry_status>V28_ENTRY_EXPIRED ||
-      state.entry_count<0 || state.pending_entry_signal_time<0)
-      return false;
-
-   const string lock_base=V29_M5StateLockBase(state.symbol,state.direction);
-   double lease_value=0.0;
-   if(!V28_AcquireSetupWriteLock(lock_base,lease_value))
-      return false;
-
-   V29_M5PersistentState current;
-   const int current_status=V29_LoadM5PersistentState(
-      state.symbol,state.direction,current);
-   if(current_status<0)
-   {
-      V28_ReleaseSetupWriteLock(lock_base,lease_value);
-      return false;
-   }
-   if(current_status==1)
-   {
-      const bool current_terminal=
-         (current.trigger_state==V28_M5_CANCELLED);
-      const bool incoming_terminal=
-         (state.trigger_state==V28_M5_CANCELLED);
-      if((current.m5_setup_id!=state.m5_setup_id &&
-          !current_terminal && current.created_at>=state.created_at) ||
-         (current.m5_setup_id==state.m5_setup_id &&
-          (state.last_processed_bar<current.last_processed_bar ||
-           state.consumed_signal_time<current.consumed_signal_time ||
-           state.entry_count<current.entry_count ||
-           (current_terminal && !incoming_terminal))))
-      {
-         V28_ReleaseSetupWriteLock(lock_base,lease_value);
-         PrintFormat("V29 M5 state write rejected as stale | direction=%d | current_id=%I64u | incoming_id=%I64u",
-            state.direction,current.m5_setup_id,state.m5_setup_id);
-         return false;
-      }
-   }
-
-   state.revision=(long)TimeLocal()*1000000+
-                  (long)(GetMicrosecondCount()%1000000);
-   const string body=StringFormat(
-      "%s|%I64u|%d|%d|%I64d|%I64d|%I64d|%I64d|%.17g|%d|%I64d|%.17g|%.17g|%.17g|%I64d|%.17g|%I64d|%I64d|%.17g|%.17g|%I64d|%d|%d|%I64d|%I64d",
-      state.symbol,state.m5_setup_id,state.direction,state.trigger_state,
-      (long)state.created_at,(long)state.activation_time,(long)state.expires_at,
-      (long)state.pivot_reference_time,state.pivot_reference_price,
-      state.pivot_reference_type,(long)state.sweep_time,state.sweep_extreme,
-      state.wick_range_ratio,state.reclaim_atr,
-      (long)state.corrective_pivot_time,state.corrective_pivot_price,
-      (long)state.last_processed_bar,(long)state.signal_time,
-      state.signal_close,state.trigger_level,(long)state.consumed_signal_time,
-      state.entry_status,state.entry_count,
-      (long)state.pending_entry_signal_time,state.revision);
-   const bool saved=V29_WriteAtomicRecord(
-      V29_M5StateFileName(state.symbol,state.direction),body);
-   V28_ReleaseSetupWriteLock(lock_base,lease_value);
-   return saved;
-}
-
-// Return 1=loaded, 0=absent, -1=corrupt or identity mismatch.
-int V29_LoadM5PersistentState(const string symbol,
-                              const int direction,
-                              V29_M5PersistentState &state)
-{
-   if(symbol=="" ||
-      (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL))
-      return -1;
-   string body;
-   const int status=V29_ReadAtomicRecord(
-      V29_M5StateFileName(symbol,direction),body);
-   if(status!=1) return status;
-
-   string f[];
-   if(StringSplit(body,'|',f)!=25 || f[0]!=symbol ||
-      (int)StringToInteger(f[2])!=direction)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="M5 persistent state identity/schema mismatch";
-      return -1;
-   }
-   state.symbol=f[0];
-   state.m5_setup_id=(ulong)StringToInteger(f[1]);
-   state.direction=(int)StringToInteger(f[2]);
-   state.trigger_state=(int)StringToInteger(f[3]);
-   state.created_at=(datetime)StringToInteger(f[4]);
-   state.activation_time=(datetime)StringToInteger(f[5]);
-   state.expires_at=(datetime)StringToInteger(f[6]);
-   state.pivot_reference_time=(datetime)StringToInteger(f[7]);
-   state.pivot_reference_price=StringToDouble(f[8]);
-   state.pivot_reference_type=(int)StringToInteger(f[9]);
-   state.sweep_time=(datetime)StringToInteger(f[10]);
-   state.sweep_extreme=StringToDouble(f[11]);
-   state.wick_range_ratio=StringToDouble(f[12]);
-   state.reclaim_atr=StringToDouble(f[13]);
-   state.corrective_pivot_time=(datetime)StringToInteger(f[14]);
-   state.corrective_pivot_price=StringToDouble(f[15]);
-   state.last_processed_bar=(datetime)StringToInteger(f[16]);
-   state.signal_time=(datetime)StringToInteger(f[17]);
-   state.signal_close=StringToDouble(f[18]);
-   state.trigger_level=StringToDouble(f[19]);
-   state.consumed_signal_time=(datetime)StringToInteger(f[20]);
-   state.entry_status=(int)StringToInteger(f[21]);
-   state.entry_count=(int)StringToInteger(f[22]);
-   state.pending_entry_signal_time=(datetime)StringToInteger(f[23]);
-   state.revision=(long)StringToInteger(f[24]);
-
-   if(state.m5_setup_id==0 ||
-      (double)state.m5_setup_id>9007199254740991.0 ||
-      state.trigger_state<V28_M5_INACTIVE ||
-      state.trigger_state>V28_M5_CANCELLED ||
-      state.created_at<=0 || state.activation_time<=0 ||
-      state.expires_at<=state.activation_time ||
-      state.pivot_reference_time<0 || state.pivot_reference_price<0.0 ||
-      (state.pivot_reference_type!=-1 && state.pivot_reference_type!=0 &&
-       state.pivot_reference_type!=1) ||
-      state.sweep_time<0 || state.sweep_extreme<0.0 ||
-      state.wick_range_ratio<0.0 || state.reclaim_atr<0.0 ||
-      state.corrective_pivot_time<0 || state.corrective_pivot_price<0.0 ||
-      state.last_processed_bar<0 || state.signal_time<0 ||
-      state.signal_close<0.0 || state.trigger_level<0.0 ||
-      state.consumed_signal_time<0 ||
-      state.entry_status<V28_ENTRY_UNPROCESSED ||
-      state.entry_status>V28_ENTRY_EXPIRED ||
-      state.entry_count<0 || state.pending_entry_signal_time<0 ||
-      state.revision<=0)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="M5 persistent state failed semantic validation";
-      return -1;
-   }
-   return 1;
-}
-
-
 string V29_EventCsvFileName(const string symbol)
 {
    const long login=AccountInfoInteger(ACCOUNT_LOGIN);
@@ -2819,6 +2651,173 @@ struct V29_M5PersistentState
    datetime pending_entry_signal_time;
    long revision;
 };
+
+// M5 state storage uses a dedicated filename and lock namespace per
+// symbol/direction. The generic atomic-record envelope supplies checksum,
+// temporary-file write, flush, verification and atomic replacement.
+string V29_M5StateFileName(const string symbol,const int direction)
+{
+   if(direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) return "";
+   return V29_StateFileName("M5STATE",symbol,
+      (direction==V28_SETUP_BUY ? "BUY_V1" : "SELL_V1"));
+}
+
+string V29_M5StateLockBase(const string symbol,const int direction)
+{
+   return V28_SetupKey(symbol,
+      StringFormat("M5STATE.V1.%d",direction));
+}
+
+bool V29_SaveM5PersistentState(V29_M5PersistentState &state)
+{
+   if(state.symbol=="" || state.m5_setup_id==0 ||
+      (double)state.m5_setup_id>9007199254740991.0 ||
+      (state.direction!=V28_SETUP_BUY && state.direction!=V28_SETUP_SELL) ||
+      state.trigger_state<V28_M5_INACTIVE ||
+      state.trigger_state>V28_M5_CANCELLED ||
+      state.created_at<=0 || state.activation_time<=0 ||
+      state.expires_at<=state.activation_time ||
+      state.pivot_reference_time<0 || state.pivot_reference_price<0.0 ||
+      (state.pivot_reference_type!=-1 && state.pivot_reference_type!=0 &&
+       state.pivot_reference_type!=1) ||
+      state.sweep_time<0 || state.sweep_extreme<0.0 ||
+      state.wick_range_ratio<0.0 || state.reclaim_atr<0.0 ||
+      state.corrective_pivot_time<0 || state.corrective_pivot_price<0.0 ||
+      state.last_processed_bar<0 || state.signal_time<0 ||
+      state.signal_close<0.0 || state.trigger_level<0.0 ||
+      state.consumed_signal_time<0 ||
+      state.entry_status<V28_ENTRY_UNPROCESSED ||
+      state.entry_status>V28_ENTRY_EXPIRED ||
+      state.entry_count<0 || state.pending_entry_signal_time<0)
+      return false;
+
+   const string lock_base=V29_M5StateLockBase(state.symbol,state.direction);
+   double lease_value=0.0;
+   if(!V28_AcquireSetupWriteLock(lock_base,lease_value))
+      return false;
+
+   V29_M5PersistentState current;
+   const int current_status=V29_LoadM5PersistentState(
+      state.symbol,state.direction,current);
+   if(current_status<0)
+   {
+      V28_ReleaseSetupWriteLock(lock_base,lease_value);
+      return false;
+   }
+   if(current_status==1)
+   {
+      const bool current_terminal=
+         (current.trigger_state==V28_M5_CANCELLED);
+      const bool incoming_terminal=
+         (state.trigger_state==V28_M5_CANCELLED);
+      if((current.m5_setup_id!=state.m5_setup_id &&
+          !current_terminal && current.created_at>=state.created_at) ||
+         (current.m5_setup_id==state.m5_setup_id &&
+          (state.last_processed_bar<current.last_processed_bar ||
+           state.consumed_signal_time<current.consumed_signal_time ||
+           state.entry_count<current.entry_count ||
+           (current_terminal && !incoming_terminal))))
+      {
+         V28_ReleaseSetupWriteLock(lock_base,lease_value);
+         PrintFormat("V29 M5 state write rejected as stale | direction=%d | current_id=%I64u | incoming_id=%I64u",
+            state.direction,current.m5_setup_id,state.m5_setup_id);
+         return false;
+      }
+   }
+
+   state.revision=(long)TimeLocal()*1000000+
+                  (long)(GetMicrosecondCount()%1000000);
+   const string body=StringFormat(
+      "%s|%I64u|%d|%d|%I64d|%I64d|%I64d|%I64d|%.17g|%d|%I64d|%.17g|%.17g|%.17g|%I64d|%.17g|%I64d|%I64d|%.17g|%.17g|%I64d|%d|%d|%I64d|%I64d",
+      state.symbol,state.m5_setup_id,state.direction,state.trigger_state,
+      (long)state.created_at,(long)state.activation_time,(long)state.expires_at,
+      (long)state.pivot_reference_time,state.pivot_reference_price,
+      state.pivot_reference_type,(long)state.sweep_time,state.sweep_extreme,
+      state.wick_range_ratio,state.reclaim_atr,
+      (long)state.corrective_pivot_time,state.corrective_pivot_price,
+      (long)state.last_processed_bar,(long)state.signal_time,
+      state.signal_close,state.trigger_level,(long)state.consumed_signal_time,
+      state.entry_status,state.entry_count,
+      (long)state.pending_entry_signal_time,state.revision);
+   const bool saved=V29_WriteAtomicRecord(
+      V29_M5StateFileName(state.symbol,state.direction),body);
+   V28_ReleaseSetupWriteLock(lock_base,lease_value);
+   return saved;
+}
+
+// Return 1=loaded, 0=absent, -1=corrupt or identity mismatch.
+int V29_LoadM5PersistentState(const string symbol,
+                              const int direction,
+                              V29_M5PersistentState &state)
+{
+   if(symbol=="" ||
+      (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL))
+      return -1;
+   string body;
+   const int status=V29_ReadAtomicRecord(
+      V29_M5StateFileName(symbol,direction),body);
+   if(status!=1) return status;
+
+   string f[];
+   if(StringSplit(body,'|',f)!=25 || f[0]!=symbol ||
+      (int)StringToInteger(f[2])!=direction)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="M5 persistent state identity/schema mismatch";
+      return -1;
+   }
+   state.symbol=f[0];
+   state.m5_setup_id=(ulong)StringToInteger(f[1]);
+   state.direction=(int)StringToInteger(f[2]);
+   state.trigger_state=(int)StringToInteger(f[3]);
+   state.created_at=(datetime)StringToInteger(f[4]);
+   state.activation_time=(datetime)StringToInteger(f[5]);
+   state.expires_at=(datetime)StringToInteger(f[6]);
+   state.pivot_reference_time=(datetime)StringToInteger(f[7]);
+   state.pivot_reference_price=StringToDouble(f[8]);
+   state.pivot_reference_type=(int)StringToInteger(f[9]);
+   state.sweep_time=(datetime)StringToInteger(f[10]);
+   state.sweep_extreme=StringToDouble(f[11]);
+   state.wick_range_ratio=StringToDouble(f[12]);
+   state.reclaim_atr=StringToDouble(f[13]);
+   state.corrective_pivot_time=(datetime)StringToInteger(f[14]);
+   state.corrective_pivot_price=StringToDouble(f[15]);
+   state.last_processed_bar=(datetime)StringToInteger(f[16]);
+   state.signal_time=(datetime)StringToInteger(f[17]);
+   state.signal_close=StringToDouble(f[18]);
+   state.trigger_level=StringToDouble(f[19]);
+   state.consumed_signal_time=(datetime)StringToInteger(f[20]);
+   state.entry_status=(int)StringToInteger(f[21]);
+   state.entry_count=(int)StringToInteger(f[22]);
+   state.pending_entry_signal_time=(datetime)StringToInteger(f[23]);
+   state.revision=(long)StringToInteger(f[24]);
+
+   if(state.m5_setup_id==0 ||
+      (double)state.m5_setup_id>9007199254740991.0 ||
+      state.trigger_state<V28_M5_INACTIVE ||
+      state.trigger_state>V28_M5_CANCELLED ||
+      state.created_at<=0 || state.activation_time<=0 ||
+      state.expires_at<=state.activation_time ||
+      state.pivot_reference_time<0 || state.pivot_reference_price<0.0 ||
+      (state.pivot_reference_type!=-1 && state.pivot_reference_type!=0 &&
+       state.pivot_reference_type!=1) ||
+      state.sweep_time<0 || state.sweep_extreme<0.0 ||
+      state.wick_range_ratio<0.0 || state.reclaim_atr<0.0 ||
+      state.corrective_pivot_time<0 || state.corrective_pivot_price<0.0 ||
+      state.last_processed_bar<0 || state.signal_time<0 ||
+      state.signal_close<0.0 || state.trigger_level<0.0 ||
+      state.consumed_signal_time<0 ||
+      state.entry_status<V28_ENTRY_UNPROCESSED ||
+      state.entry_status>V28_ENTRY_EXPIRED ||
+      state.entry_count<0 || state.pending_entry_signal_time<0 ||
+      state.revision<=0)
+   {
+      g_v29_persistence_corrupt=true;
+      g_v29_persistence_reason="M5 persistent state failed semantic validation";
+      return -1;
+   }
+   return 1;
+}
 
 void V28_ResetM5Trigger(V28_M5Trigger &trigger,
                         const string symbol,
