@@ -1,5 +1,5 @@
 #property strict
-#property version "1.314"
+#property version "1.315"
 #property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
 
 /*
@@ -6049,7 +6049,7 @@ input double InpM5SL_ATR_Margin=0.20;
 
 input bool   InpUseOptionalFVG=false;
 input double InpFVGMinimumGapATR=0.10;
-input ENUM_TIMEFRAMES InpFVGTimeframe=PERIOD_M30;
+input ENUM_TIMEFRAMES InpFVGTimeframe=PERIOD_M5;
 
 input int    InpNewsLeadMinutes=30;
 input int    InpNewsPostMinutes=30;
@@ -6187,12 +6187,12 @@ bool V28_GetStructuralTarget(const int direction,
 
    V28_SwingPoint target_pivot;
    const bool want_high=(direction==1);
-   if(!V28_FindPivotBefore(InpSymbol,PERIOD_M30,want_high,
-                           signal_time,InpM30PivotSize,InpM30PivotSize,
+   if(!V28_FindPivotBefore(InpSymbol,PERIOD_M5,want_high,
+                           signal_time,InpM5PivotSize,InpM5PivotSize,
                            InpStructureLookback,target_pivot))
       return false;
 
-   // Only a confirmed opposite M30 swing beyond entry is a valid target.
+   // Only a confirmed opposite M5 swing beyond entry is a valid target.
    if(target_pivot.confirmation_time>signal_time)
       return false;
    if(direction==1 && target_pivot.price<=entry)
