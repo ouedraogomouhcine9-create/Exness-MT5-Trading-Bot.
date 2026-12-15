@@ -7308,7 +7308,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "no order request was sent");
       Print("V29 SAFETY: entries are permitted on demo accounts only.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
+         return false;
       return false;
    }
 
@@ -7416,7 +7417,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "the optional filter rejected this M5 signal");
       Print("V29 entry rejected: optional FVG filter did not pass.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
+         return false;
       return false;
    }
 
@@ -7454,7 +7456,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "structural TP mode selected; no order request was sent");
       Print("V29 entry rejected: no confirmed M5 structural target beyond entry.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
+         return false;
       return false;
    }
 
@@ -7467,7 +7470,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "Take-profit calculation failed","no order request was sent");
       Print("V29 entry rejected: take-profit calculation failed.");
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
+         return false;
       return false;
    }
 
