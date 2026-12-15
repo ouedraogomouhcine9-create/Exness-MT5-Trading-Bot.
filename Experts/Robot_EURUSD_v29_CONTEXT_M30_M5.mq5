@@ -7318,7 +7318,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       now-g_m5.signal_time>PeriodSeconds(PERIOD_M5))
    {
       g_setup_entry_status=V28_ENTRY_REJECTED;
-      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      if(!V29_CommitM5ExecutionSnapshot("Stale M5 signal rejection could not be persisted"))
+         return false;
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "M5 signal timing is not reliable",
@@ -7328,8 +7329,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
-   // Point 18: each confirmed M5 close is consumed once; later independent
-   // M5 pivots may trigger additional entries on this same active M30 setup.
+   // Each confirmed M5 close is consumed once; later independent M5
+   // pivots may trigger additional entries in the autonomous M5 cycle.
    if(g_last_entry_signal_time>0 &&
       g_m5.signal_time<=g_last_entry_signal_time)
    {
@@ -7832,7 +7833,8 @@ bool V29_EnsureSignalFreshForExecution()
    {
       g_setup_entry_status=V28_ENTRY_REJECTED;
       g_m5.reason="Historical M5 signal discarded as stale during catch-up";
-      V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+      if(!V29_CommitM5ExecutionSnapshot("Stale M5 catch-up state could not be persisted"))
+         return false;
       PrintFormat("V29 stale M5 signal discarded | signal=%s | latest=%s",
                   TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES),
                   TimeToString(latest_m5_close,TIME_DATE|TIME_MINUTES));
