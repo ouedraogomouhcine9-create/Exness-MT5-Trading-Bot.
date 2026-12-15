@@ -1,5 +1,5 @@
 #property strict
-#property version "1.318"
+#property version "1.319"
 #property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
 
 /*
@@ -2715,17 +2715,34 @@ bool V29_SaveM5PersistentState(V29_M5PersistentState &state)
          (current.trigger_state==V28_M5_CANCELLED);
       const bool incoming_terminal=
          (state.trigger_state==V28_M5_CANCELLED);
-      if((current.m5_setup_id!=state.m5_setup_id &&
-          !current_terminal && current.created_at>=state.created_at) ||
+      const bool setup_id_regression=
+         (current.m5_setup_id!=state.m5_setup_id &&
+          current.created_at>=state.created_at);
+      const bool unresolved_entry_regression=
+         (current.entry_status==V28_ENTRY_IN_PROGRESS &&
+          state.entry_status!=V28_ENTRY_IN_PROGRESS &&
+          state.consumed_signal_time<=current.consumed_signal_time &&
+          state.entry_status!=V28_ENTRY_REJECTED &&
+          state.entry_status!=V28_ENTRY_CANCELLED &&
+          state.entry_status!=V28_ENTRY_EXPIRED);
+      const bool signal_state_regression=
+         (current.signal_time>0 &&
+          state.signal_time<current.signal_time &&
+          state.consumed_signal_time<=current.consumed_signal_time);
+      if(setup_id_regression ||
          (current.m5_setup_id==state.m5_setup_id &&
           (state.last_processed_bar<current.last_processed_bar ||
            state.consumed_signal_time<current.consumed_signal_time ||
            state.entry_count<current.entry_count ||
+           unresolved_entry_regression ||
+           signal_state_regression ||
            (current_terminal && !incoming_terminal))))
       {
          V28_ReleaseSetupWriteLock(lock_base,lease_value);
-         PrintFormat("V29 M5 state write rejected as stale | direction=%d | current_id=%I64u | incoming_id=%I64u",
-            state.direction,current.m5_setup_id,state.m5_setup_id);
+         PrintFormat("V29 M5 state write rejected as stale/regressive | direction=%d | current_id=%I64u | incoming_id=%I64u | current_bar=%I64d | incoming_bar=%I64d | current_status=%d | incoming_status=%d",
+            state.direction,current.m5_setup_id,state.m5_setup_id,
+            (long)current.last_processed_bar,(long)state.last_processed_bar,
+            current.entry_status,state.entry_status);
          return false;
       }
    }
