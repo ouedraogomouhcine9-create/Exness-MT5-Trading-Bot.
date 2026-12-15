@@ -6409,6 +6409,15 @@ bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
                                    const string reason,
                                    const bool keep_global_block)
 {
+   if(g_m5.m5_setup_id==0 || g_m5.direction!=direction ||
+      intent.setup_id!=g_m5.m5_setup_id ||
+      intent.signal_time!=pending_time || intent.direction!=direction)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: rejected intent does not match the active M5 identity");
+      return false;
+   }
+
    intent.state=V29_INTENT_REJECTED;
    if(!V29_SaveExecutionIntent(intent))
    {
@@ -6417,25 +6426,26 @@ bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
       return false;
    }
 
+   // Consume only this M5 signal; M30 remains analytical.
+   const ulong m5_id=g_m5.m5_setup_id;
+   const datetime m5_activation=g_m5.activation_time;
    g_last_entry_signal_time=pending_time;
    g_pending_entry_signal_time=0;
    g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-   V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-      g_m30.direction,
-      (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
-                                   g_m30.bos_confirmation_time));
-   if(!V28_SaveCurrentM30Setup())
+   V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,0))
    {
       g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: rejected signal could not be committed");
+      V28_BlockNewEntries("Execution or account state uncertain: rejected M5 signal could not be committed");
       return false;
    }
 
    g_v29_reconciliation_resolved=true;
    V28_StoreActiveDirection();
-   V29_LogTradingEvent(InpSymbol,g_m30.setup_id,direction,
+   V29_LogTradingEvent(InpSymbol,m5_id,direction,
       PERIOD_M5,"ORDER_RECOVERY","REJECTED",reason,
-      "server fill was closed or rejected during restart reconciliation");
+      "M5 signal consumed after server rejection or confirmed emergency close");
    if(keep_global_block)
       V28_BlockNewEntries(reason);
    Print("V29 recovered execution was rejected and the M5 signal was consumed: "+reason);
@@ -6449,16 +6459,16 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       return true;
 
    const datetime pending_time=g_pending_entry_signal_time;
-   if(pending_time<=0 || g_m30.setup_id==0)
+   if(pending_time<=0 || g_m5.m5_setup_id==0 || g_m5.direction!=direction || g_m5.signal_time!=pending_time)
    {
       g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: pending signal identity is missing");
+      V28_BlockNewEntries("Execution or account state uncertain: pending M5 signal identity is missing");
       return false;
    }
 
    V29_ExecutionIntent intent;
    const int intent_status=V29_LoadExecutionIntent(
-      InpSymbol,g_m30.setup_id,pending_time,intent);
+      InpSymbol,g_m5.m5_setup_id,pending_time,intent);
    if(intent_status!=1)
    {
       g_v29_unresolved_intent=true;
@@ -6636,24 +6646,24 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
          return false;
       }
 
+      const ulong m5_id=g_m5.m5_setup_id;
+      const datetime m5_activation=g_m5.activation_time;
       g_last_entry_signal_time=pending_time;
       g_entry_count++;
       g_pending_entry_signal_time=0;
       g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-      V28_ResetM5Trigger(g_m5,InpSymbol,g_m30.setup_id,
-                         g_m30.direction,
-                         (g_m30.confirmation_time>0 ? g_m30.confirmation_time :
-                                                      g_m30.bos_confirmation_time));
-      if(!V28_SaveCurrentM30Setup())
+      V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
+      if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+            g_entry_count,g_last_entry_signal_time,0))
       {
          g_v29_unresolved_intent=true;
-         V28_BlockNewEntries("Execution or account state uncertain: reconciled fill could not be committed to setup snapshot");
+         V28_BlockNewEntries("Execution or account state uncertain: reconciled fill could not be committed to M5 snapshot");
          return false;
       }
       g_v29_reconciliation_resolved=true;
       V28_StoreActiveDirection();
-      PrintFormat("V29 recovered filled execution after restart | setup=%I64u | order=%I64u | signal=%s",
-         g_m30.setup_id,intent.order_ticket,
+      PrintFormat("V29 recovered filled execution after restart | M5_setup=%I64u | order=%I64u | signal=%s",
+         m5_id,intent.order_ticket,
          TimeToString(pending_time,TIME_DATE|TIME_MINUTES));
       return true;
    }
@@ -6681,11 +6691,34 @@ bool V29_ReconcilePendingIntent(const int direction)
       return false;
    }
 
-   // Reload under the shared entry lock so a concurrent instance cannot
-   // make this reconciliation act on an obsolete setup snapshot.
-   V28_RestoreM30Setup(direction);
-   V28_ActivateDirection(direction);
-   const bool reconciled=V29_ReconcilePendingIntentUnlocked(direction);
+   // Reload the authoritative M5 snapshot under the shared entry lock.
+   const int side=V28_DirectionIndex(direction);
+   int restored_status=V28_ENTRY_UNPROCESSED;
+   int restored_count=0;
+   datetime consumed_time=0;
+   datetime pending_time=0;
+   const int restore_status=V29_RestoreM5TriggerSnapshot(
+      InpSymbol,direction,g_m5_by_direction[side],restored_status,
+      restored_count,consumed_time,pending_time);
+   bool reconciled=false;
+   if(restore_status!=1 || g_m5_by_direction[side].m5_setup_id==0 ||
+      g_m5_by_direction[side].direction!=direction ||
+      restored_status!=V28_ENTRY_IN_PROGRESS || pending_time<=0)
+   {
+      g_v29_unresolved_intent=true;
+      V28_ActivateDirection(direction);
+      V28_BlockNewEntries("Execution or account state uncertain: authoritative M5 snapshot is missing, corrupt, or has no pending intent");
+   }
+   else
+   {
+      g_entry_status_by_direction[side]=restored_status;
+      g_entry_count_by_direction[side]=restored_count;
+      g_last_entry_signal_time_by_direction[side]=consumed_time;
+      g_pending_entry_signal_time_by_direction[side]=pending_time;
+      V28_ActivateDirection(direction);
+      reconciled=V29_ReconcilePendingIntentUnlocked(direction);
+   }
+
    const bool released=V28_ReleaseEntryLock();
    if(!released)
    {
