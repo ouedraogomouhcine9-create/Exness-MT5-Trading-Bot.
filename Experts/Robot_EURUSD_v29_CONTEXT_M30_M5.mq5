@@ -7406,7 +7406,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_FVGZone fvg;
    if(!V28_PassOptionalFVG(InpUseOptionalFVG,InpSymbol,
-                           InpFVGTimeframe,direction,
+                           PERIOD_M5,direction,
                            InpStructureLookback,InpFVGMinimumGapATR,
                            14,fvg))
    {
@@ -7618,7 +7618,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       {
          reason="Final structural target or take-profit calculation failed";
          g_setup_entry_status=V28_ENTRY_REJECTED;
-         V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+         if(!V29_CommitM5ExecutionSnapshot("Final locked M5 rejection could not be persisted"))
+            V28_BlockNewEntries("Final locked M5 rejection could not be persisted");
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",reason,
          "final locked validation failed before OrderSend");
@@ -7770,7 +7771,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          if(execution.block_new_entries)
          {
             g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-            V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time);
+            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+                  g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+               V28_BlockNewEntries("Uncertain M5 execution state could not be persisted");
+            V28_StoreActiveDirection();
             V28_BlockNewEntries("Execution or account state uncertain");
          }
          else
