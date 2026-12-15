@@ -2911,12 +2911,20 @@ bool V29_SaveM5TriggerSnapshot(const V28_M5Trigger &trigger,
 
 int V29_RestoreM5TriggerSnapshot(const string symbol,
                                  const int direction,
-                                 V28_M5Trigger &trigger)
+                                 V28_M5Trigger &trigger,
+                                 int &entry_status,
+                                 int &entry_count,
+                                 datetime &consumed_signal_time,
+                                 datetime &pending_signal_time)
 {
    V29_M5PersistentState state;
    const int status=V29_LoadM5PersistentState(symbol,direction,state);
    if(status!=1) return status;
    V29_PersistentToM5Trigger(state,trigger);
+   entry_status=state.entry_status;
+   entry_count=state.entry_count;
+   consumed_signal_time=state.consumed_signal_time;
+   pending_signal_time=state.pending_entry_signal_time;
    return 1;
 }
 
@@ -7865,8 +7873,9 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
          InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
       g_m5);
 
-   if(!V29_SaveM5TriggerSnapshot(g_m5,V28_ENTRY_UNPROCESSED,
-         0,0,0))
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,
+         g_pending_entry_signal_time))
    {
       V28_BlockNewEntries("Independent M5 trigger state could not be persisted");
       return false;
@@ -8023,7 +8032,11 @@ int OnInit()
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
       const int m5_restore=V29_RestoreM5TriggerSnapshot(
-         InpSymbol,direction,g_m5_by_direction[side]);
+         InpSymbol,direction,g_m5_by_direction[side],
+         g_entry_status_by_direction[side],
+         g_entry_count_by_direction[side],
+         g_last_entry_signal_time_by_direction[side],
+         g_pending_entry_signal_time_by_direction[side]);
       if(m5_restore<0)
          V28_BlockNewEntries("Independent M5 state is corrupt or incompatible");
       else if(m5_restore==1)
