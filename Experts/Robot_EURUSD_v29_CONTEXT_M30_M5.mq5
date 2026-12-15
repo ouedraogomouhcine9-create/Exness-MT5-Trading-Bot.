@@ -7832,44 +7832,36 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 {
    if(bar.time<=0)
       return false;
-   if((g_m30.phase!=V28_M30_CONFIRMED &&
-       g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
-      g_setup_entry_status!=V28_ENTRY_UNPROCESSED)
-      return true;
+
+   const int direction=g_active_setup_direction;
+   if(direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL)
+      return false;
+
+   if(g_m5.state==V28_M5_CANCELLED || g_m5.state==V28_M5_INACTIVE ||
+      g_m5.m5_setup_id==0)
+   {
+      const datetime new_activation=bar.time;
+      const ulong new_id=V29_CreateM5SetupId(new_activation,direction);
+      if(new_id==0) return false;
+      V28_ResetM5Trigger(g_m5,InpSymbol,new_id,direction,new_activation);
+   }
+
    if(atr_m5<=0.0)
    {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
          PERIOD_M5,"M5_DATA","WAIT",
          "Aligned closed M5 ATR is unavailable",
          StringFormat("closed_bar=%s",TimeToString(bar.time,TIME_DATE|TIME_MINUTES)));
       return false;
    }
 
-   datetime activation=(g_m30.confirmation_time>0 ?
-      g_m30.confirmation_time : g_m30.bos_confirmation_time);
-   if(activation<=0) activation=TimeCurrent();
-
-   // Keep the original activation for the M5 expiry deadline. After a
-   // restart, separately require a newly confirmed pivot to avoid using
-   // structure formed while the terminal was offline.
-   if(g_m5.m5_setup_id==0)
-   {
-      const ulong new_m5_id=V29_CreateM5SetupId(activation,g_m30.direction);
-      if(new_m5_id==0) return false;
-      V28_ResetM5Trigger(g_m5,InpSymbol,new_m5_id,
-                         g_m30.direction,activation);
-   }
-
+   const datetime activation=g_m5.activation_time;
    datetime fresh_pivot_after=activation;
    if(g_restored_activation_time>fresh_pivot_after)
       fresh_pivot_after=g_restored_activation_time;
-   // Each additional entry requires a genuinely new M5 pivot after the
-   // previous entry signal, while retaining the original M30 activation.
-   if(g_last_entry_signal_time>fresh_pivot_after)
-      fresh_pivot_after=g_last_entry_signal_time;
 
    const bool signal_confirmed=V28_ProcessM5Trigger(
-      InpSymbol,g_m5.m5_setup_id,g_m30.direction,activation,
+      InpSymbol,g_m5.m5_setup_id,direction,activation,
       fresh_pivot_after,bar,
       InpM5PivotSize,InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
@@ -7880,9 +7872,8 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
          InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
       g_m5);
 
-   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
-         g_entry_count,g_last_entry_signal_time,
-         g_pending_entry_signal_time))
+   if(!V29_SaveM5TriggerSnapshot(g_m5,V28_ENTRY_UNPROCESSED,
+         0,0,0))
    {
       V28_BlockNewEntries("Independent M5 trigger state could not be persisted");
       return false;
@@ -7891,36 +7882,19 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    if(g_m5.reason!="")
    {
       const string trigger_status=(g_m5.state==V28_M5_SIGNAL_CONFIRMED ?
-         "INFORMATION" : (g_m5.state==V28_M5_CANCELLED ? "EXPIRED" : "WAIT"));
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+         "SIGNAL" : (g_m5.state==V28_M5_CANCELLED ? "EXPIRED" : "WAIT"));
+      V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
          PERIOD_M5,"M5_TRIGGER",trigger_status,g_m5.reason,
          StringFormat("bar=%s | signal=%s",
             TimeToString(bar.time,TIME_DATE|TIME_MINUTES),
             TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES)));
    }
 
-   if(g_m5.state==V28_M5_CANCELLED)
-   {
-      // Expiry is terminal for this M30 setup: propagate it to the entry
-      // status so the expired setup cannot hold the direction indefinitely.
-      g_setup_entry_status=V28_ENTRY_EXPIRED;
-      g_m30.phase=V28_M30_EXPIRED;
-      g_m30.reason="M5 trigger expired; M30 setup released";
-      if(!V28_SaveCurrentM30Setup())
-         V28_BlockNewEntries("Expired M5/M30 setup state could not be persisted");
-      PrintFormat("V29 M5 trigger expired | setup=%I64u | activation=%s",
-                  g_m30.setup_id,
-                  TimeToString(activation,TIME_DATE|TIME_MINUTES));
-      return true;
-   }
-
    if(signal_confirmed)
    {
-      PrintFormat("V29 M5 signal confirmed | setup=%I64u | time=%s",
-                  g_m30.setup_id,
-                  TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES));
-      if(V29_EnsureSignalFreshForExecution())
-         V28_ExecuteConfirmedSignal(atr_m5);
+      PrintFormat("V29 independent M5 signal confirmed | m5_id=%I64u | direction=%s | time=%s | order pipeline pending decoupling",
+         g_m5.m5_setup_id,(direction==V28_SETUP_BUY ? "BUY" : "SELL"),
+         TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES));
    }
    return true;
 }
@@ -8063,6 +8037,16 @@ int OnInit()
             g_m5_by_direction[side].m5_setup_id,
             (int)g_m5_by_direction[side].state);
       }
+      else
+      {
+         const datetime activation=TimeCurrent();
+         const ulong m5_id=V29_CreateM5SetupId(activation,direction);
+         V28_ResetM5Trigger(g_m5_by_direction[side],InpSymbol,
+                            m5_id,direction,activation);
+         if(!V29_SaveM5TriggerSnapshot(g_m5_by_direction[side],
+               V28_ENTRY_UNPROCESSED,0,0,0))
+            V28_BlockNewEntries("Initial independent M5 state could not be saved");
+      }
    }
    V29_ReconcileAllPendingIntents();
    if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
@@ -8110,18 +8094,19 @@ void OnTick()
    if(g_v29_persistence_corrupt && !g_block_new_entries)
       V28_BlockNewEntries(g_v29_persistence_reason);
 
-   // Retry H1 bars in chronological order. A cursor advances only after
-   // the historical candle and its aligned ATR are available and analysed.
+   // H1 is informational only. A failure in its cursor/history must not
+   // prevent the independent M5 engine from processing closed candles.
    const datetime latest_h1=iTime(InpSymbol,PERIOD_H1,1);
    if(g_last_h1_closed_bar<=0 && latest_h1>0)
    {
       if(V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,latest_h1))
          g_last_h1_closed_bar=latest_h1;
       else
-         return;
+         Print("V29 H1 context cursor unavailable; M5 processing continues independently.");
    }
    int h1_processed=0;
-   while(latest_h1>g_last_h1_closed_bar && h1_processed<4)
+   while(g_last_h1_closed_bar>0 && latest_h1>g_last_h1_closed_bar &&
+         h1_processed<4)
    {
       MqlRates h1bar;
       if(!V29_GetNextClosedBarAfter(InpSymbol,PERIOD_H1,
@@ -8140,133 +8125,112 @@ void OnTick()
       g_v29_analysis_cutoff=0;
       if(!V29_SaveBarCursor(InpSymbol,PERIOD_H1,0,h1bar.time))
       {
-         V28_BlockNewEntries("H1 bar cursor could not be persisted");
+         Print("V29 H1 context cursor could not be saved; M5 processing continues.");
          break;
       }
       g_last_h1_closed_bar=h1bar.time;
       h1_processed++;
    }
 
-   // Process M30 and M5 events on one chronological timeline per direction.
-   // At equal close times, M5 is evaluated first; an M30 BOS cannot use the
-   // M5 candle that closes at the exact same instant as its activation.
+   // Autonomous M5 closed-bar stream. It has its own cursor, state and
+   // persistence; no M30 setup, M30 cursor or H1 result is a prerequisite.
+   const datetime latest_m5=iTime(InpSymbol,PERIOD_M5,1);
    for(int side=0;side<2;side++)
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
       V28_ActivateDirection(direction);
-      int events_processed=0;
-      const datetime latest_m30=iTime(InpSymbol,PERIOD_M30,1);
-      const datetime latest_m5=iTime(InpSymbol,PERIOD_M5,1);
-      if(g_last_m30_closed_bar[side]<=0 && latest_m30>0)
-      {
-         if(V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,latest_m30))
-            g_last_m30_closed_bar[side]=latest_m30;
-         else
-         {
-            V28_BlockNewEntries("M30 initial bar cursor could not be persisted");
-            continue;
-         }
-      }
+
       if(g_last_m5_closed_bar[side]<=0 && latest_m5>0)
       {
          if(V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,latest_m5))
             g_last_m5_closed_bar[side]=latest_m5;
          else
          {
-            V28_BlockNewEntries("M5 initial bar cursor could not be persisted");
+            V28_BlockNewEntries("Independent M5 initial cursor could not be persisted");
             continue;
          }
       }
 
-      while(events_processed<24)
+      int m5_processed=0;
+      while(latest_m5>g_last_m5_closed_bar[side] && m5_processed<24)
       {
-         MqlRates next_m30,next_m5;
-         const bool have_m30=V29_GetNextClosedBarAfter(
-            InpSymbol,PERIOD_M30,g_last_m30_closed_bar[side],
-            latest_m30,next_m30);
-         const bool have_m5=V29_GetNextClosedBarAfter(
-            InpSymbol,PERIOD_M5,g_last_m5_closed_bar[side],
-            latest_m5,next_m5);
-         const bool m30_pending=(latest_m30>g_last_m30_closed_bar[side]);
-         const bool m5_pending=(latest_m5>g_last_m5_closed_bar[side]);
-         // Never skip an earlier timeframe event just because its history
-         // has not loaded yet; wait and retry both streams on the next tick.
-         if((m30_pending && !have_m30) || (m5_pending && !have_m5))
-            break;
-         if(!have_m30 && !have_m5)
+         MqlRates m5bar;
+         if(!V29_GetNextClosedBarAfter(InpSymbol,PERIOD_M5,
+               g_last_m5_closed_bar[side],latest_m5,m5bar))
             break;
 
-         const bool process_m5=(have_m5 &&
-            (!have_m30 ||
-             next_m5.time+PeriodSeconds(PERIOD_M5)<=
-             next_m30.time+PeriodSeconds(PERIOD_M30)));
-
-         if(process_m5)
+         g_v29_analysis_cutoff=m5bar.time+PeriodSeconds(PERIOD_M5);
+         MqlRates m5_history[];
+         double atr_m5=0.0;
+         if(!V28_LoadRates(InpSymbol,PERIOD_M5,InpStructureLookback,m5_history) ||
+            !V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
+            !V28_ProcessM5Bar(m5bar,atr_m5))
          {
-            if((g_m30.phase==V28_M30_CONFIRMED ||
-                g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST) &&
-               g_setup_entry_status==V28_ENTRY_UNPROCESSED)
-            {
-               g_v29_analysis_cutoff=next_m5.time+PeriodSeconds(PERIOD_M5);
-               MqlRates m5_history[];
-               double atr_m5=0.0;
-               if(!V28_LoadRates(InpSymbol,PERIOD_M5,InpStructureLookback,m5_history) ||
-                  !V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
-                  !V28_ProcessM5Bar(next_m5,atr_m5))
-               {
-                  g_v29_analysis_cutoff=0;
-                  break;
-               }
-               g_v29_analysis_cutoff=0;
-            }
-            if(!V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,next_m5.time))
-            {
-               V28_BlockNewEntries("M5 bar cursor could not be persisted");
-               break;
-            }
-            g_last_m5_closed_bar[side]=next_m5.time;
-         }
-         else
-         {
-            g_v29_analysis_cutoff=next_m30.time+PeriodSeconds(PERIOD_M30);
-            MqlRates m30_history[];
-            double atr_m30=0.0;
-            if(!V28_LoadRates(InpSymbol,PERIOD_M30,InpStructureLookback,m30_history) ||
-               !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30) ||
-               !V28_ProcessM30Bar(next_m30,atr_m30))
-            {
-               g_v29_analysis_cutoff=0;
-               break;
-            }
             g_v29_analysis_cutoff=0;
-            if(!V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,next_m30.time))
-            {
-               V28_BlockNewEntries("M30 bar cursor could not be persisted");
-               break;
-            }
-            g_last_m30_closed_bar[side]=next_m30.time;
+            break;
          }
-         events_processed++;
+         g_v29_analysis_cutoff=0;
+
+         if(!V29_SaveBarCursor(InpSymbol,PERIOD_M5,direction,m5bar.time))
+         {
+            V28_BlockNewEntries("Independent M5 bar cursor could not be persisted");
+            break;
+         }
+         g_last_m5_closed_bar[side]=m5bar.time;
+         m5_processed++;
       }
-
-      // Live tick contact is separate from historical candle replay.
-      g_v29_analysis_cutoff=0;
-      V28_CheckIntrabarRetest();
-
-      // Retry pending fresh signals on later ticks without waiting for a
-      // new M5 candle; a temporary BUY block does not affect the SELL side.
-      if(InpEnableNewEntries &&
-         g_m5.state==V28_M5_SIGNAL_CONFIRMED &&
-         g_setup_entry_status==V28_ENTRY_UNPROCESSED)
-      {
-         double atr_pending=0.0;
-         if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_pending) &&
-            V29_EnsureSignalFreshForExecution())
-            V28_ExecuteConfirmedSignal(atr_pending);
-      }
-
       V28_StoreActiveDirection();
    }
+
+   // M30 remains a separate informational stream. It cannot gate M5.
+   for(int side=0;side<2;side++)
+   {
+      const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
+      V28_ActivateDirection(direction);
+      const datetime latest_m30=iTime(InpSymbol,PERIOD_M30,1);
+      if(g_last_m30_closed_bar[side]<=0 && latest_m30>0)
+      {
+         if(V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,latest_m30))
+            g_last_m30_closed_bar[side]=latest_m30;
+         else
+         {
+            Print("V29 M30 context cursor unavailable; independent M5 engine continues.");
+            continue;
+         }
+      }
+
+      int m30_processed=0;
+      while(latest_m30>g_last_m30_closed_bar[side] && m30_processed<8)
+      {
+         MqlRates m30bar;
+         if(!V29_GetNextClosedBarAfter(InpSymbol,PERIOD_M30,
+               g_last_m30_closed_bar[side],latest_m30,m30bar))
+            break;
+         g_v29_analysis_cutoff=m30bar.time+PeriodSeconds(PERIOD_M30);
+         MqlRates m30_history[];
+         double atr_m30=0.0;
+         if(!V28_LoadRates(InpSymbol,PERIOD_M30,InpStructureLookback,m30_history) ||
+            !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30) ||
+            !V28_ProcessM30Bar(m30bar,atr_m30))
+         {
+            g_v29_analysis_cutoff=0;
+            break;
+         }
+         g_v29_analysis_cutoff=0;
+         if(!V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,m30bar.time))
+         {
+            Print("V29 M30 context cursor could not be saved; M5 remains independent.");
+            break;
+         }
+         g_last_m30_closed_bar[side]=m30bar.time;
+         m30_processed++;
+      }
+
+      g_v29_analysis_cutoff=0;
+      V28_CheckIntrabarRetest();
+      V28_StoreActiveDirection();
+   }
+
    g_v29_analysis_cutoff=0;
    GlobalVariablesFlush();
 
