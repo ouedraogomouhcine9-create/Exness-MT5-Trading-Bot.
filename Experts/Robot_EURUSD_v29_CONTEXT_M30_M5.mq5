@@ -1,5 +1,5 @@
 #property strict
-#property version "1.310"
+#property version "1.311"
 #property description "v29 EURUSD context H4/H1, M30 two-way setups, M5 execution, demo guard."
 
 /*
@@ -5664,7 +5664,7 @@ input double InpRiskPercent=0.50;
 input double InpAggregateRiskCapPercent=1.50;
 input int    InpMaxOpenPositions=3; // Point 18: three concurrent EA positions by default
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
-input double InpMaxSpreadNormalPoints=10.0;
+input double InpMaxSpreadNormalPoints=20.0; // provisional 2.0-pip ceiling for the reported Standard-account spread; validate on demo
 input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
 input int    InpMaxQuoteAgeSeconds=3; // provisional freshness ceiling; validate on demo
 input double InpMaxMarginFraction=0.50;
