@@ -1,5 +1,5 @@
 #property strict
-#property version "1.317"
+#property version "1.318"
 #property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
 
 /*
@@ -6318,7 +6318,7 @@ void V28_LogTemporaryEntryBlock(const string reason)
    {
       const string side=(g_active_setup_direction==V28_SETUP_BUY ? "BUY" : "SELL");
       Print("V29 "+side+" entry waiting (signal remains eligible): "+reason);
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
+      V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,g_m5.direction,
          PERIOD_M5,"ENTRY_GATE","WAIT",reason,
          "direction-specific throttle; confirmed signal remains eligible only while fresh");
       g_last_entry_wait_reason_by_direction[index]=reason;
@@ -6332,12 +6332,14 @@ void V28_LogTemporaryEntryBlock(const string reason)
 bool V28_KeepSignalPendingForRetry(const string reason)
 {
    g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-   if(!V28_SaveCurrentM30Setup())
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
    {
       V28_BlockNewEntries("Could not persist retryable M5 signal state");
-      Print("V29 CRITICAL: retryable signal state could not be persisted.");
+      Print("V29 CRITICAL: retryable M5 signal state could not be persisted.");
       return false;
    }
+   V28_StoreActiveDirection();
    V28_LogTemporaryEntryBlock(reason);
    return true;
 }
@@ -8168,6 +8170,15 @@ void OnTick()
          }
          g_last_m5_closed_bar[side]=m5bar.time;
          m5_processed++;
+      }
+      // Retry a still-fresh confirmed M5 signal on every tick. Temporary
+      // spread/news/quote conditions must not require another M5 bar to retry.
+      if(g_m5.state==V28_M5_SIGNAL_CONFIRMED)
+      {
+         double execution_atr_m5=0.0;
+         if(V28_GetClosedATR(InpSymbol,PERIOD_M5,14,execution_atr_m5) &&
+            execution_atr_m5>0.0)
+            V28_ExecuteConfirmedSignal(execution_atr_m5);
       }
       V28_StoreActiveDirection();
    }
