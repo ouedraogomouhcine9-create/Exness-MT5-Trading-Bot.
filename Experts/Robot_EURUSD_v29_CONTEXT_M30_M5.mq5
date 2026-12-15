@@ -8009,11 +8009,6 @@ int OnInit()
    }
    V28_RestoreM30Setup(V28_SETUP_BUY);
    V28_RestoreM30Setup(V28_SETUP_SELL);
-   V29_ReconcileAllPendingIntents();
-   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
-      !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt &&
-      V28_ClearGlobalEntryBlockAfterReconciliation())
-      g_block_new_entries=false;
    for(int side=0;side<2;side++)
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
@@ -8045,6 +8040,15 @@ int OnInit()
             V28_BlockNewEntries("Initial independent M5 state could not be saved");
       }
    }
+
+   // M5 BUY/SELL snapshots must be restored before execution-intent
+   // reconciliation. The M5 snapshot is the authority for pending signals.
+   V29_ReconcileAllPendingIntents();
+   if(g_v29_reconciliation_resolved && !g_v29_unresolved_intent &&
+      !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt &&
+      V28_ClearGlobalEntryBlockAfterReconciliation())
+      g_block_new_entries=false;
+
    V28_ActivateDirection(V28_SETUP_BUY);
 
    g_last_h1_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_H1,0);
