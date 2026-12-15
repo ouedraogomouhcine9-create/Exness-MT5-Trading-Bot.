@@ -1,5 +1,5 @@
 #property strict
-#property version "1.311"
+#property version "1.312"
 #property description "v29 EURUSD context H4/H1, M30 two-way setups, M5 execution, demo guard."
 
 /*
@@ -5674,7 +5674,7 @@ input int    InpH4PivotLeft=3;
 input int    InpH4PivotRight=3;
 input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
-input int    InpM5PivotSize=3;
+input int    InpM5PivotSize=2; // Experimental baseline 2/2; compare 3/3 and 5/5 in tests
 input int    InpStructureLookback=240;
 
 input int    InpH1CorrectionEndMethod=1;
