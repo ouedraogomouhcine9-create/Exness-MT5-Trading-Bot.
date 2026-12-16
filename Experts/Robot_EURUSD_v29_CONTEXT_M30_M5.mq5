@@ -7682,7 +7682,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_FVGZone fvg;
    if(!V28_PassOptionalFVG(InpUseOptionalFVG,InpSymbol,
-                           PERIOD_M5,direction,
+                           InpFVGTimeframe,direction,
                            InpStructureLookback,InpFVGMinimumGapATR,
                            14,fvg))
    {
@@ -8216,6 +8216,19 @@ int OnInit()
       (InpM30RetestConfirmationMode!=1 &&
        InpM30RetestConfirmationMode!=2) ||
       InpM30PostWickExpiryBars<1 ||
+      InpH1EndBufferATR<0.0 ||
+      InpM30InvalidationBufferATR<0.0 ||
+      InpM5BreakBufferATR<0.0 ||
+      InpM5MinSweepATR<0.0 ||
+      InpM5MinWickRangeRatio<0.0 || InpM5MinWickRangeRatio>1.0 ||
+      InpM5MinReclaimATR<0.0 ||
+      InpFVGMinimumGapATR<0.0 ||
+      (InpUseOptionalFVG &&
+       InpFVGTimeframe!=PERIOD_M5 &&
+       InpFVGTimeframe!=PERIOD_M15 &&
+       InpFVGTimeframe!=PERIOD_M30 &&
+       InpFVGTimeframe!=PERIOD_H1 &&
+       InpFVGTimeframe!=PERIOD_H4) ||
       (InpM5TriggerExpiryMode!=V29_M5_EXPIRY_024_BARS &&
        InpM5TriggerExpiryMode!=V29_M5_EXPIRY_012_BARS &&
        InpM5TriggerExpiryMode!=V29_M5_EXPIRY_036_BARS) ||
