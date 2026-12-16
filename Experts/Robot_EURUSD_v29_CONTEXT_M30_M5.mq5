@@ -1,5 +1,5 @@
 #property strict
-#property version "1.320"
+#property version "1.321"
 #property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
 
 /*
@@ -7880,31 +7880,6 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 //+------------------------------------------------------------------+
 //| M5 signal processing                                             |
 //+------------------------------------------------------------------+
-bool V29_EnsureSignalFreshForExecution()
-{
-   if(g_m5.signal_time<=0)
-      return false;
-
-   const datetime latest_m5_open=iTime(InpSymbol,PERIOD_M5,1);
-   if(latest_m5_open<=0)
-      return false;
-
-   const datetime latest_m5_close=latest_m5_open+PeriodSeconds(PERIOD_M5);
-   if(g_m5.signal_time==latest_m5_close)
-      return true;
-
-   if(g_m5.signal_time<latest_m5_close)
-   {
-      g_m5.reason="Historical M5 signal discarded as stale during catch-up";
-      if(!V29_ConsumeRejectedM5Signal(g_m5.reason))
-         return false;
-      PrintFormat("V29 stale M5 signal discarded | signal=%s | latest=%s",
-                  TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES),
-                  TimeToString(latest_m5_close,TIME_DATE|TIME_MINUTES));
-   }
-   return false;
-}
-
 bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 {
    if(bar.time<=0)
@@ -7968,7 +7943,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 
    if(signal_confirmed)
    {
-      PrintFormat("V29 independent M5 signal confirmed | m5_id=%I64u | direction=%s | time=%s | order pipeline pending decoupling",
+      PrintFormat("V29 independent M5 signal confirmed | m5_id=%I64u | direction=%s | time=%s | execution pipeline active",
          g_m5.m5_setup_id,(direction==V28_SETUP_BUY ? "BUY" : "SELL"),
          TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES));
    }
