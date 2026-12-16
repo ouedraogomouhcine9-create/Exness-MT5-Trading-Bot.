@@ -7016,8 +7016,19 @@ bool V29_ReconcileAllPendingIntents()
    g_v29_reconciliation_deferred=false;
    const bool buy_ok=V29_ReconcilePendingIntent(V28_SETUP_BUY);
    const bool sell_ok=V29_ReconcilePendingIntent(V28_SETUP_SELL);
-   return (buy_ok && sell_ok && !g_v29_unresolved_intent &&
-           !g_v29_reconciliation_deferred && !g_v29_persistence_corrupt);
+   const bool fully_resolved=(buy_ok && sell_ok &&
+      !g_v29_unresolved_intent &&
+      !g_v29_reconciliation_deferred &&
+      !g_v29_persistence_corrupt);
+   if(fully_resolved)
+   {
+      // Both BUY and SELL snapshots were checked. If neither contains an
+      // IN_PROGRESS signal, the absence of pending intents is itself a
+      // completed reconciliation and may release an old uncertainty block.
+      g_v29_reconciliation_resolved=true;
+      Print("V29 startup reconciliation completed: no unresolved BUY/SELL execution intents remain.");
+   }
+   return fully_resolved;
 }
 
 string V29_BarCursorKey(const string symbol,
