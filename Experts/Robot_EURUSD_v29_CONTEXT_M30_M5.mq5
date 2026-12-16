@@ -3001,17 +3001,100 @@ bool V28_M5_PivotConsumed(const string symbol,
    return false;
 }
 
-// Return latest confirmed M5 pivot and its close-confirmation time.
+// Return the latest M5 pivot that was fully confirmed by a specified
+// time. A single pivot is sufficient for a breakout/sweep reference; do not
+// unnecessarily require two pivots or reject an older valid pivot because a
+// newer candidate is not yet confirmed.
 bool V28_M5_GetLatestPivot(const string symbol,
                            const bool want_high,
                            const int pivot_size,
                            const int lookback,
+                           const datetime known_by,
                            V28_SwingPoint &pivot)
 {
-   V28_SwingPoint previous;
-   return V28_GetLastTwoPivots(
-      symbol,PERIOD_M5,want_high,pivot_size,pivot_size,lookback,
-      pivot,previous);
+   if(symbol=="" || pivot_size<1 || lookback<30 || known_by<=0)
+      return false;
+
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+      return false;
+
+   const int last_shift=ArraySize(rates)-pivot_size-1;
+   for(int shift=pivot_size+1;shift<=last_shift;shift++)
+   {
+      const bool is_pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,pivot_size,pivot_size) :
+         V28_IsPivotLow(rates,shift,pivot_size,pivot_size));
+      if(!is_pivot)
+         continue;
+
+      const datetime confirmation_time=
+         rates[shift-pivot_size].time+PeriodSeconds(PERIOD_M5);
+      if(confirmation_time<=0 || confirmation_time>known_by)
+         continue;
+
+      pivot.is_high=want_high;
+      pivot.shift=shift;
+      pivot.pivot_time=rates[shift].time;
+      pivot.confirmation_time=confirmation_time;
+      pivot.price=(want_high ? rates[shift].high : rates[shift].low);
+      return true;
+   }
+   return false;
+}
+
+// Return the latest two pivots that were both confirmed by known_by.
+// Used by the post-sweep HL/LH test to avoid treating an unconfirmed newest
+// candidate as if no earlier confirmed structure existed.
+bool V28_M5_GetLastTwoPivotsConfirmedAt(const string symbol,
+                                        const bool want_high,
+                                        const int pivot_size,
+                                        const int lookback,
+                                        const datetime known_by,
+                                        V28_SwingPoint &latest,
+                                        V28_SwingPoint &previous)
+{
+   if(symbol=="" || pivot_size<1 || lookback<30 || known_by<=0)
+      return false;
+
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+      return false;
+
+   int found=0;
+   const int last_shift=ArraySize(rates)-pivot_size-1;
+   for(int shift=pivot_size+1;shift<=last_shift;shift++)
+   {
+      const bool is_pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,pivot_size,pivot_size) :
+         V28_IsPivotLow(rates,shift,pivot_size,pivot_size));
+      if(!is_pivot)
+         continue;
+
+      const datetime confirmation_time=
+         rates[shift-pivot_size].time+PeriodSeconds(PERIOD_M5);
+      if(confirmation_time<=0 || confirmation_time>known_by)
+         continue;
+
+      V28_SwingPoint point;
+      point.is_high=want_high;
+      point.shift=shift;
+      point.pivot_time=rates[shift].time;
+      point.confirmation_time=confirmation_time;
+      point.price=(want_high ? rates[shift].high : rates[shift].low);
+
+      if(found==0)
+      {
+         latest=point;
+         found=1;
+      }
+      else
+      {
+         previous=point;
+         return true;
+      }
+   }
+   return false;
 }
 
 // Find the latest confirmed internal pivot formed after the liquidity sweep
@@ -3159,10 +3242,9 @@ bool V28_ProcessM5Trigger(const string symbol,
       if(trigger.corrective_pivot_time==0)
       {
          // Buy: wait for a confirmed higher low. Sell: wait for a lower high.
-         const bool have_corrective=V28_GetLastTwoPivots(
-            symbol,PERIOD_M5,(direction==-1),
-            pivot_size,pivot_size,lookback,
-            corrective,previous_corrective);
+         const bool have_corrective=V28_M5_GetLastTwoPivotsConfirmedAt(
+            symbol,(direction==-1),pivot_size,lookback,
+            closed_bar.time,corrective,previous_corrective);
          const bool is_valid_hl_lh=(have_corrective ?
             (direction==1 ?
                corrective.price>previous_corrective.price :
@@ -3227,7 +3309,8 @@ bool V28_ProcessM5Trigger(const string symbol,
    const bool want_direct_high=(direction==1);
    V28_SwingPoint direct_pivot;
    const bool have_direct_pivot=V28_M5_GetLatestPivot(
-      symbol,want_direct_high,pivot_size,lookback,direct_pivot);
+      symbol,want_direct_high,pivot_size,lookback,
+      closed_bar.time,direct_pivot);
    bool direct_pivot_usable=false;
 
    if(have_direct_pivot &&
@@ -3264,7 +3347,8 @@ bool V28_ProcessM5Trigger(const string symbol,
    const bool want_sweep_high=(direction==-1);
    V28_SwingPoint sweep_pivot;
    const bool have_sweep_pivot=V28_M5_GetLatestPivot(
-      symbol,want_sweep_high,pivot_size,lookback,sweep_pivot);
+      symbol,want_sweep_high,pivot_size,lookback,
+      closed_bar.time,sweep_pivot);
    if(have_sweep_pivot &&
       sweep_pivot.confirmation_time>fresh_pivot_after &&
       sweep_pivot.confirmation_time<=closed_bar.time &&
@@ -3362,10 +3446,7 @@ bool V28_BuildStructuralStop(const string symbol,
 
    V28_SwingPoint swing;
    if(!V28_M5_GetLatestPivot(symbol,(direction==-1),
-                             pivot_size,lookback,swing))
-      return false;
-
-   if(swing.confirmation_time>signal_time)
+                             pivot_size,lookback,signal_time,swing))
       return false;
 
    const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
@@ -6332,14 +6413,11 @@ bool V28_GetStructuralTarget(const int direction,
 
    V28_SwingPoint target_pivot;
    const bool want_high=(direction==1);
-   if(!V28_FindPivotBefore(InpSymbol,PERIOD_M5,want_high,
-                           signal_time,InpM5PivotSize,InpM5PivotSize,
-                           InpStructureLookback,target_pivot))
+   if(!V28_M5_GetLatestPivot(InpSymbol,want_high,InpM5PivotSize,
+                             InpStructureLookback,signal_time,target_pivot))
       return false;
 
    // Only a confirmed opposite M5 swing beyond entry is a valid target.
-   if(target_pivot.confirmation_time>signal_time)
-      return false;
    if(direction==1 && target_pivot.price<=entry)
       return false;
    if(direction==-1 && target_pivot.price>=entry)
