@@ -7383,7 +7383,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "Entries are permitted on demo accounts only",
          "no order request was sent");
       Print("V29 SAFETY: entries are permitted on demo accounts only.");
-      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+      if(!V29_ConsumeRejectedM5Signal("Account is not demo; no order was sent"))
             return false;
       return false;
    }
@@ -7392,7 +7392,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(now<=0 || g_m5.signal_time<=0 ||
       now-g_m5.signal_time>PeriodSeconds(PERIOD_M5))
    {
-      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+      if(!V29_ConsumeRejectedM5Signal("M5 signal expired before validation completed"))
             return false;
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
@@ -7491,7 +7491,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "Optional FVG filter did not pass",
          "the optional filter rejected this M5 signal");
       Print("V29 entry rejected: optional FVG filter did not pass.");
-      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+      if(!V29_ConsumeRejectedM5Signal("Optional FVG filter rejected the M5 setup"))
             return false;
       return false;
    }
@@ -7529,7 +7529,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "No confirmed M5 structural target beyond entry",
          "structural TP mode selected; no order request was sent");
       Print("V29 entry rejected: no confirmed M5 structural target beyond entry.");
-      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+      if(!V29_ConsumeRejectedM5Signal("No confirmed M5 structural target beyond entry"))
             return false;
       return false;
    }
@@ -7542,7 +7542,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "Take-profit calculation failed","no order request was sent");
       Print("V29 entry rejected: take-profit calculation failed.");
-      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+      if(!V29_ConsumeRejectedM5Signal("Take-profit calculation failed"))
             return false;
       return false;
    }
@@ -7693,7 +7693,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                                      stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
       {
          reason="Final structural target or take-profit calculation failed";
-         if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+         if(!V29_ConsumeRejectedM5Signal("Final locked target/TP validation failed"))
             return false;
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",reason,
@@ -7901,9 +7901,8 @@ bool V29_EnsureSignalFreshForExecution()
 
    if(g_m5.signal_time<latest_m5_close)
    {
-      g_setup_entry_status=V28_ENTRY_REJECTED;
       g_m5.reason="Historical M5 signal discarded as stale during catch-up";
-      if(!V29_CommitM5ExecutionSnapshot("Stale M5 catch-up state could not be persisted"))
+      if(!V29_ConsumeRejectedM5Signal(g_m5.reason))
          return false;
       PrintFormat("V29 stale M5 signal discarded | signal=%s | latest=%s",
                   TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES),
