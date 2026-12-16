@@ -6444,6 +6444,56 @@ bool V28_RestoreM30Setup(const int direction)
    return true;
 }
 
+// Advance to a new M5 setup after a signal has been definitively consumed.
+// A fresh ID is required because the persistence layer forbids cursor regression
+// within the same setup ID.
+bool V29_AdvanceM5SetupAfterConsumption(const ulong old_setup_id,
+                                        const int direction,
+                                        const datetime consumed_signal_time,
+                                        const string event_step,
+                                        const string reason)
+{
+   const datetime previous_activation=g_m5.activation_time;
+   const datetime now=TimeCurrent();
+   if(old_setup_id==0 || g_m5.m5_setup_id!=old_setup_id ||
+      g_m5.direction!=direction || consumed_signal_time<=0 ||
+      previous_activation<=0 || now<=previous_activation ||
+      (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL))
+   {
+      V28_BlockNewEntries("Cannot safely advance consumed M5 signal: invalid identity or clock");
+      return false;
+   }
+
+   const ulong next_id=V29_CreateM5SetupId(now,direction);
+   if(next_id==0 || next_id==old_setup_id)
+   {
+      V28_BlockNewEntries("Cannot create a distinct M5 setup after signal consumption");
+      return false;
+   }
+
+   if(consumed_signal_time>g_last_entry_signal_time)
+      g_last_entry_signal_time=consumed_signal_time;
+   g_pending_entry_signal_time=0;
+   g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+   V28_ResetM5Trigger(g_m5,InpSymbol,next_id,direction,now);
+
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+   {
+      V28_BlockNewEntries("Consumed M5 signal/new setup could not be persisted");
+      Print("V29 CRITICAL: consumed M5 signal could not be durably advanced to a new setup.");
+      return false;
+   }
+
+   V28_StoreActiveDirection();
+   V29_LogTradingEvent(InpSymbol,old_setup_id,direction,PERIOD_M5,
+      event_step,"INFORMATION",reason,
+      StringFormat("consumed signal %s; new M5 setup=%I64u activated at %s",
+         TimeToString(consumed_signal_time,TIME_DATE|TIME_MINUTES),
+         next_id,TimeToString(now,TIME_DATE|TIME_SECONDS)));
+   return true;
+}
+
 bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
                                    const int direction,
                                    const datetime pending_time,
@@ -6469,13 +6519,8 @@ bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
 
    // Consume only this M5 signal; M30 remains analytical.
    const ulong m5_id=g_m5.m5_setup_id;
-   const datetime m5_activation=g_m5.activation_time;
-   g_last_entry_signal_time=pending_time;
-   g_pending_entry_signal_time=0;
-   g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-   V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
-   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
-         g_entry_count,g_last_entry_signal_time,0))
+   if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,pending_time,
+         "ORDER_RECOVERY",reason))
    {
       g_v29_unresolved_intent=true;
       V28_BlockNewEntries("Execution or account state uncertain: rejected M5 signal could not be committed");
@@ -6483,10 +6528,6 @@ bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
    }
 
    g_v29_reconciliation_resolved=true;
-   V28_StoreActiveDirection();
-   V29_LogTradingEvent(InpSymbol,m5_id,direction,
-      PERIOD_M5,"ORDER_RECOVERY","REJECTED",reason,
-      "M5 signal consumed after server rejection or confirmed emergency close");
    if(keep_global_block)
       V28_BlockNewEntries(reason);
    Print("V29 recovered execution was rejected and the M5 signal was consumed: "+reason);
@@ -6688,21 +6729,15 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       }
 
       const ulong m5_id=g_m5.m5_setup_id;
-      const datetime m5_activation=g_m5.activation_time;
-      g_last_entry_signal_time=pending_time;
       g_entry_count++;
-      g_pending_entry_signal_time=0;
-      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-      V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
-      if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
-            g_entry_count,g_last_entry_signal_time,0))
+      if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,pending_time,
+            "ORDER_RECOVERY","M5 signal consumed after recovered server fill"))
       {
          g_v29_unresolved_intent=true;
          V28_BlockNewEntries("Execution or account state uncertain: reconciled fill could not be committed to M5 snapshot");
          return false;
       }
       g_v29_reconciliation_resolved=true;
-      V28_StoreActiveDirection();
       PrintFormat("V29 recovered filled execution after restart | M5_setup=%I64u | order=%I64u | signal=%s",
          m5_id,intent.order_ticket,
          TimeToString(pending_time,TIME_DATE|TIME_MINUTES));
@@ -7287,51 +7322,12 @@ bool V29_CommitM5ExecutionSnapshot(const string failure_reason)
    return true;
 }
 
-// Consume a permanently rejected M5 signal and arm a distinct fresh setup.
-// Leaving SIGNAL_CONFIRMED paired with REJECTED status stalls that direction.
+// Consume and re-arm a permanently rejected M5 signal through the same
+// durable setup-advance path used after fills and server rejections.
 bool V29_ConsumeRejectedM5Signal(const string reason)
 {
-   const ulong rejected_id=g_m5.m5_setup_id;
-   const int direction=g_m5.direction;
-   const datetime rejected_signal_time=g_m5.signal_time;
-   const datetime previous_activation=g_m5.activation_time;
-   const datetime now=TimeCurrent();
-   if(rejected_id==0 || rejected_signal_time<=0 ||
-      (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) ||
-      previous_activation<=0 || now<=previous_activation)
-   {
-      V28_BlockNewEntries("Cannot safely re-arm rejected M5 signal: invalid identity or clock");
-      return false;
-   }
-
-   const ulong next_id=V29_CreateM5SetupId(now,direction);
-   if(next_id==0 || next_id==rejected_id)
-   {
-      V28_BlockNewEntries("Cannot create a distinct M5 setup after rejection");
-      return false;
-   }
-
-   if(rejected_signal_time>g_last_entry_signal_time)
-      g_last_entry_signal_time=rejected_signal_time;
-   g_pending_entry_signal_time=0;
-   g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-   V28_ResetM5Trigger(g_m5,InpSymbol,next_id,direction,now);
-
-   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
-         g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
-   {
-      V28_BlockNewEntries("Rejected M5 signal consumption/re-arm could not be persisted");
-      Print("V29 CRITICAL: rejected M5 signal could not be durably consumed and re-armed.");
-      return false;
-   }
-
-   V28_StoreActiveDirection();
-   V29_LogTradingEvent(InpSymbol,rejected_id,direction,PERIOD_M5,
-      "M5_REARM","INFORMATION",reason,
-      StringFormat("rejected signal %s consumed; new M5 setup=%I64u activated at %s",
-         TimeToString(rejected_signal_time,TIME_DATE|TIME_MINUTES),
-         next_id,TimeToString(now,TIME_DATE|TIME_SECONDS)));
-   return true;
+   return V29_AdvanceM5SetupAfterConsumption(g_m5.m5_setup_id,
+      g_m5.direction,g_m5.signal_time,"M5_REARM",reason);
 }
 
 bool V28_ExecuteConfirmedSignal(const double atr_m5)
@@ -7769,15 +7765,18 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
             if(closed)
             {
-               g_last_entry_signal_time=g_m5.signal_time;
-               g_pending_entry_signal_time=0;
-               g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-               V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
+               if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
+                     g_m5.signal_time,"POST_FILL_RISK_CLOSE",
+                     "Filled position was emergency-closed after aggregate-risk verification"))
+                  V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
             }
             else
+            {
                g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
-               V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
+               if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+                     g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+                  V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
+            }
             if(!closed || !residual_inventory_ok ||
                residual_risk>aggregate_cap_money+aggregate_tolerance)
                V28_BlockNewEntries("Post-fill aggregate risk or emergency close remains uncertain");
@@ -7817,12 +7816,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          }
          // Consume this exact M5 signal durably, then re-arm M5 for a distinct
          // pivot. The M5 activation/expiry clock is not extended.
-         g_last_entry_signal_time=g_m5.signal_time;
          g_entry_count++;
-         g_pending_entry_signal_time=0;
-         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-         V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
-         if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+         if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
+               g_m5.signal_time,"M5_REARM",
+               "M5 signal consumed after confirmed market fill"))
          {
             // The server fill is real; if its consumed-signal marker cannot
             // be persisted, fail closed rather than risk a duplicate entry.
@@ -7854,11 +7851,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          }
          else
          {
-            g_last_entry_signal_time=g_m5.signal_time;
-            g_pending_entry_signal_time=0;
-            g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-            V28_ResetM5Trigger(g_m5,InpSymbol,m5_id,direction,m5_activation);
-            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+            if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
+                  g_m5.signal_time,"ORDER_SEND",
+                  "Definite server rejection; M5 signal consumed"))
                V28_BlockNewEntries("Rejected M5 signal could not be durably consumed");
          }
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
