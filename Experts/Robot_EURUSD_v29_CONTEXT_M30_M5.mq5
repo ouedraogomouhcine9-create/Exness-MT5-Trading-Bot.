@@ -7368,7 +7368,6 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    const int direction=g_m5.direction;
    const ulong m5_id=g_m5.m5_setup_id;
-   const datetime m5_activation=g_m5.activation_time;
 
    if(g_account.login<=0 ||
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
@@ -7814,8 +7813,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             V28_BlockNewEntries("Execution or account state uncertain");
             Print("V29 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
          }
-         // Consume this exact M5 signal durably, then re-arm M5 for a distinct
-         // pivot. The M5 activation/expiry clock is not extended.
+         // Consume this exact M5 signal durably, then start a new M5 setup
+         // identity so the persistence cursor never regresses within one ID.
          g_entry_count++;
          if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
                g_m5.signal_time,"M5_REARM",
