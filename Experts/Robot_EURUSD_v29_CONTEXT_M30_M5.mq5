@@ -3427,7 +3427,7 @@ bool V28_ProcessM5Trigger(const string symbol,
    return false;
 }
 
-// Structural stop: latest relevant confirmed 3/3 swing +/- 0.20 ATR.
+// Structural stop: latest M5 pivot confirmed by signal time +/- configured ATR margin.
 // The caller freezes the returned value at signal confirmation.
 bool V28_BuildStructuralStop(const string symbol,
                              const int direction,
@@ -5500,7 +5500,7 @@ int V29_LoadPositionPlanSnapshot(const string symbol,
    return 1;
 }
 
-// Compute target from initial risk or a confirmed opposite M30 swing.
+// Compute target from initial risk or a confirmed opposite M5 swing.
 bool V28_ComputeTakeProfit(const string symbol,
                            const int direction,
                            const double entry,
@@ -6214,13 +6214,13 @@ bool V28_RefreshLossPause(const ulong magic_number,
 enum V29_M30BOSBufferMode
 {
    V29_BOS_BUFFER_010_ATR=0, // 0.10 ATR — option conservatrice par défaut
-   V29_BOS_BUFFER_005_ATR=1  // 0.05 ATR — option plus permissive
+   V29_BOS_BUFFER_020_ATR=1  // 0.20 ATR — variante documentée
 };
 
 enum V29_M30RetestToleranceMode
 {
    V29_RETEST_TOLERANCE_010_ATR=0, // 0.10 ATR — valeur intermédiaire par défaut
-   V29_RETEST_TOLERANCE_005_ATR=1, // 0.05 ATR — zone plus stricte
+   V29_RETEST_TOLERANCE_EXACT=1, // toucher exact du niveau
    V29_RETEST_TOLERANCE_020_ATR=2  // 0.20 ATR — zone plus large
 };
 
@@ -6254,10 +6254,10 @@ input int    InpH1CorrectionEndMethod=1;
 input double InpH1EndBufferATR=0.10;
 input V29_M30BOSBufferMode InpM30BOSBufferMode=V29_BOS_BUFFER_010_ATR;
 input double InpM30BOSBufferATR_010=0.10; // valeur réglable pour le mode 0.10
-input double InpM30BOSBufferATR_005=0.05; // valeur réglable pour le mode 0.05
+input double InpM30BOSBufferATR_020=0.20; // valeur réglable pour le mode 0.20
 input int    InpM30RetestExpiryBars=8;
 input V29_M30RetestToleranceMode InpM30RetestToleranceMode=V29_RETEST_TOLERANCE_010_ATR;
-input double InpM30RetestToleranceATR_005=0.05; // zone étroite : ±0.05 ATR
+input double InpM30RetestToleranceATR_EXACT=0.0; // contact exact du niveau
 input double InpM30RetestToleranceATR_010=0.10; // zone intermédiaire : ±0.10 ATR
 input double InpM30RetestToleranceATR_020=0.20; // zone large : ±0.20 ATR
 input int    InpM30RetestConfirmationMode=1;
@@ -7254,7 +7254,7 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
       return false;
 
    const double selected_bos_buffer_atr=(InpM30BOSBufferMode==V29_BOS_BUFFER_010_ATR ?
-      InpM30BOSBufferATR_010 : InpM30BOSBufferATR_005);
+      InpM30BOSBufferATR_010 : InpM30BOSBufferATR_020);
    const double buffer=selected_bos_buffer_atr*atr_m30;
    const int analysis_shift=V29_GetAnalysisShift(InpSymbol,PERIOD_M30);
    if(analysis_shift<0) return false;
@@ -7277,8 +7277,8 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
       const bool started=V28_StartDirectM30Setup(
          InpSymbol,direction,latest.price,protected_point.price,
          bar.time+PeriodSeconds(PERIOD_M30),InpM30RetestExpiryBars,
-         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_005_ATR ?
-             InpM30RetestToleranceATR_005 :
+         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_EXACT ?
+             InpM30RetestToleranceATR_EXACT :
              (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_020_ATR ?
               InpM30RetestToleranceATR_020 : InpM30RetestToleranceATR_010))*atr_m30,
          InpM30RetestConfirmationMode,g_m30);
@@ -7378,8 +7378,8 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
       if(V28_TryConfirmPostWick(
          InpSymbol,InpM30PivotSize,InpM30PivotSize,
          InpStructureLookback,InpM30RetestExpiryBars,
-         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_005_ATR ?
-             InpM30RetestToleranceATR_005 :
+         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_EXACT ?
+             InpM30RetestToleranceATR_EXACT :
              (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_020_ATR ?
               InpM30RetestToleranceATR_020 : InpM30RetestToleranceATR_010))*atr_m30,
          InpM30RetestConfirmationMode,
@@ -7570,8 +7570,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    const datetime now=TimeCurrent();
-   if(now<=0 || g_m5.signal_time<=0 ||
-      now-g_m5.signal_time>PeriodSeconds(PERIOD_M5))
+   if(now<=0 || g_m5.signal_time<=0 || now<g_m5.signal_time ||
+      now-g_m5.signal_time>=PeriodSeconds(PERIOD_M5))
    {
       if(!V29_ConsumeRejectedM5Signal("M5 signal expired before validation completed"))
             return false;
@@ -8184,14 +8184,14 @@ int OnInit()
       InpH1PivotSize<1 || InpM30PivotSize<1 || InpM5PivotSize<1 ||
       InpStructureLookback<60 ||
       (InpM30BOSBufferMode!=V29_BOS_BUFFER_010_ATR &&
-       InpM30BOSBufferMode!=V29_BOS_BUFFER_005_ATR) ||
-      InpM30BOSBufferATR_010<0.0 || InpM30BOSBufferATR_005<0.0 ||
+       InpM30BOSBufferMode!=V29_BOS_BUFFER_020_ATR) ||
+      InpM30BOSBufferATR_010<0.0 || InpM30BOSBufferATR_020<0.0 ||
       (InpH1CorrectionEndMethod!=1 && InpH1CorrectionEndMethod!=2) ||
       InpM30RetestExpiryBars<1 ||
       (InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_010_ATR &&
-       InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_005_ATR &&
+       InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_EXACT &&
        InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_020_ATR) ||
-      InpM30RetestToleranceATR_005<0.0 ||
+      InpM30RetestToleranceATR_EXACT<0.0 ||
       InpM30RetestToleranceATR_010<0.0 ||
       InpM30RetestToleranceATR_020<0.0 ||
       (InpM30RetestConfirmationMode!=1 &&
