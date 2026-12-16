@@ -1,5 +1,5 @@
 #property strict
-#property version "1.319"
+#property version "1.320"
 #property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
 
 /*
@@ -3593,7 +3593,19 @@ bool V28_CalculateRiskVolume(const string symbol,
 
    if(volume<min_volume)
    {
-      decision.reason="Minimum broker volume exceeds allowed risk";
+      double minimum_volume_profit=0.0;
+      double minimum_volume_risk=-1.0;
+      if(OrderCalcProfit(order_type,symbol,min_volume,entry_price,stop_loss,
+                         minimum_volume_profit))
+         minimum_volume_risk=MathMax(0.0,-minimum_volume_profit);
+      const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+      const double stop_points=(point>0.0 ?
+         MathAbs(entry_price-stop_loss)/point : 0.0);
+      decision.reason=StringFormat(
+         "Minimum volume exceeds risk | equity=%.2f | risk_budget=%.2f | aggregate_remaining=%.2f | permitted=%.2f | min_volume=%.4f | min_volume_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
+         decision.equity,decision.trade_risk_budget,remaining_aggregate,
+         permitted_risk,min_volume,minimum_volume_risk,raw_volume,
+         volume_step,stop_points);
       return false;
    }
 
@@ -7041,15 +7053,11 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          InpM30RetestConfirmationMode,g_m30);
       if(started)
       {
-         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-         g_last_entry_signal_time=0;
-         g_entry_count=0;
-         g_pending_entry_signal_time=0;
          // M30 context must never reset or invalidate the independent M5 engine.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
-            "close-confirmed BOS; M5 trigger activated; H4/H1 are context only");
+            "close-confirmed M30 BOS; M5 execution remains independent; H4/H1 are context only");
          PrintFormat("V29 new M30 BOS setup | id=%I64u | direction=%d",
                      g_m30.setup_id,g_m30.direction);
       }
@@ -7075,15 +7083,11 @@ bool V28_StartM30FromClosedBar(const MqlRates &bar,
          g_m30.setup_id=V28_MakeSetupId(InpSymbol,g_m30.wick_time)+(direction>0 ? 1 : 2);
          g_m30.retest_zone_low=g_m30.bos_level;
          g_m30.retest_zone_high=g_m30.bos_level;
-         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-         g_last_entry_signal_time=0;
-         g_entry_count=0;
-         g_pending_entry_signal_time=0;
          // M30 context must never reset or invalidate the independent M5 engine.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
-            "wick-only event recorded; waiting for M30 structure confirmation");
+            "M30 wick-only context recorded; M5 execution remains independent");
          PrintFormat("V29 M30 wick-only branch | id=%I64u",g_m30.setup_id);
          return true;
       }
@@ -7116,14 +7120,13 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
       if(invalidated)
       {
          g_m30.phase=V28_M30_INVALID;
-         g_m30.reason="Protected M30 swing invalidated while M5 entry was pending";
-         g_setup_entry_status=V28_ENTRY_REJECTED;
+         g_m30.reason="Protected M30 swing invalidated; M30 context marked invalid";
          // M30 invalidation is informational; independent M5 state is untouched.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","REJECTED",g_m30.reason,
-            "protected swing invalidated before M5 entry");
-         Print("V29: M30 protected swing invalidated; pending M5 entry cancelled.");
+            "M30 context invalidated; no M5 execution state changed");
+         Print("V29: M30 context marked invalid; M5 execution remains independent.");
          return true;
       }
    }
@@ -7151,12 +7154,11 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
          InpM30RetestConfirmationMode,
          bar.time+PeriodSeconds(PERIOD_M30),bar.close,g_m30))
       {
-         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
          // M30 confirmation does not activate or reset the M5 engine.
          V28_SaveCurrentM30Setup();
          V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
             PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
-            "post-wick structure confirmed; M5 trigger activated");
+            "post-wick M30 context confirmed; M5 execution remains independent");
          PrintFormat("V29 post-wick M30 BOS confirmed | id=%I64u",
                      g_m30.setup_id);
       }
