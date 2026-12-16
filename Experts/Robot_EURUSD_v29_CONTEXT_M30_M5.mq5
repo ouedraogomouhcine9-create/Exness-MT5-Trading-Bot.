@@ -4123,7 +4123,15 @@ bool V28_GetNewsDecision(const int lead_minutes,
       {
          const ulong event_id=(pass==0 ? values[i].event_id : usd_values[i].event_id);
          const datetime event_time=(pass==0 ? values[i].time : usd_values[i].time);
-         if(event_time<=0) continue;
+         if(event_time<=0)
+         {
+            decision.calendar_reliable=false;
+            decision.mode=V28_NEWS_DANGER;
+            decision.allow_new_entry=false;
+            decision.reason="Calendar returned an event without a usable timestamp; new entries blocked";
+            Print("V29 "+decision.reason);
+            continue;
+         }
 
          MqlCalendarEvent event;
          if(!CalendarEventById(event_id,event))
@@ -4136,16 +4144,18 @@ bool V28_GetNewsDecision(const int lead_minutes,
             return true;
          }
 
-         // Minute-based windows are meaningful only when the calendar
-         // publishes an exact event time. Date-only, no-time and tentative
-         // entries are deliberately ignored rather than treated as midnight
-         // or as a precise timestamp that could block too many entries.
+         // Low-impact events do not block trading. Medium/high-impact events
+         // require an exact scheduled time; otherwise their risk window cannot
+         // be evaluated reliably and new entries fail closed.
+         if(event.importance==CALENDAR_IMPORTANCE_LOW)
+            continue;
+
          if(event.time_mode!=CALENDAR_TIMEMODE_DATETIME)
          {
             decision.calendar_reliable=false;
             decision.mode=V28_NEWS_DANGER;
             decision.allow_new_entry=false;
-            decision.reason="EUR/USD event has no exact scheduled time; new entries blocked";
+            decision.reason="EUR/USD medium/high-impact event has no exact scheduled time; new entries blocked";
             static string last_ignored_event_key="";
             const string ignored_key=StringFormat("%I64u|%d|%s",
                event_id,(int)event.time_mode,event.name);
@@ -4159,8 +4169,16 @@ bool V28_GetNewsDecision(const int lead_minutes,
             continue;
          }
 
-         if(event.importance==CALENDAR_IMPORTANCE_LOW)
+         if(event.importance!=CALENDAR_IMPORTANCE_HIGH &&
+            event.importance!=CALENDAR_IMPORTANCE_MODERATE)
+         {
+            decision.calendar_reliable=false;
+            decision.mode=V28_NEWS_DANGER;
+            decision.allow_new_entry=false;
+            decision.reason="Calendar returned an unknown event-importance value; new entries blocked";
+            Print("V29 "+decision.reason);
             continue;
+         }
 
          if(decision.next_event_time==0 ||
             MathAbs((double)(event_time-now))<
@@ -4202,8 +4220,9 @@ bool V28_GetNewsDecision(const int lead_minutes,
    // tick. This records the event and its distance from server time for demo
    // diagnostics without flooding the Experts log.
    static string last_logged_news_state="";
-   const string news_state=StringFormat("%d|%d|%s|%I64d|%s",
+   const string news_state=StringFormat("%d|%d|%.2f|%d|%s|%I64d|%s",
       (int)decision.mode,(int)decision.allow_new_entry,
+      decision.risk_multiplier,decision.high_impact_event_count,
       decision.next_event_name,(long)decision.next_event_time,
       decision.reason);
    if(news_state!=last_logged_news_state)
