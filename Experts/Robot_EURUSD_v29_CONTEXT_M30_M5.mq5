@@ -1,17 +1,17 @@
 #property strict
-#property version "1.321"
-#property description "v29 EURUSD independent M5 state foundation; H4/H1/M30 context; demo guard."
+#property version "1.322"
+#property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
 SPECIFICATION CONTROL
 Historical V28 rules are archival references only; they do not override the
 current V29 specification below.
-ACTIVE V29: H4/H1 provide context only and never veto an entry; M30 creates
-independent BUY/SELL setups; M5 confirms and triggers entries. A single active
-M30 setup may produce multiple independent M5 entries, with three concurrent
-positions by default, 0.50% individual risk, and a 1.50% aggregate risk ceiling.
-Points 19-20 add durable state/reconciliation and diagnostics without changing
-M30/M5 strategy logic. V28 remains untouched.
+ACTIVE V29: H4/H1/M30 provide context only and never activate, delay, or veto
+an M5 entry. M5 independently trades BUY/SELL using two paths: a confirmed
+pivot close-break, or opposite-side liquidity sweep -> reclaim -> confirmed
+HL/LH -> internal structure break. Risk remains 0.50% per position, up to
+three concurrent positions, with a 1.50% aggregate risk ceiling. V28 remains
+untouched.
 */
 #define EA_MAGIC_NUMBER 2026120801
 
@@ -2684,7 +2684,7 @@ bool V29_SaveM5PersistentState(V29_M5PersistentState &state)
       state.expires_at<=state.activation_time ||
       state.pivot_reference_time<0 || state.pivot_reference_price<0.0 ||
       (state.pivot_reference_type!=-1 && state.pivot_reference_type!=0 &&
-       state.pivot_reference_type!=1) ||
+       state.pivot_reference_type!=1 && state.pivot_reference_type!=2) ||
       state.sweep_time<0 || state.sweep_extreme<0.0 ||
       state.wick_range_ratio<0.0 || state.reclaim_atr<0.0 ||
       state.corrective_pivot_time<0 || state.corrective_pivot_price<0.0 ||
@@ -2822,7 +2822,7 @@ int V29_LoadM5PersistentState(const string symbol,
       state.expires_at<=state.activation_time ||
       state.pivot_reference_time<0 || state.pivot_reference_price<0.0 ||
       (state.pivot_reference_type!=-1 && state.pivot_reference_type!=0 &&
-       state.pivot_reference_type!=1) ||
+       state.pivot_reference_type!=1 && state.pivot_reference_type!=2) ||
       state.sweep_time<0 || state.sweep_extreme<0.0 ||
       state.wick_range_ratio<0.0 || state.reclaim_atr<0.0 ||
       state.corrective_pivot_time<0 || state.corrective_pivot_price<0.0 ||
@@ -3014,6 +3014,54 @@ bool V28_M5_GetLatestPivot(const string symbol,
       pivot,previous);
 }
 
+// Find the latest confirmed internal pivot formed after the liquidity sweep
+// and before the corrective HL/LH. It must already be confirmed before the
+// current M5 candle opens, so the same candle cannot both confirm and break it.
+bool V28_M5_GetLatestPivotBefore(const string symbol,
+                                 const bool want_high,
+                                 const int pivot_size,
+                                 const int lookback,
+                                 const datetime after_time,
+                                 const datetime before_time,
+                                 const datetime known_by,
+                                 V28_SwingPoint &pivot)
+{
+   if(symbol=="" || pivot_size<1 || lookback<30 ||
+      after_time<=0 || before_time<=after_time || known_by<=0)
+      return false;
+
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+      return false;
+
+   const int last_shift=ArraySize(rates)-pivot_size-1;
+   for(int shift=pivot_size+1;shift<=last_shift;shift++)
+   {
+      const datetime pivot_time=rates[shift].time;
+      if(pivot_time<=after_time || pivot_time>=before_time)
+         continue;
+
+      const bool is_pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,pivot_size,pivot_size) :
+         V28_IsPivotLow(rates,shift,pivot_size,pivot_size));
+      if(!is_pivot)
+         continue;
+
+      const datetime confirmation_time=
+         rates[shift-pivot_size].time+PeriodSeconds(PERIOD_M5);
+      if(confirmation_time<=0 || confirmation_time>known_by)
+         continue;
+
+      pivot.is_high=want_high;
+      pivot.shift=shift;
+      pivot.pivot_time=pivot_time;
+      pivot.confirmation_time=confirmation_time;
+      pivot.price=(want_high ? rates[shift].high : rates[shift].low);
+      return true;
+   }
+   return false;
+}
+
 // Process exactly one CLOSED M5 bar per call.
 bool V28_ProcessM5Trigger(const string symbol,
                           const ulong active_m5_setup_id,
@@ -3068,31 +3116,47 @@ bool V28_ProcessM5Trigger(const string symbol,
 
    const double buffer=break_buffer_atr*atr_m5;
 
-   // POST-WICK branch: a more extreme sweep resets the correction wait.
+   // POST-WICK branch: buy setups sweep sell-side liquidity (a low);
+   // sell setups sweep buy-side liquidity (a high). A more extreme sweep
+   // resets the corrective structure and its internal break level.
    if(trigger.state==V28_M5_POST_WICK)
    {
-      if(direction==1 && closed_bar.high>trigger.wick_extreme)
+      // Marker 2 identifies the corrected opposite-side sweep semantics.
+      // Older POST_WICK snapshots used the opposite pivot and are safely
+      // re-armed rather than interpreted under the new rules.
+      if(trigger.pivot_reference_type!=2)
       {
-         trigger.wick_extreme=closed_bar.high;
-         trigger.wick_time=closed_bar.time;
-         trigger.corrective_pivot_time=0;
-         trigger.corrective_pivot_price=0.0;
-         trigger.reason="New lower sweep; corrective pivot wait reset";
+         const datetime rearm_time=TimeCurrent();
+         const ulong rearm_id=V29_CreateM5SetupId(rearm_time,direction);
+         if(rearm_id==0 || rearm_id==active_m5_setup_id)
+         {
+            trigger.reason="Legacy post-wick state could not be safely re-armed";
+            return false;
+         }
+         V28_ResetM5Trigger(trigger,symbol,rearm_id,direction,rearm_time);
+         trigger.last_processed_bar=closed_bar.time;
+         trigger.reason="Legacy post-wick state reset after sweep-logic correction";
          return false;
       }
-      if(direction==-1 && closed_bar.low<trigger.wick_extreme)
+
+      const bool new_extreme=(direction==1 ?
+         closed_bar.low<trigger.wick_extreme :
+         closed_bar.high>trigger.wick_extreme);
+      if(new_extreme)
       {
-         trigger.wick_extreme=closed_bar.low;
+         trigger.wick_extreme=(direction==1 ? closed_bar.low : closed_bar.high);
          trigger.wick_time=closed_bar.time;
          trigger.corrective_pivot_time=0;
          trigger.corrective_pivot_price=0.0;
-         trigger.reason="New higher sweep; corrective pivot wait reset";
+         trigger.trigger_level=0.0;
+         trigger.reason="New liquidity extreme; corrective structure wait reset";
          return false;
       }
 
       V28_SwingPoint corrective,previous_corrective;
       if(trigger.corrective_pivot_time==0)
       {
+         // Buy: wait for a confirmed higher low. Sell: wait for a lower high.
          const bool have_corrective=V28_GetLastTwoPivots(
             symbol,PERIOD_M5,(direction==-1),
             pivot_size,pivot_size,lookback,
@@ -3106,159 +3170,174 @@ bool V28_ProcessM5Trigger(const string symbol,
             corrective.pivot_time>trigger.wick_time &&
             corrective.confirmation_time<=closed_bar.time)
          {
-            trigger.corrective_pivot_time=corrective.pivot_time;
-            trigger.corrective_pivot_price=corrective.price;
-            trigger.reason="Post-wick confirmed HL/LH recorded";
+            // The next trigger is the last confirmed internal high before
+            // the HL (buy), or internal low before the LH (sell).
+            V28_SwingPoint internal_pivot;
+            const bool have_internal=V28_M5_GetLatestPivotBefore(
+               symbol,(direction==1),pivot_size,lookback,
+               trigger.wick_time,corrective.pivot_time,
+               closed_bar.time,internal_pivot);
+            if(have_internal)
+            {
+               trigger.corrective_pivot_time=corrective.pivot_time;
+               trigger.corrective_pivot_price=corrective.price;
+               trigger.trigger_level=internal_pivot.price;
+               trigger.reason=(direction==1 ?
+                  "Confirmed HL recorded; waiting for close above internal M5 high" :
+                  "Confirmed LH recorded; waiting for close below internal M5 low");
+               return false;
+            }
          }
+         trigger.reason="Waiting for confirmed corrective HL/LH and its internal break level";
+         return false;
       }
-      else
+
+      // If the corrective HL/LH is invalidated, discard both it and the
+      // associated internal break level before looking for a new structure.
+      if((direction==1 && closed_bar.close<trigger.corrective_pivot_price) ||
+         (direction==-1 && closed_bar.close>trigger.corrective_pivot_price))
       {
-         // If the corrective pivot is invalidated, wait for a new one.
-         if((direction==1 && closed_bar.close<trigger.corrective_pivot_price) ||
-            (direction==-1 && closed_bar.close>trigger.corrective_pivot_price))
+         trigger.corrective_pivot_time=0;
+         trigger.corrective_pivot_price=0.0;
+         trigger.trigger_level=0.0;
+         trigger.reason="Corrective HL/LH invalidated; waiting for a new pivot";
+         return false;
+      }
+
+      // Require a later closed candle to break the internal structure level.
+      if(trigger.trigger_level>0.0 &&
+         ((direction==1 && closed_bar.close>trigger.trigger_level+buffer) ||
+          (direction==-1 && closed_bar.close<trigger.trigger_level-buffer)))
+      {
+         trigger.state=V28_M5_SIGNAL_CONFIRMED;
+         trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
+         trigger.signal_close=closed_bar.close;
+         trigger.reason=(direction==1 ?
+            "Bullish sweep -> reclaim -> HL -> internal high break confirmed" :
+            "Bearish sweep -> reclaim -> LH -> internal low break confirmed");
+         return true;
+      }
+
+      trigger.reason="Corrective structure valid; waiting for a closed M5 break of its internal level";
+      return false;
+   }
+
+   const bool want_direct_high=(direction==1);
+   V28_SwingPoint direct_pivot;
+   const bool have_direct_pivot=V28_M5_GetLatestPivot(
+      symbol,want_direct_high,pivot_size,lookback,direct_pivot);
+   bool direct_pivot_usable=false;
+
+   if(have_direct_pivot &&
+      direct_pivot.confirmation_time>fresh_pivot_after &&
+      direct_pivot.confirmation_time<=closed_bar.time &&
+      !V28_M5_PivotConsumed(symbol,want_direct_high,direct_pivot.price,
+                            direct_pivot.shift,pivot_size,lookback))
+   {
+      direct_pivot_usable=true;
+      trigger.trigger_level=direct_pivot.price;
+      trigger.pivot_reference_time=direct_pivot.pivot_time;
+      trigger.pivot_reference_price=direct_pivot.price;
+      trigger.pivot_reference_type=(want_direct_high ? 1 : -1);
+      trigger.state=V28_M5_WATCH_BREAK;
+
+      // Direct path: a closed candle must break the latest confirmed pivot.
+      if((direction==1 && closed_bar.close>direct_pivot.price+buffer) ||
+         (direction==-1 && closed_bar.close<direct_pivot.price-buffer))
+      {
+         trigger.state=V28_M5_SIGNAL_CONFIRMED;
+         trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
+         trigger.signal_close=closed_bar.close;
+         trigger.reason=(direction==1 ?
+            "Bullish direct M5 close-break confirmed" :
+            "Bearish direct M5 close-break confirmed");
+         return true;
+      }
+   }
+
+   // Independent liquidity-sweep path. A BUY sweeps a confirmed low and
+   // reclaims above it; a SELL sweeps a confirmed high and reclaims below it.
+   // A wick alone is never an entry: HL/LH plus a later internal break are
+   // mandatory. This path does not depend on the direct breakout pivot.
+   const bool want_sweep_high=(direction==-1);
+   V28_SwingPoint sweep_pivot;
+   const bool have_sweep_pivot=V28_M5_GetLatestPivot(
+      symbol,want_sweep_high,pivot_size,lookback,sweep_pivot);
+   if(have_sweep_pivot &&
+      sweep_pivot.confirmation_time>fresh_pivot_after &&
+      sweep_pivot.confirmation_time<=closed_bar.time &&
+      !V28_M5_PivotConsumed(symbol,want_sweep_high,sweep_pivot.price,
+                            sweep_pivot.shift,pivot_size,lookback))
+   {
+      const double candle_range=closed_bar.high-closed_bar.low;
+      if(candle_range>0.0 && direction==1 &&
+         closed_bar.low<sweep_pivot.price &&
+         closed_bar.close>=sweep_pivot.price)
+      {
+         const double sweep_distance=sweep_pivot.price-closed_bar.low;
+         const double lower_wick=MathMin(closed_bar.open,closed_bar.close)-
+            closed_bar.low;
+         const double wick_ratio=lower_wick/candle_range;
+         const double reclaim_distance=closed_bar.close-sweep_pivot.price;
+         trigger.wick_range_ratio=wick_ratio;
+         trigger.reclaim_atr=reclaim_distance/atr_m5;
+         if(sweep_distance>=min_sweep_atr*atr_m5 &&
+            wick_ratio>=min_wick_range_ratio &&
+            reclaim_distance>=min_reclaim_atr*atr_m5)
          {
+            trigger.state=V28_M5_POST_WICK;
+            trigger.pivot_reference_time=sweep_pivot.pivot_time;
+            trigger.pivot_reference_price=sweep_pivot.price;
+            trigger.pivot_reference_type=2;
+            trigger.wick_time=closed_bar.time;
+            trigger.wick_extreme=closed_bar.low;
             trigger.corrective_pivot_time=0;
             trigger.corrective_pivot_price=0.0;
-            trigger.reason="Corrective pivot invalidated; waiting for a new pivot";
+            trigger.trigger_level=0.0;
+            trigger.reason="Qualified sell-side liquidity sweep; waiting for HL then internal high break";
             return false;
          }
+         trigger.reason=StringFormat(
+            "BUY sweep rejected by filters (sweep=%.3f ATR, lower_wick=%.2f, reclaim=%.3f ATR)",
+            sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
       }
-
-      if(trigger.corrective_pivot_time>0)
+      if(candle_range>0.0 && direction==-1 &&
+         closed_bar.high>sweep_pivot.price &&
+         closed_bar.close<=sweep_pivot.price)
       {
-         if(direction==1 && closed_bar.close>trigger.wick_extreme+buffer)
+         const double sweep_distance=closed_bar.high-sweep_pivot.price;
+         const double upper_wick=closed_bar.high-
+            MathMax(closed_bar.open,closed_bar.close);
+         const double wick_ratio=upper_wick/candle_range;
+         const double reclaim_distance=sweep_pivot.price-closed_bar.close;
+         trigger.wick_range_ratio=wick_ratio;
+         trigger.reclaim_atr=reclaim_distance/atr_m5;
+         if(sweep_distance>=min_sweep_atr*atr_m5 &&
+            wick_ratio>=min_wick_range_ratio &&
+            reclaim_distance>=min_reclaim_atr*atr_m5)
          {
-            trigger.state=V28_M5_SIGNAL_CONFIRMED;
-            trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
-            trigger.signal_close=closed_bar.close;
-            trigger.trigger_level=trigger.wick_extreme;
-            trigger.reason="Bullish post-wick M5 trigger confirmed";
-            return true;
+            trigger.state=V28_M5_POST_WICK;
+            trigger.pivot_reference_time=sweep_pivot.pivot_time;
+            trigger.pivot_reference_price=sweep_pivot.price;
+            trigger.pivot_reference_type=2;
+            trigger.wick_time=closed_bar.time;
+            trigger.wick_extreme=closed_bar.high;
+            trigger.corrective_pivot_time=0;
+            trigger.corrective_pivot_price=0.0;
+            trigger.trigger_level=0.0;
+            trigger.reason="Qualified buy-side liquidity sweep; waiting for LH then internal low break";
+            return false;
          }
-         if(direction==-1 && closed_bar.close<trigger.wick_extreme-buffer)
-         {
-            trigger.state=V28_M5_SIGNAL_CONFIRMED;
-            trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
-            trigger.signal_close=closed_bar.close;
-            trigger.trigger_level=trigger.wick_extreme;
-            trigger.reason="Bearish post-wick M5 trigger confirmed";
-            return true;
-         }
+         trigger.reason=StringFormat(
+            "SELL sweep rejected by filters (sweep=%.3f ATR, upper_wick=%.2f, reclaim=%.3f ATR)",
+            sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
       }
-      return false;
    }
 
-   V28_SwingPoint pivot;
-   const bool want_high=(direction==1);
-   if(!V28_M5_GetLatestPivot(symbol,want_high,pivot_size,lookback,pivot))
-   {
-      trigger.reason="No confirmed M5 pivot available";
-      return false;
-   }
-
-   // The pivot must be confirmed after M30 activation and before
-   // the M5 bar currently being evaluated. Do not use the same candle
-   // that completes the pivot's right-side confirmation as a breakout
-   // or wick-sweep signal.
-   if(pivot.confirmation_time<=fresh_pivot_after)
-   {
-      trigger.reason="Waiting for an M5 pivot confirmed after activation/restart";
-      return false;
-   }
-   if(pivot.confirmation_time>closed_bar.time)
-   {
-      trigger.reason="Waiting for the pivot confirmation candle to finish before evaluating a break";
-      return false;
-   }
-
-   if(V28_M5_PivotConsumed(symbol,want_high,pivot.price,pivot.shift,pivot_size,lookback))
-   {
-      trigger.reason="M5 pivot was broken during confirmation; no late signal";
-      return false;
-   }
-
-   trigger.trigger_level=pivot.price;
-   trigger.pivot_reference_time=pivot.pivot_time;
-   trigger.pivot_reference_price=pivot.price;
-   trigger.pivot_reference_type=(want_high ? 1 : -1);
-   trigger.state=V28_M5_WATCH_BREAK;
-
-   // A wick alone never triggers an entry. Qualify the sweep using its
-   // ATR distance, wick share of candle range, and close reclaim.
-   // Rejected sweeps remain in WATCH_BREAK; direct close-break stays independent.
-   const double candle_range=closed_bar.high-closed_bar.low;
-   if(candle_range>0.0 && direction==1 &&
-      closed_bar.high>pivot.price && closed_bar.close<=pivot.price)
-   {
-      const double sweep_distance=closed_bar.high-pivot.price;
-      const double upper_wick=closed_bar.high-
-         MathMax(closed_bar.open,closed_bar.close);
-      const double wick_ratio=upper_wick/candle_range;
-      const double reclaim_distance=pivot.price-closed_bar.close;
-      trigger.wick_range_ratio=wick_ratio;
-      trigger.reclaim_atr=reclaim_distance/atr_m5;
-      if(sweep_distance>=min_sweep_atr*atr_m5 &&
-         wick_ratio>=min_wick_range_ratio &&
-         reclaim_distance>=min_reclaim_atr*atr_m5)
-      {
-         trigger.state=V28_M5_POST_WICK;
-         trigger.wick_time=closed_bar.time;
-         trigger.wick_extreme=closed_bar.high;
-         trigger.corrective_pivot_time=0;
-         trigger.corrective_pivot_price=0.0;
-         trigger.reason="Qualified bullish sweep; waiting for a new HL";
-         return false;
-      }
-      trigger.reason=StringFormat(
-         "Bullish sweep rejected by filters (sweep=%.3f ATR, wick=%.2f, reclaim=%.3f ATR)",
-         sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
-   }
-   if(candle_range>0.0 && direction==-1 &&
-      closed_bar.low<pivot.price && closed_bar.close>=pivot.price)
-   {
-      const double sweep_distance=pivot.price-closed_bar.low;
-      const double lower_wick=MathMin(closed_bar.open,closed_bar.close)-
-         closed_bar.low;
-      const double wick_ratio=lower_wick/candle_range;
-      const double reclaim_distance=closed_bar.close-pivot.price;
-      trigger.wick_range_ratio=wick_ratio;
-      trigger.reclaim_atr=reclaim_distance/atr_m5;
-      if(sweep_distance>=min_sweep_atr*atr_m5 &&
-         wick_ratio>=min_wick_range_ratio &&
-         reclaim_distance>=min_reclaim_atr*atr_m5)
-      {
-         trigger.state=V28_M5_POST_WICK;
-         trigger.wick_time=closed_bar.time;
-         trigger.wick_extreme=closed_bar.low;
-         trigger.corrective_pivot_time=0;
-         trigger.corrective_pivot_price=0.0;
-         trigger.reason="Qualified bearish sweep; waiting for a new LH";
-         return false;
-      }
-      trigger.reason=StringFormat(
-         "Bearish sweep rejected by filters (sweep=%.3f ATR, wick=%.2f, reclaim=%.3f ATR)",
-         sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
-   }
-
-   // Direct method: only a close beyond a confirmed, unconsumed pivot.
-   if(direction==1 && closed_bar.close>pivot.price+buffer)
-   {
-      trigger.state=V28_M5_SIGNAL_CONFIRMED;
-      trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
-      trigger.signal_close=closed_bar.close;
-      trigger.reason="Bullish direct M5 close-break confirmed";
-      return true;
-   }
-   if(direction==-1 && closed_bar.close<pivot.price-buffer)
-   {
-      trigger.state=V28_M5_SIGNAL_CONFIRMED;
-      trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
-      trigger.signal_close=closed_bar.close;
-      trigger.reason="Bearish direct M5 close-break confirmed";
-      return true;
-   }
-
-   trigger.reason="Waiting for M5 close beyond the latest confirmed pivot";
+   if(!direct_pivot_usable)
+      trigger.reason="Waiting for a fresh confirmed M5 breakout pivot or opposite-side liquidity sweep";
+   else if(trigger.reason=="")
+      trigger.reason="Waiting for M5 close beyond the latest confirmed direct pivot";
    return false;
 }
 
@@ -3874,6 +3953,8 @@ struct V28_NewsDecision
    V28_NewsMode mode;
    bool calendar_reliable;
    bool allow_new_entry;
+   int high_impact_event_count;
+   double risk_multiplier;
    datetime next_event_time;
    string next_event_name;
    string next_event_currency;
@@ -3889,14 +3970,16 @@ bool V28_GetNewsDecision(const int lead_minutes,
                          const int post_minutes,
                          V28_NewsDecision &decision)
 {
-   decision.mode=V28_NEWS_NORMAL;
+   decision.mode=V28_NEWS_DANGER;
    decision.calendar_reliable=false;
-   decision.allow_new_entry=true;
+   decision.allow_new_entry=false;
+   decision.high_impact_event_count=0;
+   decision.risk_multiplier=1.0;
    decision.next_event_time=0;
    decision.next_event_name="";
    decision.next_event_currency="";
    decision.next_event_importance=-1;
-   decision.reason="Calendar unavailable; continue in NORMAL mode";
+   decision.reason="Calendar unavailable; new entries blocked";
 
    if(lead_minutes<0 || post_minutes<0)
    {
@@ -3908,7 +3991,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
    const datetime now=TimeTradeServer();
    if(now<=0)
    {
-      Print("V29 calendar unavailable: trade-server time unavailable; NORMAL mode retained.");
+      decision.mode=V28_NEWS_DANGER;
+      decision.allow_new_entry=false;
+      decision.reason="Trade-server time unavailable; new entries blocked";
+      Print("V29 "+decision.reason);
       return true;
    }
 
@@ -3920,8 +4006,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
    const int count=CalendarValueHistory(values,from_time,to_time,NULL,"EUR");
    if(count<0)
    {
+      decision.mode=V28_NEWS_DANGER;
+      decision.allow_new_entry=false;
       decision.reason=StringFormat(
-         "EUR calendar unavailable (error %d); NORMAL mode retained",GetLastError());
+         "EUR calendar unavailable (error %d); new entries blocked",GetLastError());
       Print("V29 "+decision.reason);
       return true;
    }
@@ -3932,13 +4020,16 @@ bool V28_GetNewsDecision(const int lead_minutes,
       usd_values,from_time,to_time,NULL,"USD");
    if(usd_count<0)
    {
+      decision.mode=V28_NEWS_DANGER;
+      decision.allow_new_entry=false;
       decision.reason=StringFormat(
-         "USD calendar unavailable (error %d); NORMAL mode retained",GetLastError());
+         "USD calendar unavailable (error %d); new entries blocked",GetLastError());
       Print("V29 "+decision.reason);
       return true;
    }
 
    decision.calendar_reliable=true;
+   decision.mode=V28_NEWS_NORMAL;
    decision.allow_new_entry=true;
    decision.reason="No medium/high-impact EUR/USD event in configured window";
 
@@ -3955,9 +4046,9 @@ bool V28_GetNewsDecision(const int lead_minutes,
          if(!CalendarEventById(event_id,event))
          {
             decision.calendar_reliable=false;
-            decision.mode=V28_NEWS_NORMAL;
-            decision.allow_new_entry=true;
-            decision.reason="Calendar event details unavailable; NORMAL mode retained";
+            decision.mode=V28_NEWS_DANGER;
+            decision.allow_new_entry=false;
+            decision.reason="Calendar event details unavailable; new entries blocked";
             Print("V29 "+decision.reason);
             return true;
          }
@@ -3968,6 +4059,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
          // or as a precise timestamp that could block too many entries.
          if(event.time_mode!=CALENDAR_TIMEMODE_DATETIME)
          {
+            decision.calendar_reliable=false;
+            decision.mode=V28_NEWS_DANGER;
+            decision.allow_new_entry=false;
+            decision.reason="EUR/USD event has no exact scheduled time; new entries blocked";
             static string last_ignored_event_key="";
             const string ignored_key=StringFormat("%I64u|%d|%s",
                event_id,(int)event.time_mode,event.name);
@@ -3996,19 +4091,29 @@ bool V28_GetNewsDecision(const int lead_minutes,
 
          if(event.importance==CALENDAR_IMPORTANCE_HIGH)
          {
+            decision.high_impact_event_count++;
+            if(decision.mode==V28_NEWS_NORMAL)
+            {
+               decision.mode=V28_NEWS_MODE_NEWS;
+               decision.allow_new_entry=true;
+               decision.reason="High-impact EUR/USD event: NEWS mode";
+            }
+         }
+         else if(event.importance==CALENDAR_IMPORTANCE_MODERATE)
+         {
             decision.mode=V28_NEWS_DANGER;
             decision.allow_new_entry=false;
-            decision.reason="High-impact EUR/USD event: DANGER mode";
-         }
-         else if(event.importance==CALENDAR_IMPORTANCE_MODERATE &&
-                 decision.mode==V28_NEWS_NORMAL)
-         {
-            decision.mode=V28_NEWS_MODE_NEWS;
-            decision.allow_new_entry=true;
-            decision.reason="Medium-impact EUR/USD event: NEWS mode";
+            decision.reason="Medium-impact EUR/USD event: DANGER mode; new entries blocked";
          }
       }
    }
+
+   // Reduce per-position risk by half when multiple high-impact events fall
+   // inside the active News window. A medium-impact event remains DANGER and
+   // takes priority over News.
+   if(decision.mode==V28_NEWS_MODE_NEWS &&
+      decision.high_impact_event_count>1)
+      decision.risk_multiplier=0.50;
 
    // Log only when the effective calendar decision changes, not on every
    // tick. This records the event and its distance from server time for demo
@@ -4023,9 +4128,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
       if(decision.next_event_time>0)
       {
          const long seconds_to_event=(long)(decision.next_event_time-now);
-         PrintFormat("V29 NEWS DECISION | mode=%s | allow_entry=%s | currency=%s | importance=%d | event=%s | server_time=%s | minutes_to_event=%.1f | window=-%d/+%d min | reason=%s",
+         PrintFormat("V29 NEWS DECISION | mode=%s | allow_entry=%s | risk_multiplier=%.2f | high_impact_count=%d | currency=%s | importance=%d | event=%s | server_time=%s | minutes_to_event=%.1f | window=-%d/+%d min | reason=%s",
             EnumToString(decision.mode),
             (decision.allow_new_entry ? "YES" : "NO"),
+            decision.risk_multiplier,decision.high_impact_event_count,
             decision.next_event_currency,decision.next_event_importance,
             decision.next_event_name,
             TimeToString(decision.next_event_time,TIME_DATE|TIME_MINUTES),
@@ -4034,10 +4140,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
       }
       else
       {
-         PrintFormat("V29 NEWS DECISION | mode=%s | allow_entry=%s | event=none | window=-%d/+%d min | reason=%s",
+         PrintFormat("V29 NEWS DECISION | mode=%s | allow_entry=%s | risk_multiplier=%.2f | event=none | window=-%d/+%d min | reason=%s",
             EnumToString(decision.mode),
             (decision.allow_new_entry ? "YES" : "NO"),
-            post_minutes,lead_minutes,decision.reason);
+            decision.risk_multiplier,post_minutes,lead_minutes,decision.reason);
       }
       last_logged_news_state=news_state;
    }
@@ -7544,7 +7650,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_RiskDecision risk;
    if(!V28_CalculateRiskVolume(
-      InpSymbol,order_type,risk_entry,stop_loss,InpRiskPercent,
+      InpSymbol,order_type,risk_entry,stop_loss,
+      InpRiskPercent*news.risk_multiplier,
       aggregate_risk,InpAggregateRiskCapPercent,true,
       InpMaxMarginFraction,risk) || !risk.allowed)
    {
@@ -7669,7 +7776,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
       const bool final_risk_ok=(final_risk_entry>0.0 &&
          V28_CalculateRiskVolume(
-            InpSymbol,order_type,final_risk_entry,stop_loss,InpRiskPercent,
+            InpSymbol,order_type,final_risk_entry,stop_loss,
+            InpRiskPercent*final_news.risk_multiplier,
             rechecked_risk,InpAggregateRiskCapPercent,true,
             InpMaxMarginFraction,final_risk) && final_risk.allowed);
 
