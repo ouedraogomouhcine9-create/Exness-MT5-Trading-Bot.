@@ -7287,6 +7287,53 @@ bool V29_CommitM5ExecutionSnapshot(const string failure_reason)
    return true;
 }
 
+// Consume a permanently rejected M5 signal and arm a distinct fresh setup.
+// Leaving SIGNAL_CONFIRMED paired with REJECTED status stalls that direction.
+bool V29_ConsumeRejectedM5Signal(const string reason)
+{
+   const ulong rejected_id=g_m5.m5_setup_id;
+   const int direction=g_m5.direction;
+   const datetime rejected_signal_time=g_m5.signal_time;
+   const datetime previous_activation=g_m5.activation_time;
+   const datetime now=TimeCurrent();
+   if(rejected_id==0 || rejected_signal_time<=0 ||
+      (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) ||
+      previous_activation<=0 || now<=previous_activation)
+   {
+      V28_BlockNewEntries("Cannot safely re-arm rejected M5 signal: invalid identity or clock");
+      return false;
+   }
+
+   const ulong next_id=V29_CreateM5SetupId(now,direction);
+   if(next_id==0 || next_id==rejected_id)
+   {
+      V28_BlockNewEntries("Cannot create a distinct M5 setup after rejection");
+      return false;
+   }
+
+   if(rejected_signal_time>g_last_entry_signal_time)
+      g_last_entry_signal_time=rejected_signal_time;
+   g_pending_entry_signal_time=0;
+   g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+   V28_ResetM5Trigger(g_m5,InpSymbol,next_id,direction,now);
+
+   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+         g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+   {
+      V28_BlockNewEntries("Rejected M5 signal consumption/re-arm could not be persisted");
+      Print("V29 CRITICAL: rejected M5 signal could not be durably consumed and re-armed.");
+      return false;
+   }
+
+   V28_StoreActiveDirection();
+   V29_LogTradingEvent(InpSymbol,rejected_id,direction,PERIOD_M5,
+      "M5_REARM","INFORMATION",reason,
+      StringFormat("rejected signal %s consumed; new M5 setup=%I64u activated at %s",
+         TimeToString(rejected_signal_time,TIME_DATE|TIME_MINUTES),
+         next_id,TimeToString(now,TIME_DATE|TIME_SECONDS)));
+   return true;
+}
+
 bool V28_ExecuteConfirmedSignal(const double atr_m5)
 {
    if(!InpEnableNewEntries)
@@ -7336,9 +7383,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "Entries are permitted on demo accounts only",
          "no order request was sent");
       Print("V29 SAFETY: entries are permitted on demo accounts only.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
-         return false;
+      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+            return false;
       return false;
    }
 
@@ -7346,9 +7392,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(now<=0 || g_m5.signal_time<=0 ||
       now-g_m5.signal_time>PeriodSeconds(PERIOD_M5))
    {
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      if(!V29_CommitM5ExecutionSnapshot("Stale M5 signal rejection could not be persisted"))
-         return false;
+      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+            return false;
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "M5 signal timing is not reliable",
@@ -7446,9 +7491,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "Optional FVG filter did not pass",
          "the optional filter rejected this M5 signal");
       Print("V29 entry rejected: optional FVG filter did not pass.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
-         return false;
+      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+            return false;
       return false;
    }
 
@@ -7485,9 +7529,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          "No confirmed M5 structural target beyond entry",
          "structural TP mode selected; no order request was sent");
       Print("V29 entry rejected: no confirmed M5 structural target beyond entry.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
-         return false;
+      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+            return false;
       return false;
    }
 
@@ -7499,9 +7542,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
          "Take-profit calculation failed","no order request was sent");
       Print("V29 entry rejected: take-profit calculation failed.");
-      g_setup_entry_status=V28_ENTRY_REJECTED;
-      if(!V29_CommitM5ExecutionSnapshot("Rejected M5 signal state could not be persisted"))
-         return false;
+      if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+            return false;
       return false;
    }
 
@@ -7651,9 +7693,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                                      stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
       {
          reason="Final structural target or take-profit calculation failed";
-         g_setup_entry_status=V28_ENTRY_REJECTED;
-         if(!V29_CommitM5ExecutionSnapshot("Final locked M5 rejection could not be persisted"))
-            V28_BlockNewEntries("Final locked M5 rejection could not be persisted");
+         if(!V29_ConsumeRejectedM5Signal("Permanent pre-order M5 validation rejection"))
+            return false;
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",reason,
          "final locked validation failed before OrderSend");
