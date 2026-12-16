@@ -6331,7 +6331,7 @@ bool V28_SaveCurrentM30Setup()
 
    const bool saved=V28_SaveSetup(p);
    if(!saved)
-      V28_BlockNewEntries("M30 setup persistence failed");
+      Print("V29 M30 context persistence warning; independent M5 execution is not blocked.");
    return saved;
 }
 
@@ -6377,8 +6377,18 @@ bool V28_RestoreM30Setup(const int direction)
 {
    V28_ActivateDirection(direction);
    V28_PersistedSetup p;
+   const bool persistence_was_corrupt=g_v29_persistence_corrupt;
+   const string previous_persistence_reason=g_v29_persistence_reason;
    if(!V28_LoadSetup(InpSymbol,direction,p))
    {
+      // M30 is optional context in V29. Its damaged snapshot must not poison
+      // the authoritative, separately restored M5 execution state.
+      if(!persistence_was_corrupt && g_v29_persistence_corrupt)
+      {
+         Print("V29 M30 context snapshot is corrupt; ignoring M30 context and preserving independent M5 execution.");
+         g_v29_persistence_corrupt=false;
+         g_v29_persistence_reason=previous_persistence_reason;
+      }
       V28_ResetM30Setup(g_m30,InpSymbol);
       V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
       g_setup_entry_status=V28_ENTRY_UNPROCESSED;
@@ -7106,8 +7116,8 @@ bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
       return false;
    }
 
-   // Keep monitoring the protected M30 swing after retest confirmation.
-   // A later M30 close through that swing must cancel the pending M5 trigger.
+   // Keep monitoring the protected M30 swing as informational context.
+   // A later M30 close may invalidate this context, never the M5 trigger.
    if((g_m30.phase==V28_M30_CONFIRMED ||
        g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST) &&
       g_setup_entry_status==V28_ENTRY_UNPROCESSED)
