@@ -1,5 +1,5 @@
 #property strict
-#property version "1.322"
+#property version "1.323"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -3763,11 +3763,19 @@ bool V28_CalculateRiskVolume(const string symbol,
       const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
       const double stop_points=(point>0.0 ?
          MathAbs(entry_price-stop_loss)/point : 0.0);
+      const double minimum_required_equity=(risk_percent>0.0 &&
+         minimum_volume_risk>0.0 ?
+         minimum_volume_risk/(risk_percent/100.0) : 0.0);
+      const bool exceeds_trade_budget=(minimum_volume_risk>0.0 &&
+         minimum_volume_risk>decision.trade_risk_budget+0.01);
       decision.reason=StringFormat(
-         "Minimum volume exceeds risk | equity=%.2f | risk_budget=%.2f | aggregate_remaining=%.2f | permitted=%.2f | min_volume=%.4f | min_volume_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
+         "%s | equity=%.2f | risk_budget=%.2f | aggregate_remaining=%.2f | permitted=%.2f | min_volume=%.4f | min_volume_risk=%.2f | min_equity_for_trade_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
+         (exceeds_trade_budget ?
+          "PERMANENT: minimum volume exceeds per-trade risk budget" :
+          "TEMPORARY: minimum volume exceeds remaining aggregate risk"),
          decision.equity,decision.trade_risk_budget,remaining_aggregate,
-         permitted_risk,min_volume,minimum_volume_risk,raw_volume,
-         volume_step,stop_points);
+         permitted_risk,min_volume,minimum_volume_risk,
+         minimum_required_equity,raw_volume,volume_step,stop_points);
       return false;
    }
 
@@ -7765,6 +7773,19 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       aggregate_risk,InpAggregateRiskCapPercent,true,
       InpMaxMarginFraction,risk) || !risk.allowed)
    {
+      if(StringFind(risk.reason,
+         "PERMANENT: minimum volume exceeds per-trade risk budget")==0)
+      {
+         V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
+            "RISK_VOLUME","REJECTED",risk.reason,
+            "Broker minimum lot cannot respect configured per-trade risk; no OrderSend was sent");
+         Print("V29 risk rejection: "+risk.reason);
+         if(!V29_ConsumeRejectedM5Signal(
+            "Broker minimum lot exceeds configured per-trade risk budget"))
+            return false;
+         return false;
+      }
+
       V28_LogTemporaryEntryBlock("Risk sizing temporarily unavailable: "+risk.reason);
       return false;
    }
