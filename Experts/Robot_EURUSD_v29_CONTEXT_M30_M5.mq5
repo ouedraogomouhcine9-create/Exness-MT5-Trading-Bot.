@@ -3102,6 +3102,7 @@ bool V28_ProcessM5Trigger(const string symbol,
       closed_bar.time<=trigger.last_processed_bar)
       return false;
    trigger.last_processed_bar=closed_bar.time;
+   trigger.reason="";
 
    // Expiry is a maximum waiting window, never a minimum candle count.
    // A valid M5 signal may trigger on any closed candle before this limit.
@@ -3134,6 +3135,7 @@ bool V28_ProcessM5Trigger(const string symbol,
             return false;
          }
          V28_ResetM5Trigger(trigger,symbol,rearm_id,direction,rearm_time);
+         trigger.state=V28_M5_WAIT_STRUCTURE;
          trigger.last_processed_bar=closed_bar.time;
          trigger.reason="Legacy post-wick state reset after sweep-logic correction";
          return false;
@@ -3334,10 +3336,10 @@ bool V28_ProcessM5Trigger(const string symbol,
       }
    }
 
-   if(!direct_pivot_usable)
-      trigger.reason="Waiting for a fresh confirmed M5 breakout pivot or opposite-side liquidity sweep";
-   else if(trigger.reason=="")
-      trigger.reason="Waiting for M5 close beyond the latest confirmed direct pivot";
+   if(trigger.reason=="")
+      trigger.reason=(direct_pivot_usable ?
+         "Waiting for M5 close beyond the latest confirmed direct pivot" :
+         "Waiting for a fresh confirmed M5 breakout pivot or opposite-side liquidity sweep");
    return false;
 }
 
