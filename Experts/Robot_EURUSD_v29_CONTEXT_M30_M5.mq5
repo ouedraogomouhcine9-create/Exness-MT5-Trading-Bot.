@@ -7689,7 +7689,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       {
          reason="Final structural target or take-profit calculation failed";
          if(!V29_ConsumeRejectedM5Signal("Final locked target/TP validation failed"))
-            return false;
+            V28_BlockNewEntries("Final locked M5 rejection could not be persisted");
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",reason,
          "final locked validation failed before OrderSend");
