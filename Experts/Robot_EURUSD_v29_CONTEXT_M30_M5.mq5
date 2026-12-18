@@ -1,5 +1,5 @@
 #property strict
-#property version "1.334"
+#property version "1.335"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -8378,7 +8378,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    if(g_m5.reason!="")
    {
       const string trigger_status=(g_m5.state==V28_M5_SIGNAL_CONFIRMED ?
-         "SIGNAL" : (g_m5.state==V28_M5_CANCELLED ? "EXPIRED" : "WAIT"));
+         "INFORMATION" : (g_m5.state==V28_M5_CANCELLED ? "EXPIRED" : "WAIT"));
       V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
          PERIOD_M5,"M5_TRIGGER",trigger_status,g_m5.reason,
          StringFormat("bar=%s | signal=%s",
@@ -8700,10 +8700,37 @@ void OnTick()
          g_v29_analysis_cutoff=m5bar.time+PeriodSeconds(PERIOD_M5);
          MqlRates m5_history[];
          double atr_m5=0.0;
-         if(!V28_LoadRates(InpSymbol,PERIOD_M5,InpStructureLookback,m5_history) ||
-            !V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
-            !V28_ProcessM5Bar(m5bar,atr_m5))
+         if(!V28_LoadRates(InpSymbol,PERIOD_M5,InpStructureLookback,m5_history))
          {
+            V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
+               PERIOD_M5,"M5_DATA","WAIT",
+               "Closed M5 OHLC history is unavailable or not synchronized",
+               StringFormat("bar=%s | lookback=%d | cursor unchanged",
+                  TimeToString(m5bar.time,TIME_DATE|TIME_MINUTES),
+                  InpStructureLookback));
+            g_v29_analysis_cutoff=0;
+            break;
+         }
+         if(!V28_GetClosedATR(InpSymbol,PERIOD_M5,14,atr_m5) ||
+            atr_m5<=0.0)
+         {
+            V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
+               PERIOD_M5,"M5_DATA","WAIT",
+               "Closed M5 ATR(14) is unavailable or invalid",
+               StringFormat("bar=%s | ATR=%.8f | cursor unchanged",
+                  TimeToString(m5bar.time,TIME_DATE|TIME_MINUTES),atr_m5));
+            g_v29_analysis_cutoff=0;
+            break;
+         }
+         if(!V28_ProcessM5Bar(m5bar,atr_m5))
+         {
+            V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
+               PERIOD_M5,"M5_PROCESS","BLOCKED",
+               (g_m5.reason!="" ? g_m5.reason :
+                "M5 closed-bar processing failed before cursor advancement"),
+               StringFormat("bar=%s | state=%d | cursor unchanged",
+                  TimeToString(m5bar.time,TIME_DATE|TIME_MINUTES),
+                  (int)g_m5.state));
             g_v29_analysis_cutoff=0;
             break;
          }
