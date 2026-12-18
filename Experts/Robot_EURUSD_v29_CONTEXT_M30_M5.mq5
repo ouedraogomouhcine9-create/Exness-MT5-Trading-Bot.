@@ -3229,12 +3229,42 @@ bool V28_ProcessM5Trigger(const string symbol,
          closed_bar.high>trigger.wick_extreme);
       if(new_extreme)
       {
+         // A new extreme invalidates the previous sweep/reclaim. The new
+         // extreme must itself reclaim the reference and pass the same quality
+         // filters before the setup can continue.
+         const double new_range=closed_bar.high-closed_bar.low;
+         const double new_sweep_distance=(direction==1 ?
+            trigger.pivot_reference_price-closed_bar.low :
+            closed_bar.high-trigger.pivot_reference_price);
+         const double new_wick_size=(direction==1 ?
+            MathMin(closed_bar.open,closed_bar.close)-closed_bar.low :
+            closed_bar.high-MathMax(closed_bar.open,closed_bar.close));
+         const double new_wick_ratio=(new_range>0.0 ?
+            new_wick_size/new_range : 0.0);
+         const double new_reclaim_distance=(direction==1 ?
+            closed_bar.close-trigger.pivot_reference_price :
+            trigger.pivot_reference_price-closed_bar.close);
+         const bool reclaimed=(direction==1 ?
+            closed_bar.close>trigger.pivot_reference_price :
+            closed_bar.close<trigger.pivot_reference_price);
+         const bool new_sweep_qualified=(reclaimed &&
+            new_sweep_distance>=min_sweep_atr*atr_m5 &&
+            new_wick_ratio>=min_wick_range_ratio &&
+            new_reclaim_distance>=min_reclaim_atr*atr_m5);
+         if(!new_sweep_qualified)
+         {
+            trigger.state=V28_M5_CANCELLED;
+            trigger.reason="New liquidity extreme invalidated prior reclaim and failed requalification; old sweep cancelled";
+            return false;
+         }
          trigger.wick_extreme=(direction==1 ? closed_bar.low : closed_bar.high);
          trigger.wick_time=closed_bar.time;
+         trigger.wick_range_ratio=new_wick_ratio;
+         trigger.reclaim_atr=new_reclaim_distance/atr_m5;
          trigger.corrective_pivot_time=0;
          trigger.corrective_pivot_price=0.0;
          trigger.trigger_level=0.0;
-         trigger.reason="New liquidity extreme; corrective structure wait reset";
+         trigger.reason="New extreme independently reclaimed and passed sweep filters; corrective structure wait reset";
          return false;
       }
 
