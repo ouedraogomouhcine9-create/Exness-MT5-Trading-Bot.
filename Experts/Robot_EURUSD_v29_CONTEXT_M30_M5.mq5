@@ -7276,20 +7276,45 @@ bool V29_GetNextClosedBarAfter(const string symbol,
       // A missing/too-recent cursor is a data-history problem, not a normal
       // "no new bar" condition. Keep the cursor unchanged and report it
       // periodically so the engine can retry after history synchronization.
-      static datetime last_cursor_warning=0;
-      static int last_warned_timeframe=-1;
+      static datetime last_cursor_warning_m5=0;
+      static datetime last_cursor_warning_h1=0;
+      static datetime last_cursor_warning_m30=0;
+      static datetime last_cursor_warning_h4=0;
+      static datetime last_cursor_warning_other=0;
       const datetime warning_time=TimeCurrent();
-      if(last_warned_timeframe!=(int)timeframe ||
-         last_cursor_warning==0 ||
-         warning_time-last_cursor_warning>=60)
+      bool should_warn=false;
+      if(timeframe==PERIOD_M5)
+      {
+         should_warn=(last_cursor_warning_m5==0 || warning_time-last_cursor_warning_m5>=60);
+         if(should_warn) last_cursor_warning_m5=(warning_time>0 ? warning_time : 1);
+      }
+      else if(timeframe==PERIOD_H1)
+      {
+         should_warn=(last_cursor_warning_h1==0 || warning_time-last_cursor_warning_h1>=60);
+         if(should_warn) last_cursor_warning_h1=(warning_time>0 ? warning_time : 1);
+      }
+      else if(timeframe==PERIOD_M30)
+      {
+         should_warn=(last_cursor_warning_m30==0 || warning_time-last_cursor_warning_m30>=60);
+         if(should_warn) last_cursor_warning_m30=(warning_time>0 ? warning_time : 1);
+      }
+      else if(timeframe==PERIOD_H4)
+      {
+         should_warn=(last_cursor_warning_h4==0 || warning_time-last_cursor_warning_h4>=60);
+         if(should_warn) last_cursor_warning_h4=(warning_time>0 ? warning_time : 1);
+      }
+      else
+      {
+         should_warn=(last_cursor_warning_other==0 || warning_time-last_cursor_warning_other>=60);
+         if(should_warn) last_cursor_warning_other=(warning_time>0 ? warning_time : 1);
+      }
+      if(should_warn)
       {
          PrintFormat("V29 CURSOR HISTORY ERROR | %s | TF=%d | cursor=%s | latest_closed=%s | shift=%d | history must synchronize; cursor not advanced",
             symbol,(int)timeframe,
             TimeToString(last_processed,TIME_DATE|TIME_MINUTES),
             TimeToString(latest_closed,TIME_DATE|TIME_MINUTES),
             cursor_shift);
-         last_cursor_warning=warning_time;
-         last_warned_timeframe=(int)timeframe;
       }
       return false;
    }
