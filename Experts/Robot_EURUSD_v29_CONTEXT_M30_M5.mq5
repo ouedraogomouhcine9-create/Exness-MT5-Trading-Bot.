@@ -1,5 +1,5 @@
 #property strict
-#property version "1.338"
+#property version "1.339"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -1654,10 +1654,7 @@ void V29_M5TriggerToPersistent(const V28_M5Trigger &trigger,
    state.trigger_state=(int)trigger.state;
    state.created_at=trigger.activation_time;
    state.activation_time=trigger.activation_time;
-   const int expiry_bars=(InpM5TriggerExpiryMode==V29_M5_EXPIRY_012_BARS ?
-      InpM5TriggerExpiryBars_012 :
-      (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
-       InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024));
+   const int expiry_bars=InpM5TriggerExpiryBars;
    state.expires_at=trigger.activation_time+
       (datetime)(expiry_bars*PeriodSeconds(PERIOD_M5));
    state.pivot_reference_time=trigger.pivot_reference_time;
@@ -4987,14 +4984,7 @@ enum V29_M30RetestToleranceMode
    V29_RETEST_TOLERANCE_020_ATR=2  // 0.20 ATR — zone plus large
 };
 
-enum V29_M5TriggerExpiryMode
-{
-   V29_M5_EXPIRY_024_BARS=0, // 24 bougies M5 = 2 heures, valeur par défaut
-   V29_M5_EXPIRY_012_BARS=1, // 12 bougies M5 = 1 heure
-   V29_M5_EXPIRY_036_BARS=2  // 36 bougies M5 = 3 heures
-};
-
-input string InpSymbol="EURUSDm";
+expiry enuminput string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
 input double InpRiskPercent=1.00; // Per-trade risk: configurable from 0.01% to 20.00%
 input double InpAggregateRiskCapPercent=0.00; // 0 = automatic (risk x max positions); otherwise explicit cap, up to 100%
@@ -5013,10 +5003,7 @@ input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
 input int    InpM5PivotSize=2; // Cahier maître 15 Dec: 2/2 priority variant; compare 3/3 and 5/5 without declaring a winner
 input int    InpStructureLookback=240;
-input V29_M5TriggerExpiryMode InpM5TriggerExpiryMode=V29_M5_EXPIRY_024_BARS;
-input int    InpM5TriggerExpiryBars_012=12;
-input int    InpM5TriggerExpiryBars_024=24;
-input int    InpM5TriggerExpiryBars_036=36;
+input int    InpM5TriggerExpiryBars=24; // Expiration M5 unique : 24 bougies = 2 heures
 input double InpM5BreakBufferATR=0.10;
 input double InpM5MinSweepATR=0.05; // Experimental minimum distance beyond pivot
 input double InpM5MinWickRangeRatio=0.35; // Experimental minimum wick/range ratio
@@ -5025,14 +5012,13 @@ input double InpM5SL_ATR_Margin=0.20;
 
 input bool   InpUseOptionalFVG=false;
 input double InpFVGMinimumGapATR=0.10;
-input ENUM_TIMEFRAMES InpFVGTimeframe=PERIOD_M5; // Legacy setting; enabled FVG filtering is forced to M5
 
 input int    InpNewsLeadMinutes=30;
 input int    InpNewsPostMinutes=30;
 input int    InpLossPauseAfter=3;
 input int    InpHistoryLookbackDays=365;
 
-input V28_TPMode InpTakeProfitMode=V28_TP_1R;
+input V28_TPMode InpTakeProfitMode=V28_TP_2R; // Référence initiale 2R ; autres modes restent comparables
 input double InpBreakEvenTriggerR=1.0;
 input bool   InpEnableATRTrailing=false;
 input double InpTrailingATRMultiple=1.0;
@@ -6771,18 +6757,7 @@ int OnInit()
       InpM5MinWickRangeRatio<0.0 || InpM5MinWickRangeRatio>1.0 ||
       InpM5MinReclaimATR<0.0 ||
       InpFVGMinimumGapATR<0.0 ||
-      (InpUseOptionalFVG &&
-       InpFVGTimeframe!=PERIOD_M5 &&
-       InpFVGTimeframe!=PERIOD_M15 &&
-       InpFVGTimeframe!=PERIOD_M30 &&
-       InpFVGTimeframe!=PERIOD_H1 &&
-       InpFVGTimeframe!=PERIOD_H4) ||
-      (InpM5TriggerExpiryMode!=V29_M5_EXPIRY_024_BARS &&
-       InpM5TriggerExpiryMode!=V29_M5_EXPIRY_012_BARS &&
-       InpM5TriggerExpiryMode!=V29_M5_EXPIRY_036_BARS) ||
-      InpM5TriggerExpiryBars_012<1 ||
-      InpM5TriggerExpiryBars_024<1 ||
-      InpM5TriggerExpiryBars_036<1 ||
+      InpM5TriggerExpiryBars<1 ||
       InpM5SL_ATR_Margin<0.0 ||
       InpNewsLeadMinutes<0 || InpNewsPostMinutes<0 ||
       InpLossPauseAfter<1 || InpHistoryLookbackDays<1 ||
