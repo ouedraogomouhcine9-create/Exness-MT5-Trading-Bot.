@@ -5100,7 +5100,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
 
    if(symbol=="" || volume<=0.0 || stop_loss<=0.0 ||
       magic_number==0 || setup_id==0 || signal_time<=0 || max_risk_money<=0.0 ||
-      aggregate_cap_percent<=0.0 || aggregate_cap_percent>2.0 ||
+      aggregate_cap_percent<=0.0 || aggregate_cap_percent>100.0 ||
       (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
    {
       outcome.reason="Invalid order parameters";
@@ -6260,14 +6260,23 @@ enum V29_M5TriggerExpiryMode
 
 input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
-input double InpRiskPercent=0.50;
-input double InpAggregateRiskCapPercent=1.50;
+input double InpRiskPercent=1.00; // Per-trade risk: configurable from 0.01% to 20.00%
+input double InpAggregateRiskCapPercent=0.00; // 0 = automatic (risk x max positions); otherwise explicit cap, up to 100%
 input int    InpMaxOpenPositions=3; // Point 18: three concurrent EA positions by default
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=20.0; // provisional 2.0-pip ceiling for the reported Standard-account spread; validate on demo
 input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
 input int    InpMaxQuoteAgeSeconds=3; // provisional freshness ceiling; validate on demo
 input double InpMaxMarginFraction=0.50;
+
+// Equity compounding: risk budget is recalculated on every entry from current
+// ACCOUNT_EQUITY and the exact structural stop-loss distance.
+double V29_GetEffectiveAggregateRiskCapPercent()
+{
+   if(InpAggregateRiskCapPercent>0.0)
+      return InpAggregateRiskCapPercent;
+   return InpRiskPercent*(double)InpMaxOpenPositions;
+}
 input int    InpMaxDeviationPoints=10;
 
 input int    InpH4PivotLeft=3;
@@ -7764,7 +7773,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    if(!V28_CalculateRiskVolume(
       InpSymbol,order_type,risk_entry,stop_loss,
       InpRiskPercent*news.risk_multiplier,
-      aggregate_risk,InpAggregateRiskCapPercent,true,
+      aggregate_risk,V29_GetEffectiveAggregateRiskCapPercent(),true,
       InpMaxMarginFraction,risk) || !risk.allowed)
    {
       if(StringFind(risk.reason,
@@ -7903,7 +7912,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          V28_CalculateRiskVolume(
             InpSymbol,order_type,final_risk_entry,stop_loss,
             InpRiskPercent*final_news.risk_multiplier,
-            rechecked_risk,InpAggregateRiskCapPercent,true,
+            rechecked_risk,V29_GetEffectiveAggregateRiskCapPercent(),true,
             InpMaxMarginFraction,final_risk) && final_risk.allowed);
 
       if(!final_news_ok || !final_quote_ok || !final_market_ok ||
@@ -7976,7 +7985,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       success=V28_SendProtectedMarketOrder(
          InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
          final_risk_entry,final_risk.estimated_risk_money,
-         InpAggregateRiskCapPercent,EA_MAGIC_NUMBER,InpMaxDeviationPoints,m5_id,
+         V29_GetEffectiveAggregateRiskCapPercent(),EA_MAGIC_NUMBER,InpMaxDeviationPoints,m5_id,
          g_m5.signal_time,(int)InpTakeProfitMode,InpBreakEvenTriggerR,
          InpEnableATRTrailing,InpTrailingATRMultiple,execution);
 
@@ -7987,7 +7996,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          int post_fill_position_count=0;
          const double post_fill_equity=AccountInfoDouble(ACCOUNT_EQUITY);
          const double aggregate_cap_money=
-            post_fill_equity*InpAggregateRiskCapPercent/100.0;
+            post_fill_equity*V29_GetEffectiveAggregateRiskCapPercent()/100.0;
          const double aggregate_tolerance=
             MathMax(0.01,aggregate_cap_money*0.001);
          const bool post_fill_inventory_ok=
@@ -8231,9 +8240,9 @@ void V28_ManageAllOwnedPositions()
 int OnInit()
 {
    if(InpSymbol=="" ||
-      InpRiskPercent<=0.0 ||
-      InpAggregateRiskCapPercent<=0.0 ||
-      InpAggregateRiskCapPercent>2.0 ||
+      InpRiskPercent<0.01 || InpRiskPercent>20.0 ||
+      InpAggregateRiskCapPercent<0.0 ||
+      InpAggregateRiskCapPercent>100.0 ||
       InpMaxOpenPositions<1 ||
       InpMaxSpreadNormalPoints<=0.0 ||
       InpMaxSpreadNewsPoints<InpMaxSpreadNormalPoints ||
