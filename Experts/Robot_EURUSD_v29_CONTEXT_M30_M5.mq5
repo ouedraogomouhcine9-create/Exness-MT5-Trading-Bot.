@@ -3224,6 +3224,16 @@ bool V28_ProcessM5Trigger(const string symbol,
          return false;
       }
 
+      const bool reclaim_lost=(direction==1 ?
+         closed_bar.close<trigger.pivot_reference_price :
+         closed_bar.close>trigger.pivot_reference_price);
+      if(reclaim_lost)
+      {
+         trigger.state=V28_M5_CANCELLED;
+         trigger.reason="Post-sweep reclaim lost before corrective structure confirmation; setup cancelled";
+         return false;
+      }
+
       const bool new_extreme=(direction==1 ?
          closed_bar.low<trigger.wick_extreme :
          closed_bar.high>trigger.wick_extreme);
@@ -3245,8 +3255,8 @@ bool V28_ProcessM5Trigger(const string symbol,
             closed_bar.close-trigger.pivot_reference_price :
             trigger.pivot_reference_price-closed_bar.close);
          const bool reclaimed=(direction==1 ?
-            closed_bar.close>trigger.pivot_reference_price :
-            closed_bar.close<trigger.pivot_reference_price);
+            closed_bar.close>=trigger.pivot_reference_price :
+            closed_bar.close<=trigger.pivot_reference_price);
          const bool new_sweep_qualified=(reclaimed &&
             new_sweep_distance>=min_sweep_atr*atr_m5 &&
             new_wick_ratio>=min_wick_range_ratio &&
