@@ -1,5 +1,5 @@
 #property strict
-#property version "1.336"
+#property version "1.337"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -24,13 +24,6 @@ manually configured. Lot sizing compounds with current ACCOUNT_EQUITY. V28 remai
 #define V28_EA_ACCOUNT_COORDINATION_MQH
 
 enum V28_SetupDirection { V28_SETUP_NONE=0, V28_SETUP_BUY=1, V28_SETUP_SELL=-1 };
-enum V28_SetupState
-{
-   V28_STATE_EMPTY=0, V28_STATE_WAITING_RETEST=1,
-   V28_STATE_WAITING_M5=2, V28_STATE_SIGNAL_CONFIRMED=3,
-   V28_STATE_CANCELLED=4, V28_STATE_EXPIRED=5,
-   V28_STATE_POST_WICK=6
-};
 enum V28_EntryStatus
 {
    V28_ENTRY_UNPROCESSED=0, V28_ENTRY_IN_PROGRESS=1,
@@ -38,30 +31,6 @@ enum V28_EntryStatus
    V28_ENTRY_CANCELLED=4, V28_ENTRY_EXPIRED=5
 };
 
-struct V28_PersistedSetup
-{
-   string symbol;
-   ulong setup_id;
-   int direction;
-   datetime created_at;
-   datetime timer_start_time;
-   datetime first_retest_at;
-   datetime confirmation_time;
-   datetime expires_at;
-   datetime wick_time;
-   double bos_level;
-   double protected_level;
-   double wick_extreme;
-   double retest_zone_low;
-   double retest_zone_high;
-   int state;
-   int retest_confirmation_mode;
-   int entry_status;
-   datetime last_entry_signal_time;
-   int entry_count;
-   datetime pending_entry_signal_time;
-   long revision;
-};
 
 // Terminal Global Variables coordinate instances in this MT5 terminal
 // only. They do not coordinate separate terminals or separate VPSs.
@@ -357,90 +326,12 @@ bool V29_LogTradingEvent(const string symbol,
    return true;
 }
 
-string V29_SetupStateFile(const string symbol,const int direction)
-{
-   return V29_StateFileName("SETUP",symbol,
-      (direction==V28_SETUP_BUY ? "BUY" : "SELL"));
-}
-
 string V29_CursorStateFile(const string symbol,
                            const ENUM_TIMEFRAMES timeframe,
                            const int direction)
 {
    return V29_StateFileName("CURSOR",symbol,
       StringFormat("%d_%d",(int)timeframe,direction));
-}
-
-bool V29_SaveSetupSnapshot(const V28_PersistedSetup &setup)
-{
-   const string body=StringFormat(
-      "%s|%I64u|%d|%I64d|%I64d|%I64d|%I64d|%I64d|%I64d|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%d|%d|%I64d|%d|%I64d",
-      setup.symbol,setup.setup_id,setup.direction,
-      (long)setup.created_at,(long)setup.timer_start_time,
-      (long)setup.first_retest_at,(long)setup.confirmation_time,
-      (long)setup.expires_at,(long)setup.wick_time,
-      setup.bos_level,setup.protected_level,setup.wick_extreme,
-      setup.retest_zone_low,setup.retest_zone_high,
-      setup.state,setup.retest_confirmation_mode,setup.entry_status,
-      (long)setup.last_entry_signal_time,setup.entry_count,
-      (long)setup.pending_entry_signal_time);
-   return V29_WriteAtomicRecord(V29_SetupStateFile(
-      setup.symbol,setup.direction),body);
-}
-
-// Returns 1 for a valid snapshot, 0 when absent, and -1 when corrupt.
-int V29_LoadSetupSnapshot(const string symbol,const int direction,
-                          V28_PersistedSetup &setup)
-{
-   string body;
-   const int status=V29_ReadAtomicRecord(
-      V29_SetupStateFile(symbol,direction),body);
-   if(status!=1) return status;
-   string fields[];
-   if(StringSplit(body,'|',fields)!=20 || fields[0]!=symbol)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="M30 setup snapshot fields are incomplete or mismatched";
-      return -1;
-   }
-   setup.symbol=fields[0];
-   setup.setup_id=(ulong)StringToInteger(fields[1]);
-   setup.direction=(int)StringToInteger(fields[2]);
-   setup.created_at=(datetime)StringToInteger(fields[3]);
-   setup.timer_start_time=(datetime)StringToInteger(fields[4]);
-   setup.first_retest_at=(datetime)StringToInteger(fields[5]);
-   setup.confirmation_time=(datetime)StringToInteger(fields[6]);
-   setup.expires_at=(datetime)StringToInteger(fields[7]);
-   setup.wick_time=(datetime)StringToInteger(fields[8]);
-   setup.bos_level=StringToDouble(fields[9]);
-   setup.protected_level=StringToDouble(fields[10]);
-   setup.wick_extreme=StringToDouble(fields[11]);
-   setup.retest_zone_low=StringToDouble(fields[12]);
-   setup.retest_zone_high=StringToDouble(fields[13]);
-   setup.state=(int)StringToInteger(fields[14]);
-   setup.retest_confirmation_mode=(int)StringToInteger(fields[15]);
-   setup.entry_status=(int)StringToInteger(fields[16]);
-   setup.last_entry_signal_time=(datetime)StringToInteger(fields[17]);
-   setup.entry_count=(int)StringToInteger(fields[18]);
-   setup.pending_entry_signal_time=(datetime)StringToInteger(fields[19]);
-   setup.revision=(long)TimeLocal();
-   if(setup.setup_id==0 || setup.direction!=direction ||
-      setup.created_at<=0 || setup.timer_start_time<=0 ||
-      setup.expires_at<=setup.timer_start_time ||
-      setup.bos_level<=0.0 || setup.last_entry_signal_time<0 ||
-      setup.entry_count<0 || setup.pending_entry_signal_time<0 ||
-      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
-      setup.retest_zone_low<=0.0 ||
-      setup.retest_zone_high<setup.retest_zone_low ||
-      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
-      setup.entry_status<V28_ENTRY_UNPROCESSED ||
-      setup.entry_status>V28_ENTRY_EXPIRED)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="M30 setup snapshot failed semantic validation";
-      return -1;
-   }
-   return 1;
 }
 
 bool V28_InitEntryLock(const ulong magic_number)
@@ -827,257 +718,6 @@ void V28_ReleaseSetupWriteLock(const string base,const double lease_value)
    if(GlobalVariableCheck(lock_key) &&
       GlobalVariableSetOnCondition(lock_key,0.0,lease_value))
       GlobalVariablesFlush();
-}
-
-bool V28_SaveSetupUnlocked(const V28_PersistedSetup &setup)
-{
-   if(setup.symbol=="" || setup.setup_id==0 ||
-      (double)setup.setup_id>9007199254740991.0 ||
-      (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
-      setup.created_at<=0 || setup.timer_start_time<=0 ||
-      setup.expires_at<=setup.timer_start_time ||
-      setup.bos_level<=0.0 ||
-      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
-      setup.retest_zone_low<=0.0 ||
-      setup.retest_zone_high<setup.retest_zone_low ||
-      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
-      setup.entry_status<V28_ENTRY_UNPROCESSED ||
-      setup.entry_status>V28_ENTRY_EXPIRED ||
-      setup.last_entry_signal_time<0 || setup.entry_count<0 ||
-      setup.pending_entry_signal_time<0)
-      return false;
-
-   const string base=V28_SetupKey(setup.symbol,(setup.direction==V28_SETUP_BUY ? "B" : "L"));
-   const string revision_key=base+".rev";
-   // Use a sub-second revision token so two writes in the same second
-   // cannot publish the same commit marker.
-   const long next_revision=(long)TimeLocal()*1000000+
-                            (long)(GetMicrosecondCount()%1000000);
-
-   // Invalidate the old commit marker first. If the terminal stops
-   // during this write sequence, the next load will fail closed.
-   if(GlobalVariableSet(revision_key,0.0)==0) return false;
-
-   if(GlobalVariableSet(base+".id",(double)setup.setup_id)==0) return false;
-   if(GlobalVariableSet(base+".dir",(double)setup.direction)==0) return false;
-   if(GlobalVariableSet(base+".created",(double)setup.created_at)==0) return false;
-   if(GlobalVariableSet(base+".timer",(double)setup.timer_start_time)==0) return false;
-   if(GlobalVariableSet(base+".retest",(double)setup.first_retest_at)==0) return false;
-   if(GlobalVariableSet(base+".confirmed",(double)setup.confirmation_time)==0) return false;
-   if(GlobalVariableSet(base+".expires",(double)setup.expires_at)==0) return false;
-   if(GlobalVariableSet(base+".wicktime",(double)setup.wick_time)==0) return false;
-   if(GlobalVariableSet(base+".bos",setup.bos_level)==0) return false;
-   if(GlobalVariableSet(base+".level",setup.protected_level)==0) return false;
-   if(GlobalVariableSet(base+".wick",setup.wick_extreme)==0) return false;
-   if(GlobalVariableSet(base+".zonelow",setup.retest_zone_low)==0) return false;
-   if(GlobalVariableSet(base+".zonehigh",setup.retest_zone_high)==0) return false;
-   if(GlobalVariableSet(base+".state",(double)setup.state)==0) return false;
-   if(GlobalVariableSet(base+".confirm",(double)setup.retest_confirmation_mode)==0) return false;
-   if(GlobalVariableSet(base+".entry",(double)setup.entry_status)==0) return false;
-   if(GlobalVariableSet(base+".lastsignal",(double)setup.last_entry_signal_time)==0) return false;
-   if(GlobalVariableSet(base+".entrycount",(double)setup.entry_count)==0) return false;
-   if(GlobalVariableSet(base+".pending",(double)setup.pending_entry_signal_time)==0) return false;
-   if(!V29_SaveSetupSnapshot(setup))
-   {
-      Print("V29 CRITICAL: atomic M30 setup snapshot write failed.");
-      return false;
-   }
-
-   // Commit marker is made valid only after every field was written.
-   if(GlobalVariableSet(revision_key,(double)next_revision)==0) return false;
-   GlobalVariablesFlush();
-   return true;
-}
-
-bool V28_SaveSetup(const V28_PersistedSetup &setup)
-{
-   if(setup.symbol=="" ||
-      (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL))
-      return false;
-   const string base=V28_SetupKey(
-      setup.symbol,(setup.direction==V28_SETUP_BUY ? "B" : "L"));
-   double lease_value=0.0;
-   if(!V28_AcquireSetupWriteLock(base,lease_value))
-      return false;
-
-   // A stale EA instance must not replace a newer active setup or regress
-   // a setup's durable execution state after another instance has advanced it.
-   V28_PersistedSetup current;
-   if(V28_LoadSetup(setup.symbol,setup.direction,current))
-   {
-      const bool current_active=(current.state!=V28_STATE_CANCELLED &&
-                                 current.state!=V28_STATE_EXPIRED);
-      const bool incoming_active=(setup.state!=V28_STATE_CANCELLED &&
-                                  setup.state!=V28_STATE_EXPIRED);
-      bool stale_write=false;
-      if(current.setup_id!=setup.setup_id)
-      {
-         stale_write=(current.entry_status==V28_ENTRY_IN_PROGRESS ||
-            (current_active && current.created_at>=setup.created_at));
-      }
-      else
-      {
-         const int current_phase_rank=(current.state==V28_STATE_POST_WICK ? 0 :
-            (current.state==V28_STATE_WAITING_RETEST ? 1 :
-             (current.state==V28_STATE_WAITING_M5 ? 2 : 3)));
-         const int incoming_phase_rank=(setup.state==V28_STATE_POST_WICK ? 0 :
-            (setup.state==V28_STATE_WAITING_RETEST ? 1 :
-             (setup.state==V28_STATE_WAITING_M5 ? 2 : 3)));
-         stale_write=((current.entry_status!=V28_ENTRY_UNPROCESSED &&
-                       current.entry_status!=V28_ENTRY_IN_PROGRESS &&
-                       setup.entry_status!=current.entry_status &&
-                       !(setup.last_entry_signal_time>current.last_entry_signal_time &&
-                         setup.pending_entry_signal_time==0 &&
-                         setup.entry_status==V28_ENTRY_UNPROCESSED)) ||
-            (current.entry_status==V28_ENTRY_IN_PROGRESS &&
-             setup.entry_status!=V28_ENTRY_IN_PROGRESS &&
-             setup.entry_status!=V28_ENTRY_EXECUTED &&
-             setup.entry_status!=V28_ENTRY_REJECTED &&
-             !(setup.entry_status==V28_ENTRY_UNPROCESSED &&
-               setup.pending_entry_signal_time==0 &&
-               setup.last_entry_signal_time>current.last_entry_signal_time)) ||
-            (setup.last_entry_signal_time<current.last_entry_signal_time) ||
-            (incoming_phase_rank<current_phase_rank) ||
-            ((current.state==V28_STATE_CANCELLED ||
-              current.state==V28_STATE_EXPIRED) && incoming_active));
-      }
-
-      if(stale_write)
-      {
-         PrintFormat("V29 setup write rejected as stale | direction=%s | current_id=%I64u | incoming_id=%I64u | current_status=%d | incoming_status=%d",
-            (setup.direction==V28_SETUP_BUY ? "BUY" : "SELL"),
-            current.setup_id,setup.setup_id,
-            current.entry_status,setup.entry_status);
-         V28_ReleaseSetupWriteLock(base,lease_value);
-         return false;
-      }
-   }
-
-   const bool saved=V28_SaveSetupUnlocked(setup);
-   V28_ReleaseSetupWriteLock(base,lease_value);
-   return saved;
-}
-
-bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &setup)
-{
-   if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL)) return false;
-
-   const int snapshot_status=V29_LoadSetupSnapshot(symbol,direction,setup);
-   if(snapshot_status==1) return true;
-   if(snapshot_status<0) return false;
-
-   const string base=V28_SetupKey(symbol,(direction==V28_SETUP_BUY ? "B" : "L"));
-   const string keys[17]=
-   {
-      base+".id",base+".dir",base+".created",base+".timer",
-      base+".retest",base+".confirmed",base+".expires",base+".wicktime",
-      base+".bos",base+".level",base+".wick",base+".zonelow",
-      base+".zonehigh",base+".state",base+".confirm",base+".entry",base+".rev"
-   };
-   int legacy_fields=0;
-   for(int i=0;i<ArraySize(keys);i++)
-      if(GlobalVariableCheck(keys[i])) legacy_fields++;
-   if(legacy_fields==0) return false;
-   if(legacy_fields!=ArraySize(keys))
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 setup snapshot is incomplete";
-      return false;
-   }
-
-   const double revision_before=GlobalVariableGet(base+".rev");
-   if(revision_before<=0.0)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 setup snapshot has an invalid commit marker";
-      return false;
-   }
-
-   setup.symbol=symbol;
-   setup.setup_id=(ulong)GlobalVariableGet(base+".id");
-   setup.direction=(int)GlobalVariableGet(base+".dir");
-   if(setup.direction!=direction)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 setup direction does not match its storage key";
-      return false;
-   }
-   setup.created_at=(datetime)GlobalVariableGet(base+".created");
-   setup.timer_start_time=(datetime)GlobalVariableGet(base+".timer");
-   setup.first_retest_at=(datetime)GlobalVariableGet(base+".retest");
-   setup.confirmation_time=(datetime)GlobalVariableGet(base+".confirmed");
-   setup.expires_at=(datetime)GlobalVariableGet(base+".expires");
-   setup.wick_time=(datetime)GlobalVariableGet(base+".wicktime");
-   setup.bos_level=GlobalVariableGet(base+".bos");
-   setup.protected_level=GlobalVariableGet(base+".level");
-   setup.wick_extreme=GlobalVariableGet(base+".wick");
-   setup.retest_zone_low=GlobalVariableGet(base+".zonelow");
-   setup.retest_zone_high=GlobalVariableGet(base+".zonehigh");
-   setup.state=(int)GlobalVariableGet(base+".state");
-   setup.retest_confirmation_mode=(int)GlobalVariableGet(base+".confirm");
-   setup.entry_status=(int)GlobalVariableGet(base+".entry");
-   // Backward compatibility: older valid setup snapshots have no multi-entry fields.
-   // Preserve their terminal entry status; never silently reopen an old execution.
-   const bool has_last_signal=GlobalVariableCheck(base+".lastsignal");
-   const bool has_entry_count=GlobalVariableCheck(base+".entrycount");
-   const bool has_pending_signal=GlobalVariableCheck(base+".pending");
-   if(has_last_signal!=has_entry_count ||
-      (has_pending_signal && (!has_last_signal || !has_entry_count)))
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 multi-entry metadata is incomplete";
-      return false;
-   }
-   if(has_last_signal && has_entry_count)
-   {
-      setup.last_entry_signal_time=(datetime)GlobalVariableGet(base+".lastsignal");
-      setup.entry_count=(int)GlobalVariableGet(base+".entrycount");
-      setup.pending_entry_signal_time=(datetime)(has_pending_signal ? GlobalVariableGet(base+".pending") : 0.0);
-   }
-   else
-   {
-      setup.last_entry_signal_time=0;
-      setup.entry_count=(setup.entry_status==V28_ENTRY_EXECUTED ? 1 : 0);
-      setup.pending_entry_signal_time=0;
-   }
-   const double revision_after=GlobalVariableGet(base+".rev");
-   setup.revision=(long)revision_after;
-
-   // Reject a torn snapshot if another instance began/finished a write
-   // while this record was being read.
-   if(revision_after<=0.0 || revision_after!=revision_before)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 setup snapshot changed during read";
-      return false;
-   }
-
-   if(setup.setup_id==0 || (double)setup.setup_id>9007199254740991.0 ||
-      setup.revision<=0 ||
-      (setup.direction!=V28_SETUP_BUY && setup.direction!=V28_SETUP_SELL) ||
-      setup.created_at<=0 || setup.timer_start_time<=0 ||
-      setup.expires_at<=setup.timer_start_time ||
-      setup.bos_level<=0.0 ||
-      (setup.state!=V28_STATE_POST_WICK && setup.protected_level<=0.0) ||
-      setup.retest_zone_low<=0.0 ||
-      setup.retest_zone_high<setup.retest_zone_low ||
-      setup.state<V28_STATE_EMPTY || setup.state>V28_STATE_POST_WICK ||
-      setup.entry_status<V28_ENTRY_UNPROCESSED ||
-      setup.entry_status>V28_ENTRY_EXPIRED ||
-      setup.last_entry_signal_time<0 || setup.entry_count<0 ||
-      setup.pending_entry_signal_time<0)
-   {
-      g_v29_persistence_corrupt=true;
-      g_v29_persistence_reason="Legacy M30 setup snapshot failed semantic validation";
-      return false;
-   }
-
-   // This is a read path and may run without the per-setup write lock.
-   // Do not publish a migrated snapshot here: another instance could commit
-   // a newer setup after the revision check above and before this file write.
-   // The next V28_SaveSetup call performs the migration while holding the
-   // per-setup write lock, so the legacy record remains safe until then.
-   return true;
 }
 
 #endif // V28_EA_ACCOUNT_COORDINATION_MQH
@@ -1789,443 +1429,6 @@ bool V28_GetH4Bias(const string symbol,
 
 
 //+------------------------------------------------------------------+
-//| EA_M30SetupEngine.mqh                                            |
-//| v28: M30 BOS, post-wick confirmation, retest and invalidation    |
-//| Depends on EA_StructureAnalysis.mqh.                              |
-//+------------------------------------------------------------------+
-#ifndef V28_EA_M30_SETUP_ENGINE_MQH
-#define V28_EA_M30_SETUP_ENGINE_MQH
-enum V28_M30Phase
-{
-   V28_M30_IDLE=0,
-   V28_M30_POST_WICK=1,
-   V28_M30_WAIT_RETEST=2,
-   V28_M30_WAIT_RETEST_CONFIRM=3,
-   V28_M30_CONFIRMED=4,
-   V28_M30_INVALID=5,
-   V28_M30_EXPIRED=6,
-   V28_M30_WAIT_M5_OPTIONAL_RETEST=7
-};
-
-struct V28_M30Setup
-{
-   string symbol;
-   ulong setup_id;
-   int direction;
-   V28_M30Phase phase;
-   datetime bos_confirmation_time;
-   datetime timer_start_time;
-   datetime first_retest_time;
-   datetime confirmation_time;
-   datetime expiry_time;
-   datetime wick_time;
-   double bos_level;
-   double protected_swing;
-   double wick_extreme;
-   double retest_zone_low;
-   double retest_zone_high;
-   int retest_confirmation_mode;
-   bool first_contact_on_time;
-   string reason;
-};
-
-// Find the newest confirmed pivot of a given type after a time.
-bool V28_FindPivotAfter(const string symbol,
-                        const ENUM_TIMEFRAMES timeframe,
-                        const bool want_high,
-                        const datetime after_time,
-                        const int left_bars,
-                        const int right_bars,
-                        const int lookback,
-                        V28_SwingPoint &point)
-{
-   MqlRates rates[];
-   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
-      return false;
-
-   for(int shift=right_bars+1;
-       shift<=ArraySize(rates)-left_bars-1;shift++)
-   {
-      const bool pivot=(want_high ?
-         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
-         V28_IsPivotLow(rates,shift,left_bars,right_bars));
-      if(!pivot) continue;
-
-      if(rates[shift].time<=after_time)
-         continue;
-
-      point.is_high=want_high;
-      point.shift=shift;
-      point.pivot_time=rates[shift].time;
-      point.confirmation_time=
-         rates[shift-right_bars].time+PeriodSeconds(timeframe);
-      point.price=(want_high ? rates[shift].high : rates[shift].low);
-      return true;
-   }
-   return false;
-}
-
-// Find the newest confirmed pivot of one type strictly before a time.
-bool V28_FindPivotBefore(const string symbol,
-                         const ENUM_TIMEFRAMES timeframe,
-                         const bool want_high,
-                         const datetime before_time,
-                         const int left_bars,
-                         const int right_bars,
-                         const int lookback,
-                         V28_SwingPoint &point)
-{
-   MqlRates rates[];
-   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
-      return false;
-
-   for(int shift=right_bars+1;
-       shift<=ArraySize(rates)-left_bars-1;shift++)
-   {
-      const bool pivot=(want_high ?
-         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
-         V28_IsPivotLow(rates,shift,left_bars,right_bars));
-      if(!pivot) continue;
-
-      if(rates[shift].time>=before_time)
-         continue;
-
-      point.is_high=want_high;
-      point.shift=shift;
-      point.pivot_time=rates[shift].time;
-      point.confirmation_time=
-         rates[shift-right_bars].time+PeriodSeconds(timeframe);
-      point.price=(want_high ? rates[shift].high : rates[shift].low);
-      return true;
-   }
-   return false;
-}
-
-void V28_ResetM30Setup(V28_M30Setup &setup,const string symbol)
-{
-   setup.symbol=symbol;
-   setup.setup_id=0;
-   setup.direction=0;
-   setup.phase=V28_M30_IDLE;
-   setup.bos_confirmation_time=0;
-   setup.timer_start_time=0;
-   setup.first_retest_time=0;
-   setup.confirmation_time=0;
-   setup.expiry_time=0;
-   setup.wick_time=0;
-   setup.bos_level=0.0;
-   setup.protected_swing=0.0;
-   setup.wick_extreme=0.0;
-   setup.retest_zone_low=0.0;
-   setup.retest_zone_high=0.0;
-   setup.retest_confirmation_mode=1;
-   setup.first_contact_on_time=false;
-   setup.reason="No active M30 setup";
-}
-
-uint V28_M30SymbolHash(const string symbol)
-{
-   uint hash=2166136261;
-   for(int i=0;i<StringLen(symbol);i++)
-   {
-      hash^=(uint)StringGetCharacter(symbol,i);
-      hash*=16777619;
-   }
-   return hash;
-}
-
-ulong V28_MakeSetupId(const string symbol,const datetime confirmation_time)
-{
-   // Timestamp seconds plus a stable symbol hash; stays exactly
-   // representable as a double for persistence during this era.
-   return (ulong)confirmation_time*1000+
-          (ulong)(V28_M30SymbolHash(symbol)%1000);
-}
-
-// Start a new M30 setup after a direct close BOS.
-bool V28_StartDirectM30Setup(const string symbol,
-                             const int direction,
-                             const double bos_level,
-                             const double protected_swing,
-                             const datetime confirmation_time,
-                             const int retest_expiry_bars,
-                             const double retest_tolerance_price,
-                             const int retest_confirmation_mode,
-                             V28_M30Setup &setup)
-{
-   if(symbol=="" || (direction!=1 && direction!=-1) ||
-      bos_level<=0.0 || protected_swing<=0.0 ||
-      confirmation_time<=0 || retest_expiry_bars<1 ||
-      retest_tolerance_price<0.0)
-      return false;
-
-   setup.symbol=symbol;
-   setup.setup_id=V28_MakeSetupId(symbol,confirmation_time)+(direction>0 ? 1 : 2);
-   setup.direction=direction;
-   setup.phase=V28_M30_WAIT_M5_OPTIONAL_RETEST;
-   setup.bos_confirmation_time=confirmation_time;
-   setup.timer_start_time=confirmation_time;
-   setup.first_retest_time=0;
-   setup.confirmation_time=0;
-   setup.expiry_time=confirmation_time+
-      (datetime)(retest_expiry_bars*PeriodSeconds(PERIOD_M30));
-   setup.wick_time=0;
-   setup.bos_level=bos_level;
-   setup.protected_swing=protected_swing;
-   setup.wick_extreme=0.0;
-   setup.retest_zone_low=bos_level-retest_tolerance_price;
-   setup.retest_zone_high=bos_level+retest_tolerance_price;
-   setup.retest_confirmation_mode=retest_confirmation_mode;
-   setup.first_contact_on_time=false;
-   setup.reason="M30 close BOS confirmed; M5 active, retest optional";
-   return true;
-}
-
-// Record a wick-only break. It is not a BOS and cannot create an entry.
-bool V28_StartM30PostWick(const string symbol,
-                          const int direction,
-                          const double broken_level,
-                          const double wick_extreme,
-                          const datetime wick_close_time,
-                          const int post_wick_expiry_bars,
-                          V28_M30Setup &setup)
-{
-   if(symbol=="" || (direction!=1 && direction!=-1) ||
-      broken_level<=0.0 || wick_extreme<=0.0 ||
-      wick_close_time<=0 || post_wick_expiry_bars<1)
-      return false;
-
-   V28_ResetM30Setup(setup,symbol);
-   setup.direction=direction;
-   setup.phase=V28_M30_POST_WICK;
-   setup.wick_time=wick_close_time;
-   setup.timer_start_time=wick_close_time;
-   setup.expiry_time=wick_close_time+
-      (datetime)(post_wick_expiry_bars*PeriodSeconds(PERIOD_M30));
-   setup.bos_level=broken_level;
-   setup.wick_extreme=wick_extreme;
-   setup.reason="Wick-only break; waiting for confirmed corrective pivot";
-   return true;
-}
-
-// Confirm a post-wick branch only after a corrective pivot and a
-// subsequent close through the intervening confirmed swing.
-bool V28_TryConfirmPostWick(const string symbol,
-                            const int pivot_left,
-                            const int pivot_right,
-                            const int lookback,
-                            const int retest_expiry_bars,
-                            const double retest_tolerance_price,
-                            const int retest_confirmation_mode,
-                            const datetime closed_bar_time,
-                            const double closed_bar_close,
-                            V28_M30Setup &setup)
-{
-   if(setup.phase!=V28_M30_POST_WICK ||
-      closed_bar_time<=setup.wick_time)
-      return false;
-
-   if(closed_bar_time>setup.expiry_time)
-   {
-      setup.phase=V28_M30_EXPIRED;
-      setup.reason="Post-wick confirmation window expired";
-      return false;
-   }
-
-   V28_SwingPoint corrective_pivot;
-   V28_SwingPoint intervening_pivot;
-
-   if(setup.direction==1)
-   {
-      if(!V28_FindPivotAfter(symbol,PERIOD_M30,false,setup.wick_time,
-                             pivot_left,pivot_right,lookback,
-                             corrective_pivot))
-         return false;
-      if(corrective_pivot.confirmation_time>closed_bar_time)
-         return false;
-      if(!V28_FindPivotBefore(symbol,PERIOD_M30,true,
-                              corrective_pivot.pivot_time,
-                              pivot_left,pivot_right,lookback,
-                              intervening_pivot))
-         return false;
-      if(intervening_pivot.pivot_time<=setup.wick_time ||
-         closed_bar_close<=intervening_pivot.price)
-         return false;
-
-      return V28_StartDirectM30Setup(
-         symbol,1,intervening_pivot.price,corrective_pivot.price,
-         closed_bar_time,retest_expiry_bars,retest_tolerance_price,
-         retest_confirmation_mode,setup);
-   }
-   else
-   {
-      if(!V28_FindPivotAfter(symbol,PERIOD_M30,true,setup.wick_time,
-                             pivot_left,pivot_right,lookback,
-                             corrective_pivot))
-         return false;
-      if(corrective_pivot.confirmation_time>closed_bar_time)
-         return false;
-      if(!V28_FindPivotBefore(symbol,PERIOD_M30,false,
-                              corrective_pivot.pivot_time,
-                              pivot_left,pivot_right,lookback,
-                              intervening_pivot))
-         return false;
-      if(intervening_pivot.pivot_time<=setup.wick_time ||
-         closed_bar_close>=intervening_pivot.price)
-         return false;
-
-      return V28_StartDirectM30Setup(
-         symbol,-1,intervening_pivot.price,corrective_pivot.price,
-         closed_bar_time,retest_expiry_bars,retest_tolerance_price,
-         retest_confirmation_mode,setup);
-   }
-}
-
-// Process one CLOSED M30 candle against the active setup.
-bool V28_ProcessM30Retest(const string symbol,
-                          const MqlRates &closed_bar,
-                          const double atr_value,
-                          const double protected_invalidation_buffer,
-                          V28_M30Setup &setup)
-{
-   if(setup.symbol!=symbol ||
-      (setup.phase!=V28_M30_WAIT_RETEST &&
-       setup.phase!=V28_M30_WAIT_RETEST_CONFIRM &&
-       setup.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST))
-      return false;
-
-   if(atr_value<=0.0 || protected_invalidation_buffer<0.0 ||
-      setup.retest_zone_low<=0.0 ||
-      setup.retest_zone_high<setup.retest_zone_low)
-   {
-      setup.reason="Invalid ATR or retest parameters";
-      return false;
-   }
-
-   // Invalidation is a CLOSE beyond the protected opposite swing.
-   const double invalidation_distance=
-      protected_invalidation_buffer*atr_value;
-   if(setup.direction==1 &&
-      closed_bar.close<setup.protected_swing-invalidation_distance)
-   {
-      setup.phase=V28_M30_INVALID;
-      setup.reason="M30 close invalidated protected bullish swing";
-      return false;
-   }
-   if(setup.direction==-1 &&
-      closed_bar.close>setup.protected_swing+invalidation_distance)
-   {
-      setup.phase=V28_M30_INVALID;
-      setup.reason="M30 close invalidated protected bearish swing";
-      return false;
-   }
-
-   if(setup.first_retest_time==0)
-   {
-      // Once the optional retest window expires, a late touch is ignored;
-      // the confirmed M30 BOS remains eligible for a fresh M5 trigger.
-      if(setup.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST &&
-         closed_bar.time+PeriodSeconds(PERIOD_M30)>setup.expiry_time)
-      {
-         setup.reason="Optional retest window elapsed; M5 monitoring remains active";
-         return false;
-      }
-
-      // The retest zone is frozen when BOS is confirmed. The caller
-      // supplies exact-touch / 0.10 ATR / 0.20 ATR tolerance then.
-      const bool touched=(closed_bar.low<=setup.retest_zone_high &&
-                          closed_bar.high>=setup.retest_zone_low);
-      if(touched)
-      {
-         setup.first_retest_time=closed_bar.time;
-         setup.first_contact_on_time=
-            (closed_bar.time+PeriodSeconds(PERIOD_M30)<=setup.expiry_time);
-         if(!setup.first_contact_on_time)
-         {
-            setup.phase=V28_M30_EXPIRED;
-            setup.reason="First retest occurred after expiry";
-            return false;
-         }
-         if(setup.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST)
-            setup.phase=V28_M30_WAIT_RETEST_CONFIRM;
-         setup.reason="On-time first retest recorded; awaiting M30 confirmation while M5 remains active";
-      }
-      else if(closed_bar.time+PeriodSeconds(PERIOD_M30)>setup.expiry_time)
-      {
-         if(setup.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST)
-         {
-            setup.reason="Optional retest window elapsed; M5 monitoring remains active";
-            return false;
-         }
-         setup.phase=V28_M30_EXPIRED;
-         setup.reason="No retest before configured expiry";
-         return false;
-      }
-      return false;
-   }
-
-   // Once first contact occurred on time, confirmation may complete
-   // after the timer expiry, provided protected structure remains valid.
-   // Mode 1: rejection candle closes back in BOS direction.
-   if(setup.retest_confirmation_mode==1)
-   {
-      if(setup.direction==1 &&
-         closed_bar.close>setup.bos_level &&
-         closed_bar.close>closed_bar.open)
-      {
-         setup.phase=V28_M30_CONFIRMED;
-         setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
-         setup.reason="Bullish retest rejection confirmed by M30 close";
-         return true;
-      }
-      if(setup.direction==-1 &&
-         closed_bar.close<setup.bos_level &&
-         closed_bar.close<closed_bar.open)
-      {
-         setup.phase=V28_M30_CONFIRMED;
-         setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
-         setup.reason="Bearish retest rejection confirmed by M30 close";
-         return true;
-      }
-   }
-   // Mode 2: after first retest, require a newly confirmed small swing
-   // and then a later M30 close beyond that swing. No retroactive break.
-   else if(setup.retest_confirmation_mode==2)
-   {
-      V28_SwingPoint small_swing;
-      const bool want_high=(setup.direction==1);
-      if(V28_FindPivotAfter(symbol,PERIOD_M30,want_high,
-                            setup.first_retest_time,2,2,120,small_swing) &&
-         small_swing.confirmation_time<=closed_bar.time &&
-         closed_bar.time>small_swing.confirmation_time)
-      {
-         const bool broken=(setup.direction==1 ?
-            closed_bar.close>small_swing.price :
-            closed_bar.close<small_swing.price);
-         if(broken)
-         {
-            setup.phase=V28_M30_CONFIRMED;
-            setup.confirmation_time=closed_bar.time+PeriodSeconds(PERIOD_M30);
-            setup.reason=(setup.direction==1 ?
-               "Bullish retest confirmed by close beyond new M30 swing high" :
-               "Bearish retest confirmed by close beyond new M30 swing low");
-            return true;
-         }
-      }
-   }
-   else
-   {
-      setup.reason="Unsupported M30 retest confirmation mode";
-      return false;
-   }
-
-   return false;
-}
-
-#endif // V28_EA_M30_SETUP_ENGINE_MQH
-
-
-//+------------------------------------------------------------------+
 //| EA_M5TriggerEngine.mqh                                           |
 //| v28: strict 3/3 M5 trigger state and structural stop calculation |
 //| Depends on EA_StructureAnalysis.mqh.                              |
@@ -2266,7 +1469,7 @@ struct V28_M5Trigger
 };
 
 // Independent durable M5 lifecycle. This record is deliberately separate
-// from V28_PersistedSetup: M5 identifiers and execution progress must not
+// M5 identifiers and execution progress must not depend on legacy M30 state.
 // depend on an M30 setup identifier or M30 persistence namespace.
 struct V29_M5PersistentState
 {
@@ -5822,11 +5025,6 @@ bool V28_RefreshLossPause(const ulong magic_number,
 #endif // V28_EA_LOSS_STREAK_CONTROL_MQH
 
 
-enum V29_M30BOSBufferMode
-{
-   V29_BOS_BUFFER_010_ATR=0, // 0.10 ATR — option conservatrice par défaut
-   V29_BOS_BUFFER_020_ATR=1  // 0.20 ATR — variante documentée
-};
 
 enum V29_M30RetestToleranceMode
 {
@@ -5861,17 +5059,6 @@ input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
 input int    InpM5PivotSize=2; // Cahier maître 15 Dec: 2/2 priority variant; compare 3/3 and 5/5 without declaring a winner
 input int    InpStructureLookback=240;
-input V29_M30BOSBufferMode InpM30BOSBufferMode=V29_BOS_BUFFER_010_ATR;
-input double InpM30BOSBufferATR_010=0.10; // valeur réglable pour le mode 0.10
-input double InpM30BOSBufferATR_020=0.20; // valeur réglable pour le mode 0.20
-input int    InpM30RetestExpiryBars=8;
-input V29_M30RetestToleranceMode InpM30RetestToleranceMode=V29_RETEST_TOLERANCE_010_ATR;
-input double InpM30RetestToleranceATR_EXACT=0.0; // contact exact du niveau
-input double InpM30RetestToleranceATR_010=0.10; // zone intermédiaire : ±0.10 ATR
-input double InpM30RetestToleranceATR_020=0.20; // zone large : ±0.20 ATR
-input int    InpM30RetestConfirmationMode=1;
-input double InpM30InvalidationBufferATR=0.00;
-input int    InpM30PostWickExpiryBars=8;
 input V29_M5TriggerExpiryMode InpM5TriggerExpiryMode=V29_M5_EXPIRY_024_BARS;
 input int    InpM5TriggerExpiryBars_012=12;
 input int    InpM5TriggerExpiryBars_024=24;
@@ -5913,9 +5100,7 @@ double V29_RiskMoneyTolerance(const double amount)
 }
 
 V28_AccountIdentity g_account;
-V28_M30Setup g_m30;
 V28_M5Trigger g_m5;
-V28_M30Setup g_m30_by_direction[2];
 V28_M5Trigger g_m5_by_direction[2];
 int g_entry_status_by_direction[2]={V28_ENTRY_UNPROCESSED,V28_ENTRY_UNPROCESSED};
 datetime g_restored_activation_by_direction[2]={0,0};
@@ -5929,7 +5114,7 @@ int g_active_setup_direction=0;
 V28_MarketBias g_h4_bias=V28_BIAS_NEUTRAL;
 
 datetime g_last_h1_closed_bar=0;
-datetime g_last_m30_closed_bar[2]={0,0};
+datetime g_last_m30_closed_bar=0;
 datetime g_last_m5_closed_bar[2]={0,0};
 bool g_block_new_entries=false;
 bool g_magic_approved=false;
@@ -5949,7 +5134,6 @@ int V28_DirectionIndex(const int direction)
 void V28_ActivateDirection(const int direction)
 {
    const int index=V28_DirectionIndex(direction);
-   g_m30=g_m30_by_direction[index];
    g_m5=g_m5_by_direction[index];
    g_setup_entry_status=g_entry_status_by_direction[index];
    g_restored_activation_time=g_restored_activation_by_direction[index];
@@ -5965,7 +5149,6 @@ void V28_StoreActiveDirection()
       g_active_setup_direction!=V28_SETUP_SELL)
       return;
    const int index=V28_DirectionIndex(g_active_setup_direction);
-   g_m30_by_direction[index]=g_m30;
    g_m5_by_direction[index]=g_m5;
    g_entry_status_by_direction[index]=g_setup_entry_status;
    g_restored_activation_by_direction[index]=g_restored_activation_time;
@@ -5977,8 +5160,8 @@ void V28_StoreActiveDirection()
 void V28_BlockNewEntries(const string reason)
 {
    g_block_new_entries=true;
-   V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-      PERIOD_CURRENT,"GLOBAL_GATE","BLOCKED",reason,
+   V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,g_active_setup_direction,
+       PERIOD_CURRENT,"GLOBAL_GATE","BLOCKED",reason,
       "new entries disabled; open-position management remains active");
    if(!V28_SetGlobalEntryBlock(reason))
       Print("V29 CRITICAL: could not persist global entry block: "+reason);
@@ -6101,52 +5284,6 @@ bool V28_BuildOwnedInventory(double &risk_money,int &count,string &reason)
    return true;
 }
 
-//+------------------------------------------------------------------+
-//| M30 setup persistence                                            |
-//+------------------------------------------------------------------+
-bool V28_SaveCurrentM30Setup()
-{
-   if(g_m30.setup_id==0) return false;
-
-   V28_PersistedSetup p;
-   p.symbol=g_m30.symbol;
-   p.setup_id=g_m30.setup_id;
-   p.direction=g_m30.direction;
-   p.created_at=(g_m30.bos_confirmation_time>0 ?
-      g_m30.bos_confirmation_time : g_m30.wick_time);
-   p.timer_start_time=g_m30.timer_start_time;
-   p.first_retest_at=g_m30.first_retest_time;
-   p.confirmation_time=g_m30.confirmation_time;
-   p.expires_at=g_m30.expiry_time;
-   p.wick_time=g_m30.wick_time;
-   p.bos_level=g_m30.bos_level;
-   p.protected_level=(g_m30.protected_swing>0.0 ?
-      g_m30.protected_swing : g_m30.bos_level);
-   p.wick_extreme=g_m30.wick_extreme;
-   p.retest_zone_low=g_m30.retest_zone_low;
-   p.retest_zone_high=g_m30.retest_zone_high;
-   p.retest_confirmation_mode=g_m30.retest_confirmation_mode;
-   p.entry_status=g_setup_entry_status;
-   p.last_entry_signal_time=g_last_entry_signal_time;
-   p.entry_count=g_entry_count;
-   p.pending_entry_signal_time=g_pending_entry_signal_time;
-
-   if(g_m30.phase==V28_M30_POST_WICK) p.state=V28_STATE_POST_WICK;
-   else if(g_m30.phase==V28_M30_WAIT_RETEST) p.state=V28_STATE_WAITING_RETEST;
-   else if(g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM) p.state=V28_STATE_WAITING_RETEST;
-   else if(g_m30.phase==V28_M30_CONFIRMED ||
-           g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST)
-      p.state=V28_STATE_WAITING_M5;
-   else if(g_m30.phase==V28_M30_INVALID) p.state=V28_STATE_CANCELLED;
-   else if(g_m30.phase==V28_M30_EXPIRED) p.state=V28_STATE_EXPIRED;
-   else return false;
-
-   const bool saved=V28_SaveSetup(p);
-   if(!saved)
-      Print("V29 M30 context persistence warning; independent M5 execution is not blocked.");
-   return saved;
-}
-
 void V28_LogTemporaryEntryBlock(const string reason)
 {
    const int index=V28_DirectionIndex(g_active_setup_direction);
@@ -6185,71 +5322,6 @@ bool V28_KeepSignalPendingForRetry(const string reason)
    return true;
 }
 
-bool V28_RestoreM30Setup(const int direction)
-{
-   const int side=V28_DirectionIndex(direction);
-   V28_ActivateDirection(direction);
-   V28_PersistedSetup p;
-   const bool persistence_was_corrupt=g_v29_persistence_corrupt;
-   const string previous_persistence_reason=g_v29_persistence_reason;
-   if(!V28_LoadSetup(InpSymbol,direction,p))
-   {
-      // M30 is optional context in V29. Its damaged snapshot must not poison
-      // the authoritative, separately restored M5 execution state.
-      if(!persistence_was_corrupt && g_v29_persistence_corrupt)
-      {
-         Print("V29 M30 context snapshot is corrupt; ignoring M30 context and preserving independent M5 execution.");
-         g_v29_persistence_corrupt=false;
-         g_v29_persistence_reason=previous_persistence_reason;
-      }
-      V28_ResetM30Setup(g_m30,InpSymbol);
-      // M30 restoration must not reset or overwrite any M5 execution state.
-      g_m30_by_direction[side]=g_m30;
-      return false;
-   }
-
-   V28_ResetM30Setup(g_m30,InpSymbol);
-   g_m30.setup_id=p.setup_id;
-   g_m30.direction=p.direction;
-   // Restore the setup independently of H4. H4 is context only in V29.
-   g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
-   g_m30.bos_confirmation_time=(p.state==V28_STATE_POST_WICK ? 0 : p.created_at);
-   g_m30.timer_start_time=p.timer_start_time;
-   g_m30.first_retest_time=p.first_retest_at;
-   // A persisted WAITING_RETEST/WAITING_M5 state with a first-contact
-   // timestamp can only have been written after an on-time first touch.
-   g_m30.first_contact_on_time=(p.first_retest_at>0 &&
-      (p.state==V28_STATE_WAITING_RETEST ||
-       p.state==V28_STATE_WAITING_M5));
-   g_m30.confirmation_time=p.confirmation_time;
-   g_m30.expiry_time=p.expires_at;
-   g_m30.wick_time=p.wick_time;
-   g_m30.bos_level=p.bos_level;
-   g_m30.protected_swing=p.protected_level;
-   g_m30.wick_extreme=p.wick_extreme;
-   g_m30.retest_zone_low=p.retest_zone_low;
-   g_m30.retest_zone_high=p.retest_zone_high;
-   g_m30.retest_confirmation_mode=p.retest_confirmation_mode;
-
-   // Legacy execution fields in the M30 snapshot are intentionally ignored.
-   // Entry status, counters, consumed signals and recovery belong to M5 only.
-   if(p.state==V28_STATE_POST_WICK) g_m30.phase=V28_M30_POST_WICK;
-   else if(p.state==V28_STATE_WAITING_RETEST)
-      g_m30.phase=(p.first_retest_at>0 ?
-         V28_M30_WAIT_RETEST_CONFIRM : V28_M30_WAIT_RETEST);
-   else if(p.state==V28_STATE_WAITING_M5)
-      g_m30.phase=V28_M30_CONFIRMED;
-   else if(p.state==V28_STATE_CANCELLED) g_m30.phase=V28_M30_INVALID;
-   else if(p.state==V28_STATE_EXPIRED) g_m30.phase=V28_M30_EXPIRED;
-
-   PrintFormat("V29 restored %s M30 context | id=%I64u | phase=%d | M5 execution state preserved",
-               (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
-               g_m30.setup_id,(int)g_m30.phase);
-   // Store only the informational M30 context; never copy globals back over
-   // the separately maintained M5 state arrays.
-   g_m30_by_direction[side]=g_m30;
-   return true;
-}
 // Advance to a new M5 setup after a signal has been definitively consumed.
 // A fresh ID is required because the persistence layer forbids cursor regression
 // within the same setup ID.
@@ -6966,269 +6038,50 @@ bool V28_ProcessH1Bar(const MqlRates &h1bar)
 }
 
 //+------------------------------------------------------------------+
-//| M30 BOS, post-wick and retest processing                          |
+//| M30 informational structure context (never an entry condition)   |
 //+------------------------------------------------------------------+
-bool V28_StartM30FromClosedBar(const MqlRates &bar,
-                               const double atr_m30,
-                               const int direction,
-                               const bool allow_wick_only)
+bool V29_ProcessM30Bar(const MqlRates &bar)
 {
-   if(direction!=g_active_setup_direction)
-      return false;
-   // Do not overwrite a setup that is still awaiting execution or whose
-   // order outcome is unresolved. Completed/rejected setups may be replaced
-   // by a later BOS in the same direction.
-   if((g_setup_entry_status==V28_ENTRY_UNPROCESSED ||
-       g_setup_entry_status==V28_ENTRY_IN_PROGRESS) &&
-      g_m30.phase!=V28_M30_IDLE &&
-      g_m30.phase!=V28_M30_INVALID &&
-      g_m30.phase!=V28_M30_EXPIRED)
-      return false;
-   const bool bullish=(direction>0);
-   V28_SwingPoint latest,previous;
-   if(!V28_GetLastTwoPivots(InpSymbol,PERIOD_M30,bullish,
-                            InpM30PivotSize,InpM30PivotSize,
-                            InpStructureLookback,latest,previous))
-      return false;
-   if(latest.confirmation_time>bar.time+PeriodSeconds(PERIOD_M30))
-      return false;
-
-   const double selected_bos_buffer_atr=(InpM30BOSBufferMode==V29_BOS_BUFFER_010_ATR ?
-      InpM30BOSBufferATR_010 : InpM30BOSBufferATR_020);
-   const double buffer=selected_bos_buffer_atr*atr_m30;
-   const int analysis_shift=V29_GetAnalysisShift(InpSymbol,PERIOD_M30);
-   if(analysis_shift<0) return false;
-   const double previous_close=iClose(InpSymbol,PERIOD_M30,analysis_shift+1);
-   if(previous_close<=0.0) return false;
-
-   const bool direct=(bullish ?
-      (previous_close<=latest.price+buffer && bar.close>latest.price+buffer) :
-      (previous_close>=latest.price-buffer && bar.close<latest.price-buffer));
-   if(direct)
+   if(bar.time<=0) return false;
+   MqlRates m30_history[];
+   if(!V28_LoadRates(InpSymbol,PERIOD_M30,InpStructureLookback,m30_history))
    {
-      V28_SwingPoint protected_point;
-      if(!V28_FindPivotBefore(InpSymbol,PERIOD_M30,!bullish,bar.time,
-                              InpM30PivotSize,InpM30PivotSize,
-                              InpStructureLookback,protected_point))
-         return false;
-      if(protected_point.confirmation_time>bar.time+PeriodSeconds(PERIOD_M30))
-         return false;
-
-      const bool started=V28_StartDirectM30Setup(
-         InpSymbol,direction,latest.price,protected_point.price,
-         bar.time+PeriodSeconds(PERIOD_M30),InpM30RetestExpiryBars,
-         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_EXACT ?
-             InpM30RetestToleranceATR_EXACT :
-             (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_020_ATR ?
-              InpM30RetestToleranceATR_020 : InpM30RetestToleranceATR_010))*atr_m30,
-         InpM30RetestConfirmationMode,g_m30);
-      if(started)
-      {
-         // M30 context must never reset or invalidate the independent M5 engine.
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
-            "close-confirmed M30 BOS; M5 execution remains independent; H4/H1 are context only");
-         PrintFormat("V29 new M30 BOS setup | id=%I64u | direction=%d",
-                     g_m30.setup_id,g_m30.direction);
-      }
-      return started;
-   }
-
-   // Confirmed close-BOS checks in both directions run before wick-only events.
-   if(!allow_wick_only)
-      return false;
-
-   const bool wick_only=(bullish ?
-      (previous_close<=latest.price && bar.high>latest.price && bar.close<=latest.price) :
-      (previous_close>=latest.price && bar.low<latest.price && bar.close>=latest.price));
-   if(wick_only &&
-      (g_m30.phase==V28_M30_IDLE || g_m30.phase==V28_M30_INVALID ||
-       g_m30.phase==V28_M30_EXPIRED))
-   {
-      const double extreme=(bullish ? bar.high : bar.low);
-      if(V28_StartM30PostWick(InpSymbol,direction,latest.price,extreme,
-                              bar.time+PeriodSeconds(PERIOD_M30),
-                              InpM30PostWickExpiryBars,g_m30))
-      {
-         g_m30.setup_id=V28_MakeSetupId(InpSymbol,g_m30.wick_time)+(direction>0 ? 1 : 2);
-         g_m30.retest_zone_low=g_m30.bos_level;
-         g_m30.retest_zone_high=g_m30.bos_level;
-         // M30 context must never reset or invalidate the independent M5 engine.
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
-            "M30 wick-only context recorded; M5 execution remains independent");
-         PrintFormat("V29 M30 wick-only branch | id=%I64u",g_m30.setup_id);
-         return true;
-      }
-   }
-   return false;
-}
-bool V28_ProcessM30Bar(const MqlRates &bar,const double atr_m30)
-{
-   if(bar.time<=0 || atr_m30<=0.0)
-   {
-      V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-         PERIOD_M30,"M30_DATA","WAIT",
-         "Closed M30 candle or aligned ATR is unavailable",
-         StringFormat("bar_time=%s | ATR=%.8f",
-            TimeToString(bar.time,TIME_DATE|TIME_MINUTES),atr_m30));
+      V29_LogTradingEvent(InpSymbol,0,0,PERIOD_M30,"M30_CONTEXT","WAIT",
+         "M30 history is unavailable or not synchronized",
+         StringFormat("bar=%s | cursor unchanged | M5 remains independent",
+            TimeToString(bar.time,TIME_DATE|TIME_MINUTES)));
       return false;
    }
-
-   // Keep monitoring the protected M30 swing as informational context.
-   // A later M30 close may invalidate this context, never the M5 trigger.
-   if((g_m30.phase==V28_M30_CONFIRMED ||
-       g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST) &&
-      g_setup_entry_status==V28_ENTRY_UNPROCESSED)
+   V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
+   const bool have_highs=V28_GetLastTwoPivots(InpSymbol,PERIOD_M30,true,
+      InpM30PivotSize,InpM30PivotSize,InpStructureLookback,latest_high,previous_high);
+   const bool have_lows=V28_GetLastTwoPivots(InpSymbol,PERIOD_M30,false,
+      InpM30PivotSize,InpM30PivotSize,InpStructureLookback,latest_low,previous_low);
+   if(!have_highs || !have_lows)
    {
-      const double invalidation_distance=
-         InpM30InvalidationBufferATR*atr_m30;
-      const bool invalidated=(g_m30.direction==1 ?
-         bar.close<g_m30.protected_swing-invalidation_distance :
-         bar.close>g_m30.protected_swing+invalidation_distance);
-      if(invalidated)
-      {
-         g_m30.phase=V28_M30_INVALID;
-         g_m30.reason="Protected M30 swing invalidated; M30 context marked invalid";
-         // M30 invalidation is informational; independent M5 state is untouched.
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_SETUP","REJECTED",g_m30.reason,
-            "M30 context invalidated; no M5 execution state changed");
-         Print("V29: M30 context marked invalid; M5 execution remains independent.");
-         return true;
-      }
-   }
-
-   // Prioritize confirmed candle-close BOS in both directions.
-   if(V28_StartM30FromClosedBar(bar,atr_m30,1,false))
-      return true;
-   if(V28_StartM30FromClosedBar(bar,atr_m30,-1,false))
-      return true;
-   // Consider wick-only events only after both close-BOS checks.
-   if(V28_StartM30FromClosedBar(bar,atr_m30,1,true))
-      return true;
-   if(V28_StartM30FromClosedBar(bar,atr_m30,-1,true))
-      return true;
-
-   if(g_m30.phase==V28_M30_POST_WICK)
-   {
-      if(V28_TryConfirmPostWick(
-         InpSymbol,InpM30PivotSize,InpM30PivotSize,
-         InpStructureLookback,InpM30RetestExpiryBars,
-         (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_EXACT ?
-             InpM30RetestToleranceATR_EXACT :
-             (InpM30RetestToleranceMode==V29_RETEST_TOLERANCE_020_ATR ?
-              InpM30RetestToleranceATR_020 : InpM30RetestToleranceATR_010))*atr_m30,
-         InpM30RetestConfirmationMode,
-         bar.time+PeriodSeconds(PERIOD_M30),bar.close,g_m30))
-      {
-         // M30 confirmation does not activate or reset the M5 engine.
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_SETUP","INFORMATION",g_m30.reason,
-            "post-wick M30 context confirmed; M5 execution remains independent");
-         PrintFormat("V29 post-wick M30 BOS confirmed | id=%I64u",
-                     g_m30.setup_id);
-      }
-      else
-      {
-         if(g_m30.phase==V28_M30_EXPIRED)
-         {
-            V28_SaveCurrentM30Setup();
-            V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-               PERIOD_M30,"M30_SETUP","EXPIRED",g_m30.reason,
-               "post-wick confirmation window elapsed");
-         }
-         else if(g_m30.reason!="")
-            V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-               PERIOD_M30,"M30_SETUP","WAIT",g_m30.reason,
-               StringFormat("closed_bar=%s",TimeToString(bar.time,TIME_DATE|TIME_MINUTES)));
-      }
+      V29_LogTradingEvent(InpSymbol,0,0,PERIOD_M30,"M30_CONTEXT","INFORMATION",
+         "No complete pair of confirmed M30 highs/lows; context is neutral",
+         StringFormat("bar=%s | insufficient confirmed pivots | M5 independent",
+            TimeToString(bar.time,TIME_DATE|TIME_MINUTES)));
       return true;
    }
-
-   if(g_m30.phase==V28_M30_WAIT_RETEST ||
-      g_m30.phase==V28_M30_WAIT_RETEST_CONFIRM ||
-      g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST)
-   {
-      if(V28_ProcessM30Retest(InpSymbol,bar,atr_m30,
-                              InpM30InvalidationBufferATR,g_m30))
-      {
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_RETEST","INFORMATION",g_m30.reason,
-            "M30 setup confirmed; M5 remains the execution trigger");
-         PrintFormat("V29 M30 retest confirmed | setup=%I64u",
-                     g_m30.setup_id);
-      }
-      else
-      {
-         V28_SaveCurrentM30Setup();
-      }
-      const string m30_status=(g_m30.phase==V28_M30_INVALID ? "REJECTED" :
-         (g_m30.phase==V28_M30_EXPIRED ? "EXPIRED" : "WAIT"));
-      if(g_m30.reason!="")
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_SETUP",m30_status,g_m30.reason,
-            StringFormat("closed_bar=%s | ATR=%.8f",
-               TimeToString(bar.time,TIME_DATE|TIME_MINUTES),atr_m30));
-   }
+   const bool higher_high=latest_high.price>previous_high.price;
+   const bool higher_low=latest_low.price>previous_low.price;
+   const bool lower_high=latest_high.price<previous_high.price;
+   const bool lower_low=latest_low.price<previous_low.price;
+   V28_MarketBias m30_bias=V28_BIAS_NEUTRAL;
+   if(higher_high && higher_low) m30_bias=V28_BIAS_BULLISH;
+   else if(lower_high && lower_low) m30_bias=V28_BIAS_BEARISH;
+   const string label=(m30_bias==V28_BIAS_BULLISH ? "bullish" :
+      (m30_bias==V28_BIAS_BEARISH ? "bearish" : "neutral"));
+   const string detail=StringFormat(
+      "bar=%s | latest_high=%.8f | previous_high=%.8f | latest_low=%.8f | previous_low=%.8f | context_only; M5 entry unaffected",
+      TimeToString(bar.time,TIME_DATE|TIME_MINUTES),
+      latest_high.price,previous_high.price,latest_low.price,previous_low.price);
+   PrintFormat("V29 M30 context | bias=%s | informational only; M5 independent",label);
+   V29_LogTradingEvent(InpSymbol,0,(int)m30_bias,PERIOD_M30,"M30_CONTEXT","INFORMATION",
+      "Confirmed M30 structure classified as "+label,detail);
    return true;
-}
-
-//+------------------------------------------------------------------+
-//| Tick-level first retest contact                                  |
-//+------------------------------------------------------------------+
-void V28_CheckIntrabarRetest()
-{
-   if((g_m30.phase!=V28_M30_WAIT_RETEST &&
-       g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST) ||
-      g_m30.first_retest_time>0)
-      return;
-
-   MqlTick tick;
-   if(!SymbolInfoTick(InpSymbol,tick) || tick.time<=0)
-      return;
-
-   if(g_m30.phase==V28_M30_WAIT_M5_OPTIONAL_RETEST &&
-      tick.time>g_m30.expiry_time)
-      return;
-
-   const double price=(g_m30.direction==1 ? tick.bid : tick.ask);
-   if(price<g_m30.retest_zone_low || price>g_m30.retest_zone_high)
-   {
-      if(tick.time>g_m30.expiry_time)
-      {
-         g_m30.phase=V28_M30_EXPIRED;
-         g_m30.reason="No tick-level retest before expiry";
-         V28_SaveCurrentM30Setup();
-         V29_LogTradingEvent(InpSymbol,g_m30.setup_id,g_m30.direction,
-            PERIOD_M30,"M30_RETEST","EXPIRED",g_m30.reason,
-            "no intrabar first contact before setup expiry");
-      }
-      return;
-   }
-
-   if(tick.time<=g_m30.expiry_time)
-   {
-      g_m30.first_retest_time=tick.time;
-      g_m30.first_contact_on_time=true;
-      if(g_m30.phase!=V28_M30_WAIT_M5_OPTIONAL_RETEST)
-         g_m30.phase=V28_M30_WAIT_RETEST_CONFIRM;
-      g_m30.reason="First retest contact captured from live tick; M5 remains active";
-      V28_SaveCurrentM30Setup();
-      PrintFormat("V29 first retest contact | setup=%I64u | time=%s",
-                  g_m30.setup_id,TimeToString(tick.time,TIME_DATE|TIME_SECONDS));
-   }
-   else
-   {
-      g_m30.phase=V28_M30_EXPIRED;
-      g_m30.reason="First tick-level retest occurred after expiry";
-      V28_SaveCurrentM30Setup();
-   }
 }
 
 //+------------------------------------------------------------------+
@@ -7940,20 +6793,6 @@ int OnInit()
       InpH4PivotLeft<1 || InpH4PivotRight<1 ||
       InpH1PivotSize<1 || InpM30PivotSize<1 || InpM5PivotSize<1 ||
       InpStructureLookback<60 ||
-      (InpM30BOSBufferMode!=V29_BOS_BUFFER_010_ATR &&
-       InpM30BOSBufferMode!=V29_BOS_BUFFER_020_ATR) ||
-      InpM30BOSBufferATR_010<0.0 || InpM30BOSBufferATR_020<0.0 ||
-      InpM30RetestExpiryBars<1 ||
-      (InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_010_ATR &&
-       InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_EXACT &&
-       InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_020_ATR) ||
-      InpM30RetestToleranceATR_EXACT<0.0 ||
-      InpM30RetestToleranceATR_010<0.0 ||
-      InpM30RetestToleranceATR_020<0.0 ||
-      (InpM30RetestConfirmationMode!=1 &&
-       InpM30RetestConfirmationMode!=2) ||
-      InpM30PostWickExpiryBars<1 ||
-      InpM30InvalidationBufferATR<0.0 ||
       InpM5BreakBufferATR<0.0 ||
       InpM5MinSweepATR<0.0 ||
       InpM5MinWickRangeRatio<0.0 || InpM5MinWickRangeRatio>1.0 ||
@@ -8017,11 +6856,9 @@ int OnInit()
       g_block_new_entries=true;
       Print("V29 SAFETY: persistent global entry block is active; existing positions will still be managed.");
    }
-   V28_ResetM30Setup(g_m30,InpSymbol);
    V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
    for(int side=0;side<2;side++)
    {
-      V28_ResetM30Setup(g_m30_by_direction[side],InpSymbol);
       V28_ResetM5Trigger(g_m5_by_direction[side],InpSymbol,0,0,0);
       g_entry_status_by_direction[side]=V28_ENTRY_UNPROCESSED;
       g_restored_activation_by_direction[side]=0;
@@ -8029,8 +6866,6 @@ int OnInit()
       g_entry_count_by_direction[side]=0;
       g_pending_entry_signal_time_by_direction[side]=0;
    }
-   V28_RestoreM30Setup(V28_SETUP_BUY);
-   V28_RestoreM30Setup(V28_SETUP_SELL);
    for(int side=0;side<2;side++)
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
@@ -8086,10 +6921,10 @@ int OnInit()
    V28_ActivateDirection(V28_SETUP_BUY);
 
    g_last_h1_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_H1,0);
+   g_last_m30_closed_bar=V29_LoadBarCursor(InpSymbol,PERIOD_M30,0);
    for(int side=0;side<2;side++)
    {
       const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
-      g_last_m30_closed_bar[side]=V29_LoadBarCursor(InpSymbol,PERIOD_M30,direction);
       g_last_m5_closed_bar[side]=V29_LoadBarCursor(InpSymbol,PERIOD_M5,direction);
    }
 
@@ -8248,53 +7083,33 @@ void OnTick()
       V28_StoreActiveDirection();
    }
 
-   // M30 remains a separate informational stream. It cannot gate M5.
-   for(int side=0;side<2;side++)
+   // M30 is one shared informational stream. It never activates, delays,
+   // resets or vetoes either independent M5 direction.
+   const datetime latest_m30=iTime(InpSymbol,PERIOD_M30,1);
+   if(g_last_m30_closed_bar<=0 && latest_m30>0)
    {
-      const int direction=(side==0 ? V28_SETUP_BUY : V28_SETUP_SELL);
-      V28_ActivateDirection(direction);
-      const datetime latest_m30=iTime(InpSymbol,PERIOD_M30,1);
-      if(g_last_m30_closed_bar[side]<=0 && latest_m30>0)
-      {
-         if(V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,latest_m30))
-            g_last_m30_closed_bar[side]=latest_m30;
-         else
-         {
-            Print("V29 M30 context cursor unavailable; independent M5 engine continues.");
-            continue;
-         }
-      }
-
-      int m30_processed=0;
-      while(latest_m30>g_last_m30_closed_bar[side] && m30_processed<8)
-      {
-         MqlRates m30bar;
-         if(!V29_GetNextClosedBarAfter(InpSymbol,PERIOD_M30,
-               g_last_m30_closed_bar[side],latest_m30,m30bar))
-            break;
-         g_v29_analysis_cutoff=m30bar.time+PeriodSeconds(PERIOD_M30);
-         MqlRates m30_history[];
-         double atr_m30=0.0;
-         if(!V28_LoadRates(InpSymbol,PERIOD_M30,InpStructureLookback,m30_history) ||
-            !V28_GetClosedATR(InpSymbol,PERIOD_M30,14,atr_m30) ||
-            !V28_ProcessM30Bar(m30bar,atr_m30))
-         {
-            g_v29_analysis_cutoff=0;
-            break;
-         }
-         g_v29_analysis_cutoff=0;
-         if(!V29_SaveBarCursor(InpSymbol,PERIOD_M30,direction,m30bar.time))
-         {
-            Print("V29 M30 context cursor could not be saved; M5 remains independent.");
-            break;
-         }
-         g_last_m30_closed_bar[side]=m30bar.time;
-         m30_processed++;
-      }
-
+      if(V29_SaveBarCursor(InpSymbol,PERIOD_M30,0,latest_m30))
+         g_last_m30_closed_bar=latest_m30;
+      else
+         Print("V29 M30 context cursor unavailable; independent M5 engine continues.");
+   }
+   int m30_processed=0;
+   while(g_last_m30_closed_bar>0 && latest_m30>g_last_m30_closed_bar && m30_processed<8)
+   {
+      MqlRates m30bar;
+      if(!V29_GetNextClosedBarAfter(InpSymbol,PERIOD_M30,g_last_m30_closed_bar,latest_m30,m30bar))
+         break;
+      g_v29_analysis_cutoff=m30bar.time+PeriodSeconds(PERIOD_M30);
+      const bool context_processed=V29_ProcessM30Bar(m30bar);
       g_v29_analysis_cutoff=0;
-      V28_CheckIntrabarRetest();
-      V28_StoreActiveDirection();
+      if(!context_processed) break;
+      if(!V29_SaveBarCursor(InpSymbol,PERIOD_M30,0,m30bar.time))
+      {
+         Print("V29 M30 context cursor could not be saved; M5 remains independent.");
+         break;
+      }
+      g_last_m30_closed_bar=m30bar.time;
+      m30_processed++;
    }
 
    g_v29_analysis_cutoff=0;
