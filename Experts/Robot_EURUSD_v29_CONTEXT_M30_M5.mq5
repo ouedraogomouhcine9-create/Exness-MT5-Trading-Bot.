@@ -1789,247 +1789,6 @@ bool V28_GetH4Bias(const string symbol,
 
 
 //+------------------------------------------------------------------+
-//| EA_H1CorrectionEngine.mqh                                        |
-//| v28: H1 correction detection and end-confirmation variants A/B   |
-//| Depends on EA_StructureAnalysis.mqh.                              |
-//+------------------------------------------------------------------+
-#ifndef V28_EA_H1_CORRECTION_ENGINE_MQH
-#define V28_EA_H1_CORRECTION_ENGINE_MQH
-enum V28_H1Phase
-{
-   V28_H1_WAIT_CORRECTION=0,
-   V28_H1_WAIT_SMALL_PIVOT=1,
-   V28_H1_CORRECTION_CONFIRMED=2,
-   V28_H1_WAIT_B_METHOD_PIVOT=3,
-   V28_H1_CORRECTION_ENDED=4,
-   V28_H1_PAUSED=5
-};
-
-struct V28_H1Correction
-{
-   string symbol;
-   V28_MarketBias reference_bias;
-   V28_H1Phase phase;
-   datetime wick_time;
-   double wick_extreme;
-   datetime correction_start_time;
-   datetime choch_time;
-   double choch_extreme;
-   datetime correction_end_time;
-   string reason;
-};
-
-void V28_ResetH1Correction(V28_H1Correction &state,
-                           const string symbol,
-                           const V28_MarketBias reference_bias)
-{
-   state.symbol=symbol;
-   state.reference_bias=reference_bias;
-   state.phase=V28_H1_WAIT_CORRECTION;
-   state.wick_time=0;
-   state.wick_extreme=0.0;
-   state.correction_start_time=0;
-   state.choch_time=0;
-   state.choch_extreme=0.0;
-   state.correction_end_time=0;
-   state.reason="Waiting for H1 correction relative to its own structure";
-}
-
-// Process one CLOSED H1 candle. correction_end_method:
-// 1 = close beyond latest opposing swing; 2 = CHoCH + confirmed HL/LH
-bool V28_ProcessH1Correction(const string symbol,
-                             const V28_MarketBias reference_bias,
-                             const MqlRates &closed_bar,
-                             const int pivot_size,
-                             const int lookback,
-                             const int correction_end_method,
-                             const double end_buffer_atr,
-                             const double atr_h1,
-                             V28_H1Correction &state)
-{
-   if(symbol=="" || closed_bar.time<=0 || pivot_size<1 ||
-      lookback<30 || (correction_end_method!=1 &&
-      correction_end_method!=2) || end_buffer_atr<0.0 || atr_h1<=0.0)
-      return false;
-
-   if(reference_bias==V28_BIAS_NEUTRAL)
-   {
-      state.phase=V28_H1_PAUSED;
-      state.reason="H1 structure is mixed or neutral; context only";
-      return false;
-   }
-
-   if(state.symbol!=symbol || state.reference_bias!=reference_bias)
-      V28_ResetH1Correction(state,symbol,reference_bias);
-
-   if(state.phase==V28_H1_PAUSED)
-      state.phase=V28_H1_WAIT_CORRECTION;
-
-   if(state.phase==V28_H1_CORRECTION_ENDED)
-      return true;
-
-   V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
-   const bool have_highs=V28_GetLastTwoPivots(
-      symbol,PERIOD_H1,true,pivot_size,pivot_size,lookback,
-      latest_high,previous_high);
-   const bool have_lows=V28_GetLastTwoPivots(
-      symbol,PERIOD_H1,false,pivot_size,pivot_size,lookback,
-      latest_low,previous_low);
-   if(!have_highs || !have_lows)
-   {
-      state.reason="Insufficient confirmed H1 pivots";
-      return false;
-   }
-
-   const bool bullish=(reference_bias==V28_BIAS_BULLISH);
-   const double end_buffer=end_buffer_atr*atr_h1;
-
-   if(state.phase==V28_H1_WAIT_CORRECTION)
-   {
-      const double opposing_level=(bullish ? latest_low.price : latest_high.price);
-      const bool wick_beyond=(bullish ?
-         closed_bar.low<opposing_level : closed_bar.high>opposing_level);
-      const bool close_beyond=(bullish ?
-         closed_bar.close<opposing_level : closed_bar.close>opposing_level);
-
-      if(wick_beyond && close_beyond)
-      {
-         state.phase=V28_H1_CORRECTION_CONFIRMED;
-         state.correction_start_time=closed_bar.time;
-         state.reason="H1 correction confirmed by close beyond prior swing";
-      }
-      else if(wick_beyond)
-      {
-         state.phase=V28_H1_WAIT_SMALL_PIVOT;
-         state.wick_time=closed_bar.time;
-         state.wick_extreme=(bullish ? closed_bar.low : closed_bar.high);
-         state.reason="H1 wick-only break; waiting for a new corrective pivot";
-      }
-      else
-      {
-         state.reason="No H1 correction trigger";
-         return false;
-      }
-   }
-
-   if(state.phase==V28_H1_WAIT_SMALL_PIVOT)
-   {
-      V28_SwingPoint small_pivot;
-      const bool found=V28_GetLastTwoPivots(
-         symbol,PERIOD_H1,!bullish,pivot_size,pivot_size,lookback,
-         small_pivot,previous_low);
-      if(!found || small_pivot.pivot_time<=state.wick_time ||
-         small_pivot.confirmation_time>closed_bar.time)
-      {
-         state.reason="Waiting for confirmed small H1 corrective pivot";
-         return false;
-      }
-
-      const bool broke=(bullish ?
-         closed_bar.close<small_pivot.price :
-         closed_bar.close>small_pivot.price);
-      if(!broke)
-      {
-         state.reason="Corrective pivot confirmed; waiting for close through it";
-         return false;
-      }
-
-      state.phase=V28_H1_CORRECTION_CONFIRMED;
-      state.correction_start_time=closed_bar.time;
-      state.reason="H1 correction confirmed after wick-only break";
-   }
-
-   if(state.phase==V28_H1_CORRECTION_CONFIRMED)
-   {
-      if(correction_end_method==1)
-      {
-         const double threshold=(bullish ?
-            latest_high.price+end_buffer :
-            latest_low.price-end_buffer);
-         const bool ended=(bullish ?
-            closed_bar.close>threshold :
-            closed_bar.close<threshold);
-
-         if(ended)
-         {
-            state.phase=V28_H1_CORRECTION_ENDED;
-            state.correction_end_time=closed_bar.time;
-            state.reason="H1 correction ended by method A close confirmation";
-            return true;
-         }
-         state.reason="Correction confirmed; waiting for method A end";
-         return false;
-      }
-
-      const double choch_level=(bullish ? latest_high.price : latest_low.price);
-      const bool choch=(bullish ?
-         closed_bar.close>choch_level+end_buffer :
-         closed_bar.close<choch_level-end_buffer);
-
-      if(choch)
-      {
-         state.phase=V28_H1_WAIT_B_METHOD_PIVOT;
-         state.choch_time=closed_bar.time;
-         state.choch_extreme=(bullish ? closed_bar.high : closed_bar.low);
-         state.reason="H1 CHoCH recorded; waiting for confirmed HL/LH";
-      }
-      else
-      {
-         state.reason="Correction confirmed; waiting for method B CHoCH";
-      }
-      return false;
-   }
-
-   if(state.phase==V28_H1_WAIT_B_METHOD_PIVOT)
-   {
-      V28_SwingPoint corrective_pivot,previous_opposing_pivot;
-      const bool found=V28_GetLastTwoPivots(
-         symbol,PERIOD_H1,!bullish,pivot_size,pivot_size,lookback,
-         corrective_pivot,previous_opposing_pivot);
-
-      if(!found || corrective_pivot.pivot_time<=state.choch_time ||
-         corrective_pivot.confirmation_time>closed_bar.time)
-      {
-         state.reason="Method B: waiting for confirmed HL/LH after CHoCH";
-         return false;
-      }
-
-      // Method B requires a genuine higher low in bullish context or
-      // lower high in bearish context, not merely any new pivot.
-      const bool valid_corrective_structure=(bullish ?
-         corrective_pivot.price>previous_opposing_pivot.price :
-         corrective_pivot.price<previous_opposing_pivot.price);
-      if(!valid_corrective_structure)
-      {
-         state.reason="Method B pivot is not a valid HL/LH";
-         return false;
-      }
-
-      // The pivot must remain intact until a later close breaks the
-      // extreme reached on the CHoCH candle.
-      const bool ended=(bullish ?
-         closed_bar.close>state.choch_extreme :
-         closed_bar.close<state.choch_extreme);
-
-      if(ended && closed_bar.time>corrective_pivot.confirmation_time)
-      {
-         state.phase=V28_H1_CORRECTION_ENDED;
-         state.correction_end_time=closed_bar.time;
-         state.reason="H1 correction ended by method B CHoCH + HL/LH";
-         return true;
-      }
-
-      state.reason="Method B pivot confirmed; waiting for CHoCH extreme break";
-      return false;
-   }
-
-   return false;
-}
-
-#endif // V28_EA_H1_CORRECTION_ENGINE_MQH
-
-
-//+------------------------------------------------------------------+
 //| EA_M30SetupEngine.mqh                                            |
 //| v28: M30 BOS, post-wick confirmation, retest and invalidation    |
 //| Depends on EA_StructureAnalysis.mqh.                              |
@@ -6102,9 +5861,6 @@ input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
 input int    InpM5PivotSize=2; // Cahier maître 15 Dec: 2/2 priority variant; compare 3/3 and 5/5 without declaring a winner
 input int    InpStructureLookback=240;
-
-input int    InpH1CorrectionEndMethod=1;
-input double InpH1EndBufferATR=0.10;
 input V29_M30BOSBufferMode InpM30BOSBufferMode=V29_BOS_BUFFER_010_ATR;
 input double InpM30BOSBufferATR_010=0.10; // valeur réglable pour le mode 0.10
 input double InpM30BOSBufferATR_020=0.20; // valeur réglable pour le mode 0.20
@@ -6157,7 +5913,6 @@ double V29_RiskMoneyTolerance(const double amount)
 }
 
 V28_AccountIdentity g_account;
-V28_H1Correction g_h1;
 V28_M30Setup g_m30;
 V28_M5Trigger g_m5;
 V28_M30Setup g_m30_by_direction[2];
@@ -7163,14 +6918,14 @@ bool V29_GetNextClosedBarAfter(const string symbol,
 }
 
 //+------------------------------------------------------------------+
-//| H4/H1 context processing (never an entry gate in V29)             |
+//| H4/H1 context classification (informational; never an entry gate) |
 //+------------------------------------------------------------------+
-bool V28_ProcessH1Bar(const MqlRates &h1bar,const double atr_h1)
+bool V28_ProcessH1Bar(const MqlRates &h1bar)
 {
-   if(h1bar.time<=0 || atr_h1<=0.0)
+   if(h1bar.time<=0)
       return false;
 
-   // H4 is refreshed for display/context only. It never controls H1 analysis.
+   // H4 is refreshed for context only; it never controls H1 or M5 entries.
    V28_StructureSnapshot h4;
    if(V28_GetH4Bias(InpSymbol,InpH4PivotLeft,InpH4PivotRight,
                     InpStructureLookback,h4) && h4.reliable)
@@ -7178,7 +6933,7 @@ bool V28_ProcessH1Bar(const MqlRates &h1bar,const double atr_h1)
    else
       g_h4_bias=V28_BIAS_NEUTRAL;
 
-   // H1 derives its own bias from pivots confirmed no later than this bar.
+   // H1 is a simple, non-repainting structure label based on confirmed pivots.
    V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
    const bool have_highs=V28_GetLastTwoPivots(
       InpSymbol,PERIOD_H1,true,InpH1PivotSize,InpH1PivotSize,
@@ -7189,9 +6944,7 @@ bool V28_ProcessH1Bar(const MqlRates &h1bar,const double atr_h1)
 
    if(!have_highs || !have_lows)
    {
-      g_h1.phase=V28_H1_PAUSED;
-      g_h1.reason="Insufficient confirmed H1 pivots; context unavailable";
-      PrintFormat("V29 H1 context | H4=%d | H1=unavailable | M30/M5 remains independent",
+      PrintFormat("V29 H1 context | H4=%d | H1=unavailable | informational only; M5 independent",
                   (int)g_h4_bias);
       return true;
    }
@@ -7207,25 +6960,11 @@ bool V28_ProcessH1Bar(const MqlRates &h1bar,const double atr_h1)
    else if(lower_high && lower_low)
       h1_bias=V28_BIAS_BEARISH;
 
-   if(h1_bias==V28_BIAS_NEUTRAL)
-   {
-      g_h1.phase=V28_H1_PAUSED;
-      g_h1.reason="H1 structure mixed or neutral; informational context only";
-      PrintFormat("V29 H1 context | H4=%d | H1=neutral | M30/M5 remains independent",
-                  (int)g_h4_bias);
-      return true;
-   }
-
-   MqlRates h1_closed=h1bar;
-   h1_closed.time+=PeriodSeconds(PERIOD_H1);
-   V28_ProcessH1Correction(
-      InpSymbol,h1_bias,h1_closed,InpH1PivotSize,InpStructureLookback,
-      InpH1CorrectionEndMethod,InpH1EndBufferATR,atr_h1,g_h1);
-
-   PrintFormat("V29 H1 context | H4=%d (context only) | H1=%d | phase=%d | %s",
-               (int)g_h4_bias,(int)h1_bias,(int)g_h1.phase,g_h1.reason);
+   PrintFormat("V29 H1 context | H4=%d | H1=%d | informational only; M5 independent",
+               (int)g_h4_bias,(int)h1_bias);
    return true;
 }
+
 //+------------------------------------------------------------------+
 //| M30 BOS, post-wick and retest processing                          |
 //+------------------------------------------------------------------+
@@ -8204,7 +7943,6 @@ int OnInit()
       (InpM30BOSBufferMode!=V29_BOS_BUFFER_010_ATR &&
        InpM30BOSBufferMode!=V29_BOS_BUFFER_020_ATR) ||
       InpM30BOSBufferATR_010<0.0 || InpM30BOSBufferATR_020<0.0 ||
-      (InpH1CorrectionEndMethod!=1 && InpH1CorrectionEndMethod!=2) ||
       InpM30RetestExpiryBars<1 ||
       (InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_010_ATR &&
        InpM30RetestToleranceMode!=V29_RETEST_TOLERANCE_EXACT &&
@@ -8215,7 +7953,6 @@ int OnInit()
       (InpM30RetestConfirmationMode!=1 &&
        InpM30RetestConfirmationMode!=2) ||
       InpM30PostWickExpiryBars<1 ||
-      InpH1EndBufferATR<0.0 ||
       InpM30InvalidationBufferATR<0.0 ||
       InpM5BreakBufferATR<0.0 ||
       InpM5MinSweepATR<0.0 ||
@@ -8280,8 +8017,6 @@ int OnInit()
       g_block_new_entries=true;
       Print("V29 SAFETY: persistent global entry block is active; existing positions will still be managed.");
    }
-
-   V28_ResetH1Correction(g_h1,InpSymbol,V28_BIAS_NEUTRAL);
    V28_ResetM30Setup(g_m30,InpSymbol);
    V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
    for(int side=0;side<2;side++)
@@ -8412,11 +8147,7 @@ void OnTick()
                                     g_last_h1_closed_bar,latest_h1,h1bar))
          break;
       g_v29_analysis_cutoff=h1bar.time+PeriodSeconds(PERIOD_H1);
-      MqlRates h1_history[];
-      double atr_h1=0.0;
-      if(!V28_LoadRates(InpSymbol,PERIOD_H1,InpStructureLookback,h1_history) ||
-         !V28_GetClosedATR(InpSymbol,PERIOD_H1,14,atr_h1) ||
-         !V28_ProcessH1Bar(h1bar,atr_h1))
+      if(!V28_ProcessH1Bar(h1bar))
       {
          g_v29_analysis_cutoff=0;
          break;
