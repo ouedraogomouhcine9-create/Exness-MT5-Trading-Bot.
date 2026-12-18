@@ -6588,6 +6588,7 @@ bool V28_KeepSignalPendingForRetry(const string reason)
 
 bool V28_RestoreM30Setup(const int direction)
 {
+   const int side=V28_DirectionIndex(direction);
    V28_ActivateDirection(direction);
    V28_PersistedSetup p;
    const bool persistence_was_corrupt=g_v29_persistence_corrupt;
@@ -6603,10 +6604,8 @@ bool V28_RestoreM30Setup(const int direction)
          g_v29_persistence_reason=previous_persistence_reason;
       }
       V28_ResetM30Setup(g_m30,InpSymbol);
-      V28_ResetM5Trigger(g_m5,InpSymbol,0,0,0);
-      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
-      g_restored_activation_time=0;
-      V28_StoreActiveDirection();
+      // M30 restoration must not reset or overwrite any M5 execution state.
+      g_m30_by_direction[side]=g_m30;
       return false;
    }
 
@@ -6632,13 +6631,9 @@ bool V28_RestoreM30Setup(const int direction)
    g_m30.retest_zone_low=p.retest_zone_low;
    g_m30.retest_zone_high=p.retest_zone_high;
    g_m30.retest_confirmation_mode=p.retest_confirmation_mode;
-   g_setup_entry_status=p.entry_status;
-   g_last_entry_signal_time=p.last_entry_signal_time;
-   g_entry_count=p.entry_count;
-   g_pending_entry_signal_time=p.pending_entry_signal_time;
-   if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
-      Print("V29 restored IN_PROGRESS marker; checking its durable execution intent against server history.");
 
+   // Legacy execution fields in the M30 snapshot are intentionally ignored.
+   // Entry status, counters, consumed signals and recovery belong to M5 only.
    if(p.state==V28_STATE_POST_WICK) g_m30.phase=V28_M30_POST_WICK;
    else if(p.state==V28_STATE_WAITING_RETEST)
       g_m30.phase=(p.first_retest_at>0 ?
@@ -6648,15 +6643,14 @@ bool V28_RestoreM30Setup(const int direction)
    else if(p.state==V28_STATE_CANCELLED) g_m30.phase=V28_M30_INVALID;
    else if(p.state==V28_STATE_EXPIRED) g_m30.phase=V28_M30_EXPIRED;
 
-   // After restart, require fresh M5 structure from now onward.
-   g_restored_activation_time=TimeCurrent();
-   PrintFormat("V29 restored %s M30 setup | id=%I64u | phase=%d | entry_status=%d",
+   PrintFormat("V29 restored %s M30 context | id=%I64u | phase=%d | M5 execution state preserved",
                (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
-               g_m30.setup_id,(int)g_m30.phase,g_setup_entry_status);
-   V28_StoreActiveDirection();
+               g_m30.setup_id,(int)g_m30.phase);
+   // Store only the informational M30 context; never copy globals back over
+   // the separately maintained M5 state arrays.
+   g_m30_by_direction[side]=g_m30;
    return true;
 }
-
 // Advance to a new M5 setup after a signal has been definitively consumed.
 // A fresh ID is required because the persistence layer forbids cursor regression
 // within the same setup ID.
@@ -8350,8 +8344,18 @@ int OnInit()
          const ulong m5_id=V29_CreateM5SetupId(activation,direction);
          V28_ResetM5Trigger(g_m5_by_direction[side],InpSymbol,
                             m5_id,direction,activation);
+         // A missing M5 snapshot starts with clean M5 execution state.
+         // Never inherit legacy entry status or counters from M30 context.
+         g_entry_status_by_direction[side]=V28_ENTRY_UNPROCESSED;
+         g_entry_count_by_direction[side]=0;
+         g_last_entry_signal_time_by_direction[side]=0;
+         g_pending_entry_signal_time_by_direction[side]=0;
+         g_restored_activation_by_direction[side]=activation;
          if(!V29_SaveM5TriggerSnapshot(g_m5_by_direction[side],
-               V28_ENTRY_UNPROCESSED,0,0,0))
+               g_entry_status_by_direction[side],
+               g_entry_count_by_direction[side],
+               g_last_entry_signal_time_by_direction[side],
+               g_pending_entry_signal_time_by_direction[side]))
             V28_BlockNewEntries("Initial independent M5 state could not be saved");
       }
    }
