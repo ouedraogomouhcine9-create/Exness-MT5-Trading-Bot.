@@ -1,5 +1,5 @@
 #property strict
-#property version "1.330"
+#property version "1.331"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -7888,8 +7888,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    V28_FVGZone fvg;
+   // The optional entry filter is always evaluated on M5. A higher
+   // timeframe FVG must never become a hidden M30/H1/H4 entry dependency.
    if(!V28_PassOptionalFVG(InpUseOptionalFVG,InpSymbol,
-                           InpFVGTimeframe,direction,
+                           PERIOD_M5,direction,
                            InpStructureLookback,InpFVGMinimumGapATR,
                            14,fvg))
    {
