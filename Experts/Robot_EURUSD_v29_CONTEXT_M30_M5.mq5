@@ -6269,14 +6269,6 @@ input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate 
 input int    InpMaxQuoteAgeSeconds=3; // provisional freshness ceiling; validate on demo
 input double InpMaxMarginFraction=0.50;
 
-// Equity compounding: risk budget is recalculated on every entry from current
-// ACCOUNT_EQUITY and the exact structural stop-loss distance.
-double V29_GetEffectiveAggregateRiskCapPercent()
-{
-   if(InpAggregateRiskCapPercent>0.0)
-      return InpAggregateRiskCapPercent;
-   return InpRiskPercent*(double)InpMaxOpenPositions;
-}
 input int    InpMaxDeviationPoints=10;
 
 input int    InpH4PivotLeft=3;
@@ -6322,6 +6314,15 @@ input V28_TPMode InpTakeProfitMode=V28_TP_1R;
 input double InpBreakEvenTriggerR=1.0;
 input bool   InpEnableATRTrailing=false;
 input double InpTrailingATRMultiple=1.0;
+
+// Equity compounding: risk budget is recalculated on every entry from current
+// ACCOUNT_EQUITY and the exact structural stop-loss distance.
+double V29_GetEffectiveAggregateRiskCapPercent()
+{
+   if(InpAggregateRiskCapPercent>0.0)
+      return InpAggregateRiskCapPercent;
+   return InpRiskPercent*(double)InpMaxOpenPositions;
+}
 
 V28_AccountIdentity g_account;
 V28_H1Correction g_h1;
