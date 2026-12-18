@@ -6321,7 +6321,7 @@ double V29_GetEffectiveAggregateRiskCapPercent()
 {
    if(InpAggregateRiskCapPercent>0.0)
       return InpAggregateRiskCapPercent;
-   return InpRiskPercent*(double)InpMaxOpenPositions;
+   return MathMin(InpRiskPercent*(double)InpMaxOpenPositions,100.0);
 }
 
 V28_AccountIdentity g_account;
