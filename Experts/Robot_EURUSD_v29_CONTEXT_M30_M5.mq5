@@ -1080,23 +1080,6 @@ bool V28_LoadSetup(const string symbol,const int direction,V28_PersistedSetup &s
    return true;
 }
 
-bool V28_UpdateSetupEntryStatus(const string symbol,const int direction,const int new_status)
-{
-   if(symbol=="" || (direction!=V28_SETUP_BUY && direction!=V28_SETUP_SELL) ||
-      new_status<V28_ENTRY_UNPROCESSED ||
-      new_status>V28_ENTRY_EXPIRED)
-      return false;
-
-   // Update through the same locked, versioned snapshot path as every other
-   // setup mutation. Directly editing only legacy Global Variables would
-   // leave an existing atomic snapshot stale and it would win on next load.
-   V28_PersistedSetup setup;
-   if(!V28_LoadSetup(symbol,direction,setup))
-      return false;
-   setup.entry_status=new_status;
-   return V28_SaveSetup(setup);
-}
-
 #endif // V28_EA_ACCOUNT_COORDINATION_MQH
 
 
@@ -1799,111 +1782,9 @@ bool V28_GetH4Bias(const string symbol,
 //+------------------------------------------------------------------+
 //| Read the most recent CLOSED candle close for a timeframe.        |
 //+------------------------------------------------------------------+
-bool V28_GetClosedBarClose(const string symbol,
-                           const ENUM_TIMEFRAMES timeframe,
-                           double &close_price,
-                           datetime &bar_time)
-{
-   MqlRates rates[];
-   if(!V28_LoadRates(symbol,timeframe,3,rates))
-      return false;
-
-   close_price=rates[1].close;
-   bar_time=rates[1].time;
-   return (close_price>0.0 && bar_time>0);
-}
-
 //+------------------------------------------------------------------+
 //| Close-only break of a confirmed level; wick-only is not a BOS.   |
 //+------------------------------------------------------------------+
-bool V28_IsBullishCloseBreak(const string symbol,
-                             const ENUM_TIMEFRAMES timeframe,
-                             const double level,
-                             const double atr_buffer_multiple,
-                             const int atr_period,
-                             bool &wick_only)
-{
-   wick_only=false;
-   if(level<=0.0 || atr_buffer_multiple<0.0)
-      return false;
-
-   MqlRates rates[];
-   if(!V28_LoadRates(symbol,timeframe,3,rates))
-      return false;
-
-   const double close_price=rates[1].close;
-   const double high_price=rates[1].high;
-   double threshold=level;
-
-   if(atr_buffer_multiple>0.0)
-   {
-      const int handle=iATR(symbol,timeframe,atr_period);
-      if(handle==INVALID_HANDLE) return false;
-      const int atr_shift=(g_v29_analysis_cutoff>0 ?
-         V29_GetAnalysisShift(symbol,timeframe) : 1);
-      if(atr_shift<0)
-      {
-         IndicatorRelease(handle);
-         return false;
-      }
-      double atr[];
-      ArraySetAsSeries(atr,true);
-      const int copied=CopyBuffer(handle,0,atr_shift,1,atr);
-      IndicatorRelease(handle);
-      if(copied!=1 || atr[0]<=0.0) return false;
-      threshold+=atr_buffer_multiple*atr[0];
-   }
-
-   if(high_price>level && close_price<=level)
-      wick_only=true;
-
-   return (close_price>threshold);
-}
-
-bool V28_IsBearishCloseBreak(const string symbol,
-                             const ENUM_TIMEFRAMES timeframe,
-                             const double level,
-                             const double atr_buffer_multiple,
-                             const int atr_period,
-                             bool &wick_only)
-{
-   wick_only=false;
-   if(level<=0.0 || atr_buffer_multiple<0.0)
-      return false;
-
-   MqlRates rates[];
-   if(!V28_LoadRates(symbol,timeframe,3,rates))
-      return false;
-
-   const double close_price=rates[1].close;
-   const double low_price=rates[1].low;
-   double threshold=level;
-
-   if(atr_buffer_multiple>0.0)
-   {
-      const int handle=iATR(symbol,timeframe,atr_period);
-      if(handle==INVALID_HANDLE) return false;
-      const int atr_shift=(g_v29_analysis_cutoff>0 ?
-         V29_GetAnalysisShift(symbol,timeframe) : 1);
-      if(atr_shift<0)
-      {
-         IndicatorRelease(handle);
-         return false;
-      }
-      double atr[];
-      ArraySetAsSeries(atr,true);
-      const int copied=CopyBuffer(handle,0,atr_shift,1,atr);
-      IndicatorRelease(handle);
-      if(copied!=1 || atr[0]<=0.0) return false;
-      threshold-=atr_buffer_multiple*atr[0];
-   }
-
-   if(low_price<level && close_price>=level)
-      wick_only=true;
-
-   return (close_price<threshold);
-}
-
 #endif // V28_EA_STRUCTURE_ANALYSIS_MQH
 
 
@@ -3536,23 +3417,6 @@ struct V28_RiskDecision
 //+------------------------------------------------------------------+
 //| Count only positions owned by this EA across all symbols.        |
 //+------------------------------------------------------------------+
-bool V28_CountOwnedPositions(const ulong magic_number,
-                             int &count_out)
-{
-   count_out=0;
-   if(magic_number==0) return false;
-
-   const int total=PositionsTotal();
-   for(int i=0;i<total;i++)
-   {
-      const ulong ticket=PositionGetTicket(i);
-      if(ticket==0) return false;
-      if((ulong)PositionGetInteger(POSITION_MAGIC)==magic_number)
-         count_out++;
-   }
-   return true;
-}
-
 //+------------------------------------------------------------------+
 //| Validate fresh quotes, symbol trade mode and spread.             |
 //+------------------------------------------------------------------+
@@ -4478,98 +4342,6 @@ bool V28_PassOptionalFVG(const bool enabled,
 
 
 //+------------------------------------------------------------------+
-//| EA_SignalQueue.mqh                                               |
-//| v28: deterministic sequential priority for confirmed candidates  |
-//+------------------------------------------------------------------+
-#ifndef V28_EA_SIGNAL_QUEUE_MQH
-#define V28_EA_SIGNAL_QUEUE_MQH
-
-enum V28_CandidateStatus
-{
-   V28_CANDIDATE_NEW=0,
-   V28_CANDIDATE_PROCESSING=1,
-   V28_CANDIDATE_EXECUTED=2,
-   V28_CANDIDATE_REJECTED=3,
-   V28_CANDIDATE_STALE=4
-};
-
-struct V28_SignalCandidate
-{
-   string symbol;
-   int direction;
-   ulong setup_id;
-   datetime confirmation_time;
-   datetime expiry_time;
-   V28_CandidateStatus status;
-   string rejection_reason;
-};
-
-//+------------------------------------------------------------------+
-//| Priority: oldest confirmation, then symbol A-Z, then setup ID.  |
-//+------------------------------------------------------------------+
-bool V28_CandidateComesBefore(const V28_SignalCandidate &a,
-                              const V28_SignalCandidate &b)
-{
-   if(a.confirmation_time!=b.confirmation_time)
-      return (a.confirmation_time<b.confirmation_time);
-
-   if(a.symbol!=b.symbol)
-      return (StringCompare(a.symbol,b.symbol,false)<0);
-
-   return (a.setup_id<b.setup_id);
-}
-
-//+------------------------------------------------------------------+
-//| Stable insertion sort. No simultaneous order sends are allowed. |
-//+------------------------------------------------------------------+
-void V28_SortSignalCandidates(V28_SignalCandidate &candidates[])
-{
-   const int total=ArraySize(candidates);
-   for(int i=1;i<total;i++)
-   {
-      V28_SignalCandidate key=candidates[i];
-      int j=i-1;
-      while(j>=0 && V28_CandidateComesBefore(key,candidates[j]))
-      {
-         candidates[j+1]=candidates[j];
-         j--;
-      }
-      candidates[j+1]=key;
-   }
-}
-
-//+------------------------------------------------------------------+
-//| Remove expired or malformed candidates before processing.       |
-//+------------------------------------------------------------------+
-void V28_MarkInvalidCandidates(V28_SignalCandidate &candidates[],
-                               const datetime now)
-{
-   for(int i=0;i<ArraySize(candidates);i++)
-   {
-      if(candidates[i].status!=V28_CANDIDATE_NEW)
-         continue;
-
-      if(candidates[i].symbol=="" || candidates[i].setup_id==0 ||
-         (candidates[i].direction!=1 && candidates[i].direction!=-1) ||
-         candidates[i].confirmation_time<=0 ||
-         candidates[i].expiry_time<=candidates[i].confirmation_time)
-      {
-         candidates[i].status=V28_CANDIDATE_REJECTED;
-         candidates[i].rejection_reason="Malformed signal candidate";
-         continue;
-      }
-
-      if(now<=0 || now>candidates[i].expiry_time)
-      {
-         candidates[i].status=V28_CANDIDATE_STALE;
-         candidates[i].rejection_reason="Signal expired before processing";
-      }
-   }
-}
-
-#endif // V28_EA_SIGNAL_QUEUE_MQH
-
-
 //+------------------------------------------------------------------+
 //+------------------------------------------------------------------+
 //| EA_TradeExecution.mqh                                            |
@@ -6460,20 +6232,6 @@ void V28_BlockNewEntries(const string reason)
 //+------------------------------------------------------------------+
 //| Data helpers                                                     |
 //+------------------------------------------------------------------+
-bool V28_GetOneClosedBar(const string symbol,
-                         const ENUM_TIMEFRAMES timeframe,
-                         MqlRates &bar)
-{
-   MqlRates rates[];
-   ArraySetAsSeries(rates,true);
-   const int shift=(g_v29_analysis_cutoff>0 ?
-      V29_GetAnalysisShift(symbol,timeframe) : 1);
-   if(shift<0 || CopyRates(symbol,timeframe,shift,1,rates)!=1)
-      return false;
-   bar=rates[0];
-   return (bar.time>0 && bar.high>0.0 && bar.low>0.0);
-}
-
 bool V28_GetClosedATR(const string symbol,
                       const ENUM_TIMEFRAMES timeframe,
                       const int period,
@@ -7737,20 +7495,6 @@ void V28_CheckIntrabarRetest()
 //+------------------------------------------------------------------+
 //| Entry validation, sizing, execution and persistence              |
 //+------------------------------------------------------------------+
-bool V29_CommitM5ExecutionSnapshot(const string failure_reason)
-{
-   if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
-         g_entry_count,g_last_entry_signal_time,
-         g_pending_entry_signal_time))
-   {
-      V28_BlockNewEntries(failure_reason);
-      Print("V29 CRITICAL: M5 execution snapshot could not be committed: "+failure_reason);
-      return false;
-   }
-   V28_StoreActiveDirection();
-   return true;
-}
-
 // Consume and re-arm a permanently rejected M5 signal through the same
 // durable setup-advance path used after fills and server rejections.
 bool V29_ConsumeRejectedM5Signal(const string reason)
