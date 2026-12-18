@@ -1,5 +1,5 @@
 #property strict
-#property version "1.333"
+#property version "1.334"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -6328,7 +6328,7 @@ input int    InpH4PivotLeft=3;
 input int    InpH4PivotRight=3;
 input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
-input int    InpM5PivotSize=3; // Cahier maître reference: confirmed 3/3 pivots; 2/2 and 5/5 remain test variants
+input int    InpM5PivotSize=2; // Cahier maître 15 Dec: 2/2 priority variant; compare 3/3 and 5/5 without declaring a winner
 input int    InpStructureLookback=240;
 
 input int    InpH1CorrectionEndMethod=1;
