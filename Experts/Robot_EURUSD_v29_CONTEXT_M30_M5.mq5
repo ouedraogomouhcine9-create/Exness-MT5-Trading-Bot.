@@ -4984,7 +4984,7 @@ enum V29_M30RetestToleranceMode
    V29_RETEST_TOLERANCE_020_ATR=2  // 0.20 ATR — zone plus large
 };
 
-expiry enuminput string InpSymbol="EURUSDm";
+input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
 input double InpRiskPercent=1.00; // Per-trade risk: configurable from 0.01% to 20.00%
 input double InpAggregateRiskCapPercent=0.00; // 0 = automatic (risk x max positions); otherwise explicit cap, up to 100%
