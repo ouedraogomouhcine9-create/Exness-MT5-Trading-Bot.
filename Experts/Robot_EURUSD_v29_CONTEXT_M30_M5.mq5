@@ -7024,8 +7024,10 @@ void OnTick()
          }
          if(!V28_ProcessM5Bar(m5bar,atr_m5))
          {
-            V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
-               PERIOD_M5,"M5_PROCESS","BLOCKED",
+            const bool m5_data_wait=(StringFind(g_m5.reason,"DATA_WAIT:")==0);
+             V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,direction,
+               PERIOD_M5,(m5_data_wait ? "M5_DATA" : "M5_PROCESS"),
+                (m5_data_wait ? "WAIT" : "BLOCKED"),
                (g_m5.reason!="" ? g_m5.reason :
                 "M5 closed-bar processing failed before cursor advancement"),
                StringFormat("bar=%s | state=%d | cursor unchanged",
