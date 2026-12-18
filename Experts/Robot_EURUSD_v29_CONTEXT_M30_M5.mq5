@@ -3796,25 +3796,38 @@ bool V28_CalculateRiskVolume(const string symbol,
    if(volume<min_volume)
    {
       double minimum_volume_profit=0.0;
-      double minimum_volume_risk=-1.0;
-      if(OrderCalcProfit(order_type,symbol,min_volume,entry_price,stop_loss,
-                         minimum_volume_profit))
-         minimum_volume_risk=MathMax(0.0,-minimum_volume_profit);
+      if(!OrderCalcProfit(order_type,symbol,min_volume,entry_price,stop_loss,
+                          minimum_volume_profit))
+      {
+         decision.reason="OrderCalcProfit failed for broker minimum volume";
+         return false;
+      }
+      const double minimum_volume_risk=MathMax(0.0,-minimum_volume_profit);
+      if(minimum_volume_risk<=0.0)
+      {
+         decision.reason="Broker minimum volume does not produce a valid positive SL loss";
+         return false;
+      }
       const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
       const double stop_points=(point>0.0 ?
          MathAbs(entry_price-stop_loss)/point : 0.0);
-      const double minimum_required_equity=(risk_percent>0.0 &&
-         minimum_volume_risk>0.0 ?
+      const double minimum_required_equity=(risk_percent>0.0 ?
          minimum_volume_risk/(risk_percent/100.0) : 0.0);
-      const bool exceeds_trade_budget=(minimum_volume_risk>0.0 &&
-         minimum_volume_risk>decision.trade_risk_budget+0.01);
+      const bool exceeds_trade_budget=
+         minimum_volume_risk>decision.trade_risk_budget+
+            V29_RiskMoneyTolerance(decision.trade_risk_budget);
+      const bool exceeds_aggregate_budget=
+         minimum_volume_risk>remaining_aggregate+
+            V29_RiskMoneyTolerance(remaining_aggregate);
+      const string rejection_class=(exceeds_trade_budget ?
+         "PERMANENT: minimum volume exceeds per-trade risk budget" :
+         (exceeds_aggregate_budget ?
+          "TEMPORARY: minimum volume exceeds remaining aggregate risk" :
+          "PERMANENT: broker minimum volume/step is inconsistent with calculated risk sizing"));
       decision.reason=StringFormat(
          "%s | equity=%.2f | risk_budget=%.2f | aggregate_remaining=%.2f | permitted=%.2f | min_volume=%.4f | min_volume_risk=%.2f | min_equity_for_trade_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
-         (exceeds_trade_budget ?
-          "PERMANENT: minimum volume exceeds per-trade risk budget" :
-          "TEMPORARY: minimum volume exceeds remaining aggregate risk"),
-         decision.equity,decision.trade_risk_budget,remaining_aggregate,
-         permitted_risk,min_volume,minimum_volume_risk,
+         rejection_class,decision.equity,decision.trade_risk_budget,
+         remaining_aggregate,permitted_risk,min_volume,minimum_volume_risk,
          minimum_required_equity,raw_volume,volume_step,stop_points);
       return false;
    }
@@ -3828,7 +3841,7 @@ bool V28_CalculateRiskVolume(const string symbol,
    }
 
    const double final_risk=MathMax(0.0,-final_profit);
-   if(final_risk<=0.0 || final_risk>permitted_risk+0.01)
+   if(final_risk<=0.0 || final_risk>permitted_risk+V29_RiskMoneyTolerance(permitted_risk))
    {
       decision.reason="Rounded volume exceeds permitted risk";
       return false;
@@ -5376,7 +5389,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       (live_type==POSITION_TYPE_BUY && live_sl>=live_entry) ||
       (live_type==POSITION_TYPE_SELL && live_sl<=live_entry);
    const double actual_risk=MathMax(0.0,-live_pnl_at_sl);
-   if(live_sl_wrong_side || actual_risk>max_risk_money+0.01)
+   if(live_sl_wrong_side || actual_risk>max_risk_money+V29_RiskMoneyTolerance(max_risk_money))
    {
       string close_reason;
       const bool closed=V28_ForceClosePosition(
@@ -6364,6 +6377,13 @@ double V29_GetEffectiveAggregateRiskCapPercent()
    return MathMin(InpRiskPercent*(double)InpMaxOpenPositions,100.0);
 }
 
+// Tiny relative tolerance only for floating-point comparison. A fixed one-cent
+// allowance would materially exceed small-account risk budgets.
+double V29_RiskMoneyTolerance(const double amount)
+{
+   return MathMax(0.000001,MathAbs(amount)*0.000001);
+}
+
 V28_AccountIdentity g_account;
 V28_H1Correction g_h1;
 V28_M30Setup g_m30;
@@ -6987,10 +7007,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
             const double equity=AccountInfoDouble(ACCOUNT_EQUITY);
             const double aggregate_cap_money=equity*
                intent.aggregate_cap_percent/100.0;
-            const double individual_tolerance=MathMax(
-               0.01,intent.max_risk_money*0.001);
-            const double aggregate_tolerance=MathMax(
-               0.01,aggregate_cap_money*0.001);
+            const double individual_tolerance=V29_RiskMoneyTolerance(intent.max_risk_money);
+            const double aggregate_tolerance=V29_RiskMoneyTolerance(aggregate_cap_money);
             const bool risk_within_budget=(risk_calc_ok && inventory_ok &&
                equity>0.0 &&
                actual_risk<=intent.max_risk_money+individual_tolerance &&
@@ -8165,7 +8183,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          const double aggregate_cap_money=
             post_fill_equity*V29_GetEffectiveAggregateRiskCapPercent()/100.0;
          const double aggregate_tolerance=
-            MathMax(0.01,aggregate_cap_money*0.001);
+            V29_RiskMoneyTolerance(aggregate_cap_money);
          const bool post_fill_inventory_ok=
             post_fill_equity>0.0 &&
             V28_BuildOwnedInventory(post_fill_aggregate_risk,
