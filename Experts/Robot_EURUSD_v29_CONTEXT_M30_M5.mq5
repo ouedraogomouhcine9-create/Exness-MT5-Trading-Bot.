@@ -1224,6 +1224,7 @@ struct V28_StructureSnapshot
 
 // Historical analysis cutoff: zero means live/current analysis.
 datetime g_v29_analysis_cutoff=0;
+bool g_v29_m5_history_wait=false;
 
 int V29_GetAnalysisShift(const string symbol,const ENUM_TIMEFRAMES timeframe)
 {
@@ -1774,7 +1775,10 @@ bool V28_M5_PivotConsumed(const string symbol,
 {
    MqlRates rates[];
    if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
-      return true;
+   {
+      g_v29_m5_history_wait=true;
+      return true; // Fail closed; ProcessM5Bar will retry the same close.
+   }
 
    // Only inspect the right-side candles that confirmed this pivot.
    // Later candles are allowed to generate the actual breakout signal.
@@ -1782,7 +1786,10 @@ bool V28_M5_PivotConsumed(const string symbol,
        shift<=pivot_shift-1;shift++)
    {
       if(shift<1 || shift>=ArraySize(rates))
+      {
+         g_v29_m5_history_wait=true;
          return true;
+      }
       if(pivot_is_high && rates[shift].close>pivot_price)
          return true;
       if(!pivot_is_high && rates[shift].close<pivot_price)
@@ -6659,6 +6666,9 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
       return false;
    }
 
+   const datetime previous_trigger_bar=g_m5.last_processed_bar;
+   g_v29_m5_history_wait=false;
+
    const datetime activation=g_m5.activation_time;
    const datetime fresh_pivot_after=activation;
 
@@ -6673,6 +6683,15 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
        (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
          InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
       g_m5);
+
+   // A failed secondary pivot-history read must not consume this M5 candle.
+   if(g_v29_m5_history_wait)
+   {
+      g_m5.last_processed_bar=previous_trigger_bar;
+      g_m5.reason="DATA_WAIT: M5 pivot-confirmation history unavailable";
+      return false;
+   }
+
 
    if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
          g_entry_count,g_last_entry_signal_time,
