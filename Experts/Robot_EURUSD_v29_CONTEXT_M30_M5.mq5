@@ -1319,6 +1319,40 @@ bool V28_IsPivotLow(const MqlRates &rates[],
 //+------------------------------------------------------------------+
 //| Return the two most recent confirmed pivots of one kind.         |
 //+------------------------------------------------------------------+
+// -1 = history unavailable, 0 = insufficient confirmed pivots, 1 = ready.
+int V28_GetLastTwoPivotsStatus(const string symbol,
+                               const ENUM_TIMEFRAMES timeframe,
+                               const bool want_high,
+                               const int left_bars,
+                               const int right_bars,
+                               const int lookback,
+                               V28_SwingPoint &latest,
+                               V28_SwingPoint &previous)
+{
+   MqlRates rates[];
+   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
+      return -1;
+   int found=0;
+   const int last_shift=ArraySize(rates)-left_bars-1;
+   for(int shift=right_bars+1;shift<=last_shift;shift++)
+   {
+      const bool is_pivot=(want_high ?
+         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
+         V28_IsPivotLow(rates,shift,left_bars,right_bars));
+      if(!is_pivot) continue;
+      V28_SwingPoint point;
+      point.is_high=want_high;
+      point.shift=shift;
+      point.pivot_time=rates[shift].time;
+      point.confirmation_time=rates[shift-right_bars].time+
+         PeriodSeconds(timeframe);
+      point.price=(want_high ? rates[shift].high : rates[shift].low);
+      if(found==0) { latest=point; found=1; }
+      else { previous=point; return 1; }
+   }
+   return 0;
+}
+
 bool V28_GetLastTwoPivots(const string symbol,
                           const ENUM_TIMEFRAMES timeframe,
                           const bool want_high,
@@ -1328,95 +1362,8 @@ bool V28_GetLastTwoPivots(const string symbol,
                           V28_SwingPoint &latest,
                           V28_SwingPoint &previous)
 {
-   MqlRates rates[];
-   if(!V28_LoadRates(symbol,timeframe,lookback,rates))
-      return false;
-
-   int found=0;
-   const int last_shift=ArraySize(rates)-left_bars-1;
-   for(int shift=right_bars+1;shift<=last_shift;shift++)
-   {
-      const bool is_pivot=(want_high ?
-         V28_IsPivotHigh(rates,shift,left_bars,right_bars) :
-         V28_IsPivotLow(rates,shift,left_bars,right_bars));
-      if(!is_pivot) continue;
-
-      V28_SwingPoint point;
-      point.is_high=want_high;
-      point.shift=shift;
-      point.pivot_time=rates[shift].time;
-      point.confirmation_time=rates[shift-right_bars].time+
-         PeriodSeconds(timeframe);
-      point.price=(want_high ? rates[shift].high : rates[shift].low);
-
-      if(found==0)
-      {
-         latest=point;
-         found=1;
-      }
-      else
-      {
-         previous=point;
-         found=2;
-         break;
-      }
-   }
-   return (found==2);
-}
-
-//+------------------------------------------------------------------+
-//| H4 direction: both last highs and lows must rise/fall.           |
-//| Mixed or insufficient structure is neutral.                     |
-//+------------------------------------------------------------------+
-bool V28_GetH4Bias(const string symbol,
-                   const int pivot_left,
-                   const int pivot_right,
-                   const int lookback,
-                   V28_StructureSnapshot &snapshot)
-{
-   snapshot.bias=V28_BIAS_NEUTRAL;
-   snapshot.highs_valid=false;
-   snapshot.lows_valid=false;
-   snapshot.reliable=false;
-   snapshot.reason="Insufficient confirmed H4 structure";
-
-   snapshot.highs_valid=V28_GetLastTwoPivots(
-      symbol,PERIOD_H4,true,pivot_left,pivot_right,lookback,
-      snapshot.latest_high,snapshot.previous_high);
-   snapshot.lows_valid=V28_GetLastTwoPivots(
-      symbol,PERIOD_H4,false,pivot_left,pivot_right,lookback,
-      snapshot.latest_low,snapshot.previous_low);
-
-   if(!snapshot.highs_valid || !snapshot.lows_valid)
-      return false;
-
-   const bool higher_high=
-      snapshot.latest_high.price>snapshot.previous_high.price;
-   const bool higher_low=
-      snapshot.latest_low.price>snapshot.previous_low.price;
-   const bool lower_high=
-      snapshot.latest_high.price<snapshot.previous_high.price;
-   const bool lower_low=
-      snapshot.latest_low.price<snapshot.previous_low.price;
-
-   if(higher_high && higher_low)
-   {
-      snapshot.bias=V28_BIAS_BULLISH;
-      snapshot.reason="H4 confirms HH and HL";
-   }
-   else if(lower_high && lower_low)
-   {
-      snapshot.bias=V28_BIAS_BEARISH;
-      snapshot.reason="H4 confirms LH and LL";
-   }
-   else
-   {
-      snapshot.bias=V28_BIAS_NEUTRAL;
-      snapshot.reason="H4 structure is mixed or neutral";
-   }
-
-   snapshot.reliable=true;
-   return true;
+   return (V28_GetLastTwoPivotsStatus(symbol,timeframe,want_high,
+      left_bars,right_bars,lookback,latest,previous)==1);
 }
 
 //+------------------------------------------------------------------+
@@ -6006,16 +5953,24 @@ bool V28_ProcessH1Bar(const MqlRates &h1bar)
 
    // H1 is a simple, non-repainting structure label based on confirmed pivots.
    V28_SwingPoint latest_high,previous_high,latest_low,previous_low;
-   const bool have_highs=V28_GetLastTwoPivots(
+   const int highs_status=V28_GetLastTwoPivotsStatus(
       InpSymbol,PERIOD_H1,true,InpH1PivotSize,InpH1PivotSize,
       InpStructureLookback,latest_high,previous_high);
-   const bool have_lows=V28_GetLastTwoPivots(
+   const int lows_status=V28_GetLastTwoPivotsStatus(
       InpSymbol,PERIOD_H1,false,InpH1PivotSize,InpH1PivotSize,
       InpStructureLookback,latest_low,previous_low);
 
-   if(!have_highs || !have_lows)
+   // Missing/unsynchronized history is retryable; valid but sparse history
+   // is simply neutral and must not become an entry dependency.
+   if(highs_status<0 || lows_status<0)
    {
-      PrintFormat("V29 H1 context | H4=%d | H1=unavailable | informational only; M5 independent",
+      PrintFormat("V29 H1 context WAIT | H4=%d | H1 history unavailable/not synchronized; cursor unchanged; M5 independent",
+                  (int)g_h4_bias);
+      return false;
+   }
+   if(highs_status==0 || lows_status==0)
+   {
+      PrintFormat("V29 H1 context | H4=%d | H1=neutral (insufficient confirmed pivots) | informational only; M5 independent",
                   (int)g_h4_bias);
       return true;
    }
