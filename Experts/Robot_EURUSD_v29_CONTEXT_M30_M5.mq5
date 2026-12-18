@@ -1,5 +1,5 @@
 #property strict
-#property version "1.332"
+#property version "1.333"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -9,9 +9,9 @@ current V29 specification below.
 ACTIVE V29: H4/H1/M30 provide context only and never activate, delay, or veto
 an M5 entry. M5 independently trades BUY/SELL using two paths: a confirmed
 pivot close-break, or opposite-side liquidity sweep -> reclaim -> confirmed
-HL/LH -> internal structure break. Risk remains 0.50% per position, up to
-three concurrent positions, with a 1.50% aggregate risk ceiling. V28 remains
-untouched.
+HL/LH -> internal structure break. Default risk is 1.00% per trade, adjustable
+from 0.01% to 20.00%; aggregate cap is automatic (risk x max positions) unless
+manually configured. Lot sizing compounds with current ACCOUNT_EQUITY. V28 remains untouched.
 */
 #define EA_MAGIC_NUMBER 2026120801
 
@@ -6328,7 +6328,7 @@ input int    InpH4PivotLeft=3;
 input int    InpH4PivotRight=3;
 input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
-input int    InpM5PivotSize=2; // Experimental baseline 2/2; compare 3/3 and 5/5 in tests
+input int    InpM5PivotSize=3; // Cahier maître reference: confirmed 3/3 pivots; 2/2 and 5/5 remain test variants
 input int    InpStructureLookback=240;
 
 input int    InpH1CorrectionEndMethod=1;
