@@ -7914,7 +7914,23 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                   (!final_market_ok ? "Final market conditions blocked entry" :
                    (!final_risk_ok ? "Final risk sizing unavailable: "+final_risk.reason :
                     "Final risk-sized entry price is invalid"))));
-         V28_KeepSignalPendingForRetry(reason);
+
+         const bool permanent_minimum_lot_rejection=
+            final_news_ok && final_quote_ok && final_market_ok &&
+            final_risk_entry>0.0 && !final_risk_ok &&
+            StringFind(final_risk.reason,
+               "PERMANENT: minimum volume exceeds per-trade risk budget")==0;
+         if(permanent_minimum_lot_rejection)
+         {
+            V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
+               "RISK_VOLUME","REJECTED",final_risk.reason,
+               "Final locked risk check: broker minimum lot exceeds individual risk; no OrderSend was sent");
+            if(!V29_ConsumeRejectedM5Signal(
+                  "Final locked risk check: broker minimum lot exceeds per-trade risk budget"))
+               V28_BlockNewEntries("Final permanent M5 risk rejection could not be persisted");
+         }
+         else
+            V28_KeepSignalPendingForRetry(reason);
       }
       else if(!final_target_ok ||
               !V28_ComputeTakeProfit(InpSymbol,direction,final_risk_entry,
