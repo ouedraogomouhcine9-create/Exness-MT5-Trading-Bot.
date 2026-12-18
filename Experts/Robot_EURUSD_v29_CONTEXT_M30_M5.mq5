@@ -1,5 +1,5 @@
 #property strict
-#property version "1.324"
+#property version "1.325"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -8415,6 +8415,10 @@ int OnInit()
       g_account.login,g_account.server,
       (AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO ? "YES" : "NO"),
       (InpEnableNewEntries ? "YES" : "NO"),EA_MAGIC_NUMBER);
+   PrintFormat("V29 RISK CONFIG | per_trade=%.2f%% | aggregate_cap=%.2f%% | aggregate_mode=%s | max_positions=%d | compounding=ACCOUNT_EQUITY",
+      InpRiskPercent,V29_GetEffectiveAggregateRiskCapPercent(),
+      (InpAggregateRiskCapPercent<=0.0 ? "AUTO" : "MANUAL"),
+      InpMaxOpenPositions);
    Print("V29 integrated build loaded. Compilation and demo validation are still required.");
    return INIT_SUCCEEDED;
 }
