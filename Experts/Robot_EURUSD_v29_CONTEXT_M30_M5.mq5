@@ -1,5 +1,5 @@
 #property strict
-#property version "1.331"
+#property version "1.332"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -6356,7 +6356,7 @@ input double InpM5SL_ATR_Margin=0.20;
 
 input bool   InpUseOptionalFVG=false;
 input double InpFVGMinimumGapATR=0.10;
-input ENUM_TIMEFRAMES InpFVGTimeframe=PERIOD_M5;
+input ENUM_TIMEFRAMES InpFVGTimeframe=PERIOD_M5; // Legacy setting; enabled FVG filtering is forced to M5
 
 input int    InpNewsLeadMinutes=30;
 input int    InpNewsPostMinutes=30;
@@ -8476,7 +8476,12 @@ int OnInit()
       InpM5SL_ATR_Margin<0.0 ||
       InpNewsLeadMinutes<0 || InpNewsPostMinutes<0 ||
       InpLossPauseAfter<1 || InpHistoryLookbackDays<1 ||
-      InpBreakEvenTriggerR<0.0 || InpTrailingATRMultiple<0.0)
+      (InpTakeProfitMode!=V28_TP_1R &&
+       InpTakeProfitMode!=V28_TP_1_5R &&
+       InpTakeProfitMode!=V28_TP_2R &&
+       InpTakeProfitMode!=V28_TP_STRUCTURAL) ||
+      InpBreakEvenTriggerR<=0.0 || InpTrailingATRMultiple<0.0 ||
+      (InpEnableATRTrailing && InpTrailingATRMultiple<=0.0))
    {
       Print("V29 INIT FAILED: one or more input parameters are invalid.");
       return INIT_PARAMETERS_INCORRECT;
