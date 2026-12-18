@@ -1,5 +1,5 @@
 #property strict
-#property version "1.335"
+#property version "1.336"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -7373,6 +7373,14 @@ bool V29_GetNextClosedBarAfter(const string symbol,
             TimeToString(last_processed,TIME_DATE|TIME_MINUTES),
             TimeToString(latest_closed,TIME_DATE|TIME_MINUTES),
             cursor_shift);
+         if(timeframe==PERIOD_M5)
+            V29_LogTradingEvent(symbol,g_m5.m5_setup_id,
+               g_active_setup_direction,PERIOD_M5,"M5_CURSOR","WAIT",
+               "Last processed M5 candle is missing from synchronized history",
+               StringFormat("cursor=%s | latest_closed=%s | shift=%d | cursor unchanged",
+                  TimeToString(last_processed,TIME_DATE|TIME_MINUTES),
+                  TimeToString(latest_closed,TIME_DATE|TIME_MINUTES),
+                  cursor_shift));
       }
       return false;
    }
@@ -7382,7 +7390,16 @@ bool V29_GetNextClosedBarAfter(const string symbol,
    MqlRates rates[];
    ArraySetAsSeries(rates,true);
    if(CopyRates(symbol,timeframe,next_shift,1,rates)!=1)
+   {
+      if(timeframe==PERIOD_M5)
+         V29_LogTradingEvent(symbol,g_m5.m5_setup_id,
+            g_active_setup_direction,PERIOD_M5,"M5_DATA","WAIT",
+            "Next closed M5 candle could not be loaded from synchronized history",
+            StringFormat("cursor=%s | next_shift=%d | cursor unchanged",
+               TimeToString(last_processed,TIME_DATE|TIME_MINUTES),
+               next_shift));
       return false;
+   }
    bar=rates[0];
    return (bar.time>last_processed && bar.time<=latest_closed);
 }
