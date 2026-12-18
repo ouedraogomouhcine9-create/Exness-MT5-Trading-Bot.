@@ -5120,7 +5120,6 @@ bool g_block_new_entries=false;
 bool g_magic_approved=false;
 int g_setup_entry_status=V28_ENTRY_UNPROCESSED;
 datetime g_restored_activation_time=0;
-int g_last_non_neutral_h4_bias=V28_BIAS_NEUTRAL;
 datetime g_last_entry_wait_log_by_direction[2]={0,0};
 string g_last_entry_wait_reason_by_direction[2]={"",""};
 
