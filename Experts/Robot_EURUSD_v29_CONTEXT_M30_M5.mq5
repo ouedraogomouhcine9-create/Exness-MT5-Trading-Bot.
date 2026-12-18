@@ -6711,6 +6711,71 @@ bool V29_AdvanceM5SetupAfterConsumption(const ulong old_setup_id,
    return true;
 }
 
+// Repair a legacy M5 snapshot where a terminal REJECTED status was
+// persisted beside a still-confirmed/cancelled trigger. Never repair an
+// IN_PROGRESS or pending-intent state automatically: its server outcome may
+// be uncertain and must remain fail-closed.
+bool V29_RepairRejectedM5Snapshot(const int direction)
+{
+   const int side=V28_DirectionIndex(direction);
+   if(side<0 || side>1)
+      return false;
+   if(g_entry_status_by_direction[side]!=V28_ENTRY_REJECTED)
+      return true;
+
+   const ulong old_id=g_m5_by_direction[side].m5_setup_id;
+   if(g_pending_entry_signal_time_by_direction[side]>0)
+   {
+      V29_LogTradingEvent(InpSymbol,old_id,direction,PERIOD_M5,
+         "M5_STATE_RECOVERY","BLOCKED",
+         "Rejected snapshot still contains a pending execution timestamp",
+         "manual reconciliation required; no automatic reset");
+      V28_BlockNewEntries("Rejected M5 snapshot contains a pending execution timestamp; execution outcome is uncertain");
+      return false;
+   }
+
+   const V28_M5State old_state=g_m5_by_direction[side].state;
+   if(old_state==V28_M5_SIGNAL_CONFIRMED ||
+      old_state==V28_M5_CANCELLED ||
+      old_state==V28_M5_INACTIVE)
+   {
+      const datetime now=TimeCurrent();
+      if(now<=0 || now<=g_m5_by_direction[side].activation_time)
+      {
+         V28_BlockNewEntries("Cannot safely re-arm a legacy rejected M5 snapshot: server clock/activation is invalid");
+         return false;
+      }
+      const ulong new_id=V29_CreateM5SetupId(now,direction);
+      if(new_id==0 || new_id==old_id)
+      {
+         V28_BlockNewEntries("Cannot create a distinct M5 setup while repairing a rejected snapshot");
+         return false;
+      }
+      V28_ResetM5Trigger(g_m5_by_direction[side],InpSymbol,
+                         new_id,direction,now);
+   }
+
+   g_entry_status_by_direction[side]=V28_ENTRY_UNPROCESSED;
+   g_pending_entry_signal_time_by_direction[side]=0;
+   if(!V29_SaveM5TriggerSnapshot(g_m5_by_direction[side],
+         g_entry_status_by_direction[side],
+         g_entry_count_by_direction[side],
+         g_last_entry_signal_time_by_direction[side],
+         g_pending_entry_signal_time_by_direction[side]))
+   {
+      V28_BlockNewEntries("Legacy rejected M5 snapshot repair could not be persisted");
+      return false;
+   }
+
+   V29_LogTradingEvent(InpSymbol,old_id,direction,PERIOD_M5,
+      "M5_STATE_RECOVERY","INFORMATION",
+      "Legacy REJECTED status repaired without replaying a rejected signal",
+      StringFormat("new_setup=%I64u | trigger_state=%d",
+         g_m5_by_direction[side].m5_setup_id,
+         (int)g_m5_by_direction[side].state));
+   return true;
+}
+
 bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
                                    const int direction,
                                    const datetime pending_time,
@@ -8363,6 +8428,8 @@ int OnInit()
             (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
             g_m5_by_direction[side].m5_setup_id,
             (int)g_m5_by_direction[side].state);
+         if(!V29_RepairRejectedM5Snapshot(direction))
+            V28_BlockNewEntries("Legacy M5 rejected-state recovery failed");
       }
       else
       {
