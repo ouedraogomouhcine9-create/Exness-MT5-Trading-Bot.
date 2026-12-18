@@ -6421,20 +6421,36 @@ bool V28_GetClosedATR(const string symbol,
 {
    value=0.0;
    if(period<2) return false;
+   ResetLastError();
    const int handle=iATR(symbol,timeframe,period);
-   if(handle==INVALID_HANDLE) return false;
+   if(handle==INVALID_HANDLE)
+   {
+      PrintFormat("V29 ATR DATA ERROR | %s | TF=%d | period=%d | handle invalid | error=%d",
+                  symbol,(int)timeframe,period,GetLastError());
+      return false;
+   }
    const int shift=(g_v29_analysis_cutoff>0 ?
       V29_GetAnalysisShift(symbol,timeframe) : 1);
    if(shift<0)
    {
+      PrintFormat("V29 ATR ALIGNMENT ERROR | %s | TF=%d | cutoff=%s",
+                  symbol,(int)timeframe,
+                  TimeToString(g_v29_analysis_cutoff,TIME_DATE|TIME_SECONDS));
       IndicatorRelease(handle);
       return false;
    }
    double buffer[];
    ArraySetAsSeries(buffer,true);
+   ResetLastError();
    const int copied=CopyBuffer(handle,0,shift,1,buffer);
+   const int copy_error=GetLastError();
    IndicatorRelease(handle);
-   if(copied!=1 || buffer[0]<=0.0) return false;
+   if(copied!=1 || buffer[0]<=0.0)
+   {
+      PrintFormat("V29 ATR DATA ERROR | %s | TF=%d | shift=%d | copied=%d | error=%d",
+                  symbol,(int)timeframe,shift,copied,copy_error);
+      return false;
+   }
    value=buffer[0];
    return true;
 }
@@ -7256,7 +7272,27 @@ bool V29_GetNextClosedBarAfter(const string symbol,
       return false;
    const int cursor_shift=iBarShift(symbol,timeframe,last_processed,true);
    if(cursor_shift<2)
+   {
+      // A missing/too-recent cursor is a data-history problem, not a normal
+      // "no new bar" condition. Keep the cursor unchanged and report it
+      // periodically so the engine can retry after history synchronization.
+      static datetime last_cursor_warning=0;
+      static int last_warned_timeframe=-1;
+      const datetime warning_time=TimeCurrent();
+      if(last_warned_timeframe!=(int)timeframe ||
+         last_cursor_warning==0 ||
+         warning_time-last_cursor_warning>=60)
+      {
+         PrintFormat("V29 CURSOR HISTORY ERROR | %s | TF=%d | cursor=%s | latest_closed=%s | shift=%d | history must synchronize; cursor not advanced",
+            symbol,(int)timeframe,
+            TimeToString(last_processed,TIME_DATE|TIME_MINUTES),
+            TimeToString(latest_closed,TIME_DATE|TIME_MINUTES),
+            cursor_shift);
+         last_cursor_warning=warning_time;
+         last_warned_timeframe=(int)timeframe;
+      }
       return false;
+   }
    const int next_shift=cursor_shift-1;
    if(next_shift<1)
       return false;
