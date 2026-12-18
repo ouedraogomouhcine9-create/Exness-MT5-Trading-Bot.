@@ -6664,10 +6664,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
       InpM5PivotSize,InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
       InpM5MinSweepATR,InpM5MinWickRangeRatio,InpM5MinReclaimATR,
-      (InpM5TriggerExpiryMode==V29_M5_EXPIRY_012_BARS ?
-         InpM5TriggerExpiryBars_012 :
-       (InpM5TriggerExpiryMode==V29_M5_EXPIRY_036_BARS ?
-         InpM5TriggerExpiryBars_036 : InpM5TriggerExpiryBars_024)),
+      InpM5TriggerExpiryBars,
       g_m5);
 
    // A failed secondary pivot-history read must not consume this M5 candle.
