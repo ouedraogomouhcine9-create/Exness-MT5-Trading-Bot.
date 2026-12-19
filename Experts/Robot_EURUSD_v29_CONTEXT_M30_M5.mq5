@@ -1,5 +1,5 @@
 #property strict
-#property version "1.339"
+#property version "1.340"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -1940,6 +1940,42 @@ bool V28_M5_GetLatestPivotBefore(const string symbol,
 }
 
 // Process exactly one CLOSED M5 bar per call.
+bool V28_M5_PivotHasMinimumSwing(const string symbol,
+                                  const V28_SwingPoint &pivot,
+                                  const int pivot_size,
+                                  const int lookback,
+                                  const double min_swing_atr,
+                                  const double atr_m5,
+                                  string &reason)
+{
+   reason="";
+   if(symbol=="" || pivot.pivot_time<=0 || pivot.confirmation_time<=0 ||
+      pivot_size<1 || lookback<30 || min_swing_atr<0.0 || atr_m5<=0.0)
+   {
+      reason="Invalid pivot-quality inputs";
+      return false;
+   }
+   if(min_swing_atr<=0.0) return true;
+
+   V28_SwingPoint previous_opposite;
+   if(!V28_M5_GetLatestPivotBefore(symbol,!pivot.is_high,pivot_size,
+         lookback,1,pivot.pivot_time,pivot.confirmation_time,
+         previous_opposite))
+   {
+      reason="No confirmed opposite pivot available to measure swing quality";
+      return false;
+   }
+
+   const double swing_atr=MathAbs(pivot.price-previous_opposite.price)/atr_m5;
+   if(swing_atr<min_swing_atr)
+   {
+      reason=StringFormat("Pivot rejected as insignificant (swing=%.3f ATR; minimum=%.3f ATR)",
+                          swing_atr,min_swing_atr);
+      return false;
+   }
+   return true;
+}
+
 bool V28_ProcessM5Trigger(const string symbol,
                           const ulong active_m5_setup_id,
                           const int direction,
@@ -1947,6 +1983,7 @@ bool V28_ProcessM5Trigger(const string symbol,
                           const datetime fresh_pivot_after,
                           const MqlRates &closed_bar,
                           const int pivot_size,
+                          const int internal_pivot_size,
                           const int lookback,
                           const double atr_m5,
                           const double break_buffer_atr,
@@ -1958,7 +1995,7 @@ bool V28_ProcessM5Trigger(const string symbol,
 {
    if(symbol=="" || active_m5_setup_id==0 ||
       (direction!=1 && direction!=-1) ||
-      pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
+      pivot_size<1 || internal_pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
       break_buffer_atr<0.0 || min_sweep_atr<0.0 ||
       min_wick_range_ratio<0.0 || min_wick_range_ratio>1.0 ||
       min_reclaim_atr<0.0 || expiry_bars<1)
@@ -2077,7 +2114,7 @@ bool V28_ProcessM5Trigger(const string symbol,
       {
          // Buy: wait for a confirmed higher low. Sell: wait for a lower high.
          const bool have_corrective=V28_M5_GetLastTwoPivotsConfirmedAt(
-            symbol,(direction==-1),pivot_size,lookback,
+            symbol,(direction==-1),internal_pivot_size,lookback,
             closed_bar.time,corrective,previous_corrective);
          const bool is_valid_hl_lh=(have_corrective ?
             (direction==1 ?
@@ -2092,7 +2129,7 @@ bool V28_ProcessM5Trigger(const string symbol,
             // the HL (buy), or internal low before the LH (sell).
             V28_SwingPoint internal_pivot;
             const bool have_internal=V28_M5_GetLatestPivotBefore(
-               symbol,(direction==1),pivot_size,lookback,
+               symbol,(direction==1),internal_pivot_size,lookback,
                trigger.wick_time,corrective.pivot_time,
                closed_bar.time,internal_pivot);
             if(have_internal)
@@ -2149,29 +2186,39 @@ bool V28_ProcessM5Trigger(const string symbol,
 
    if(have_direct_pivot &&
       direct_pivot.confirmation_time>fresh_pivot_after &&
-      direct_pivot.confirmation_time<=closed_bar.time &&
-      !V28_M5_PivotConsumed(symbol,want_direct_high,direct_pivot.price,
-                            direct_pivot.shift,pivot_size,lookback))
+      direct_pivot.confirmation_time<=closed_bar.time)
    {
-      direct_pivot_usable=true;
-      trigger.trigger_level=direct_pivot.price;
-      trigger.pivot_reference_time=direct_pivot.pivot_time;
-      trigger.pivot_reference_price=direct_pivot.price;
-      trigger.pivot_reference_type=(want_direct_high ? 1 : -1);
-      trigger.state=V28_M5_WATCH_BREAK;
-
-      // Direct path: a closed candle must break the latest confirmed pivot.
-      if((direction==1 && closed_bar.close>direct_pivot.price+buffer) ||
-         (direction==-1 && closed_bar.close<direct_pivot.price-buffer))
+      string pivot_quality_reason;
+      const bool quality_ok=V28_M5_PivotHasMinimumSwing(
+         symbol,direct_pivot,pivot_size,lookback,
+         InpM5MinPivotSwingATR,atr_m5,pivot_quality_reason);
+      const bool not_consumed=(quality_ok &&
+         !V28_M5_PivotConsumed(symbol,want_direct_high,direct_pivot.price,
+                               direct_pivot.shift,pivot_size,lookback));
+      if(not_consumed)
       {
-         trigger.state=V28_M5_SIGNAL_CONFIRMED;
-         trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
-         trigger.signal_close=closed_bar.close;
-         trigger.reason=(direction==1 ?
-            "Bullish direct M5 close-break confirmed" :
-            "Bearish direct M5 close-break confirmed");
-         return true;
+         direct_pivot_usable=true;
+         trigger.trigger_level=direct_pivot.price;
+         trigger.pivot_reference_time=direct_pivot.pivot_time;
+         trigger.pivot_reference_price=direct_pivot.price;
+         trigger.pivot_reference_type=(want_direct_high ? 1 : -1);
+         trigger.state=V28_M5_WATCH_BREAK;
+
+         // Direct path: a closed candle must break the latest confirmed pivot.
+         if((direction==1 && closed_bar.close>direct_pivot.price+buffer) ||
+            (direction==-1 && closed_bar.close<direct_pivot.price-buffer))
+         {
+            trigger.state=V28_M5_SIGNAL_CONFIRMED;
+            trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
+            trigger.signal_close=closed_bar.close;
+            trigger.reason=(direction==1 ?
+               "Bullish direct M5 close-break confirmed" :
+               "Bearish direct M5 close-break confirmed");
+            return true;
+         }
       }
+      else if(!quality_ok)
+         trigger.reason=pivot_quality_reason;
    }
 
    // Independent liquidity-sweep path. A BUY sweeps a confirmed low and
@@ -2185,10 +2232,21 @@ bool V28_ProcessM5Trigger(const string symbol,
       closed_bar.time,sweep_pivot);
    if(have_sweep_pivot &&
       sweep_pivot.confirmation_time>fresh_pivot_after &&
-      sweep_pivot.confirmation_time<=closed_bar.time &&
-      !V28_M5_PivotConsumed(symbol,want_sweep_high,sweep_pivot.price,
-                            sweep_pivot.shift,pivot_size,lookback))
+      sweep_pivot.confirmation_time<=closed_bar.time)
    {
+      string sweep_quality_reason;
+      const bool sweep_quality_ok=V28_M5_PivotHasMinimumSwing(
+         symbol,sweep_pivot,pivot_size,lookback,
+         InpM5MinPivotSwingATR,atr_m5,sweep_quality_reason);
+      const bool sweep_not_consumed=(sweep_quality_ok &&
+         !V28_M5_PivotConsumed(symbol,want_sweep_high,sweep_pivot.price,
+                               sweep_pivot.shift,pivot_size,lookback));
+      if(!sweep_not_consumed)
+      {
+         if(!sweep_quality_ok) trigger.reason=sweep_quality_reason;
+      }
+      else
+      {
       const double candle_range=closed_bar.high-closed_bar.low;
       if(candle_range>0.0 && direction==1 &&
          closed_bar.low<sweep_pivot.price &&
@@ -2251,6 +2309,7 @@ bool V28_ProcessM5Trigger(const string symbol,
          trigger.reason=StringFormat(
             "SELL sweep rejected by filters (sweep=%.3f ATR, upper_wick=%.2f, reclaim=%.3f ATR)",
             sweep_distance/atr_m5,wick_ratio,reclaim_distance/atr_m5);
+      }
       }
    }
 
@@ -5001,7 +5060,9 @@ input int    InpH4PivotLeft=3;
 input int    InpH4PivotRight=3;
 input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
-input int    InpM5PivotSize=2; // Cahier maître 15 Dec: 2/2 priority variant; compare 3/3 and 5/5 without declaring a winner
+input int    InpM5PivotSize=2; // Pivots structurels 2/2 ; comparer 3/3 et 5/5 sans déclarer de gagnant
+input int    InpM5InternalPivotSize=1; // Pivots internes distincts pour la confirmation après balayage
+input double InpM5MinPivotSwingATR=0.25; // Filtre qualité : amplitude minimale entre pivots opposés
 input int    InpStructureLookback=240;
 input int    InpM5TriggerExpiryBars=24; // Expiration M5 unique : 24 bougies = 2 heures
 input double InpM5BreakBufferATR=0.10;
@@ -6661,7 +6722,7 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    const bool signal_confirmed=V28_ProcessM5Trigger(
       InpSymbol,g_m5.m5_setup_id,direction,activation,
       fresh_pivot_after,bar,
-      InpM5PivotSize,InpStructureLookback,atr_m5,
+      InpM5PivotSize,InpM5InternalPivotSize,InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
       InpM5MinSweepATR,InpM5MinWickRangeRatio,InpM5MinReclaimATR,
       InpM5TriggerExpiryBars,
@@ -6748,6 +6809,7 @@ int OnInit()
       InpMaxDeviationPoints<0 ||
       InpH4PivotLeft<1 || InpH4PivotRight<1 ||
       InpH1PivotSize<1 || InpM30PivotSize<1 || InpM5PivotSize<1 ||
+      InpM5InternalPivotSize<1 || InpM5MinPivotSwingATR<0.0 ||
       InpStructureLookback<60 ||
       InpM5BreakBufferATR<0.0 ||
       InpM5MinSweepATR<0.0 ||
