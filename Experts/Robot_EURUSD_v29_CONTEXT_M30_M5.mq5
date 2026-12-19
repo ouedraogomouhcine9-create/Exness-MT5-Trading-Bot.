@@ -9,9 +9,10 @@ current V29 specification below.
 ACTIVE V29: H4/H1/M30 provide context only and never activate, delay, or veto
 an M5 entry. M5 independently trades BUY/SELL using two paths: a confirmed
 pivot close-break, or opposite-side liquidity sweep -> reclaim -> confirmed
-HL/LH -> internal structure break. Default risk is 1.00% per trade, adjustable
-from 0.01% to 20.00%; aggregate cap is automatic (risk x max positions) unless
-manually configured. Lot sizing compounds with current ACCOUNT_EQUITY. V28 remains untouched.
+HL/LH -> internal structure break. Demo-only experimental risk defaults to
+20.00% per position; aggregate cap is automatic (risk x max positions), giving
+60.00% with three positions. Lot sizing compounds with current ACCOUNT_EQUITY.
+A hard demo-account guard blocks every entry on real accounts. V28 remains untouched.
 */
 #define EA_MAGIC_NUMBER 2026120801
 
@@ -5047,9 +5048,9 @@ enum V29_M30RetestToleranceMode
 
 input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
-input double InpRiskPercent=1.00; // Per-trade risk: configurable from 0.01% to 20.00%
-input double InpAggregateRiskCapPercent=0.00; // 0 = automatic (risk x max positions); otherwise explicit cap, up to 100%
-input int    InpMaxOpenPositions=3; // Point 18: three concurrent EA positions by default
+input double InpRiskPercent=20.00; // DEMO EXPERIMENT ONLY: 20% of current equity per position; live entries are blocked
+input double InpAggregateRiskCapPercent=0.00; // 0 = automatic; 20% x 3 positions = 60% aggregate demo risk
+input int    InpMaxOpenPositions=3; // DEMO EXPERIMENT ONLY: maximum three concurrent EA positions
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=20.0; // provisional 2.0-pip ceiling for the reported Standard-account spread; validate on demo
 input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
