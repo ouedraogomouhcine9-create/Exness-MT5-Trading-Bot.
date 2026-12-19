@@ -5378,7 +5378,10 @@ void V28_LogTemporaryEntryBlock(const string reason)
 // request has been sent. Preserve the signal for retry if this save works.
 bool V28_KeepSignalPendingForRetry(const string reason)
 {
+   // No request is pending at the server. Clear the IN_PROGRESS timestamp
+   // when returning this signal to the retryable UNPROCESSED state.
    g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+   g_pending_entry_signal_time=0;
    if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
          g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
    {
