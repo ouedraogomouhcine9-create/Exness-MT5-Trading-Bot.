@@ -1812,7 +1812,10 @@ bool V28_M5_GetLatestPivot(const string symbol,
 
    MqlRates rates[];
    if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+   {
+      g_v29_m5_history_wait=true;
       return false;
+   }
 
    const int last_shift=ArraySize(rates)-pivot_size-1;
    for(int shift=pivot_size+1;shift<=last_shift;shift++)
@@ -1854,7 +1857,10 @@ bool V28_M5_GetLastTwoPivotsConfirmedAt(const string symbol,
 
    MqlRates rates[];
    if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+   {
+      g_v29_m5_history_wait=true;
       return false;
+   }
 
    int found=0;
    const int last_shift=ArraySize(rates)-pivot_size-1;
@@ -1910,7 +1916,10 @@ bool V28_M5_GetLatestPivotBefore(const string symbol,
 
    MqlRates rates[];
    if(!V28_LoadRates(symbol,PERIOD_M5,lookback,rates))
+   {
+      g_v29_m5_history_wait=true;
       return false;
+   }
 
    const int last_shift=ArraySize(rates)-pivot_size-1;
    for(int shift=pivot_size+1;shift<=last_shift;shift++)
@@ -2039,6 +2048,42 @@ bool V28_ProcessM5Trigger(const string symbol,
    // resets the corrective structure and its internal break level.
    if(trigger.state==V28_M5_POST_WICK)
    {
+      // Keep the direct-break path active while the independent sweep path
+      // is waiting for its corrective HL/LH. Do not reuse trigger_level:
+      // that field belongs to the sweep path during POST_WICK.
+      V28_SwingPoint parallel_direct_pivot;
+      const bool have_parallel_direct=V28_M5_GetLatestPivot(
+         symbol,(direction==1),pivot_size,lookback,
+         closed_bar.time,parallel_direct_pivot);
+      if(have_parallel_direct &&
+         parallel_direct_pivot.confirmation_time>fresh_pivot_after &&
+         parallel_direct_pivot.confirmation_time<=closed_bar.time)
+      {
+         string parallel_quality_reason;
+         const bool parallel_quality_ok=V28_M5_PivotHasMinimumSwing(
+            symbol,parallel_direct_pivot,pivot_size,lookback,
+            min_pivot_swing_atr,atr_m5,parallel_quality_reason);
+         const bool parallel_not_consumed=(parallel_quality_ok &&
+            !V28_M5_PivotConsumed(symbol,(direction==1),
+               parallel_direct_pivot.price,parallel_direct_pivot.shift,
+               pivot_size,lookback));
+         const double parallel_buffer=break_buffer_atr*atr_m5;
+         if(parallel_not_consumed &&
+            ((direction==1 &&
+              closed_bar.close>parallel_direct_pivot.price+parallel_buffer) ||
+             (direction==-1 &&
+              closed_bar.close<parallel_direct_pivot.price-parallel_buffer)))
+         {
+            trigger.state=V28_M5_SIGNAL_CONFIRMED;
+            trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
+            trigger.signal_close=closed_bar.close;
+            trigger.reason=(direction==1 ?
+               "Direct M5 pivot breakout confirmed while sweep path was active" :
+               "Direct M5 pivot breakdown confirmed while sweep path was active");
+            return true;
+         }
+      }
+
       // Marker 2 identifies the corrected opposite-side sweep semantics.
       // Older POST_WICK snapshots used the opposite pivot and are safely
       // re-armed rather than interpreted under the new rules.
