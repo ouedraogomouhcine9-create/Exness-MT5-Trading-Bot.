@@ -3644,6 +3644,7 @@ struct V29_ExecutionIntent
    double stop_loss;
    double take_profit;
    double worst_fill_price;
+   double request_price; // Exact quote submitted to OrderSend; zero only for legacy snapshots.
    double max_risk_money;
    double aggregate_cap_percent;
    int tp_mode;
@@ -3670,17 +3671,18 @@ bool V29_SaveExecutionIntent(const V29_ExecutionIntent &intent)
    if(intent.symbol=="" || intent.setup_id==0 || intent.signal_time<=0 ||
       (intent.direction!=1 && intent.direction!=-1) ||
       intent.volume<=0.0 || intent.stop_loss<=0.0 ||
-      intent.worst_fill_price<=0.0 || intent.max_risk_money<=0.0 ||
+      intent.worst_fill_price<=0.0 || intent.request_price<0.0 ||
+      intent.max_risk_money<=0.0 ||
       intent.aggregate_cap_percent<=0.0 || intent.aggregate_cap_percent>100.0 ||
       intent.created_at<=0 ||
       intent.state<V29_INTENT_PREPARED ||
       intent.state>V29_INTENT_UNCERTAIN)
       return false;
    const string body=StringFormat(
-      "%s|%I64u|%I64d|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g|%I64d|%I64u|%I64u|%u|%d",
+      "%s|%I64u|%I64d|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g|%I64d|%I64u|%I64u|%u|%d",
       intent.symbol,intent.setup_id,(long)intent.signal_time,intent.direction,
       intent.volume,intent.stop_loss,intent.take_profit,
-      intent.worst_fill_price,intent.max_risk_money,intent.aggregate_cap_percent,
+      intent.worst_fill_price,intent.request_price,intent.max_risk_money,intent.aggregate_cap_percent,
       intent.tp_mode,intent.be_trigger_r,
       (intent.trailing_enabled ? 1 : 0),intent.trailing_atr_multiple,
       (long)intent.created_at,intent.order_ticket,intent.deal_ticket,
@@ -3699,7 +3701,8 @@ int V29_LoadExecutionIntent(const string symbol,
       V29_IntentFileName(symbol,setup_id,signal_time),body);
    if(status!=1) return status;
    string fields[];
-   if(StringSplit(body,'|',fields)!=19 || fields[0]!=symbol ||
+   const int count=StringSplit(body,'|',fields);
+   if((count!=19 && count!=20) || fields[0]!=symbol ||
       (ulong)StringToInteger(fields[1])!=setup_id ||
       (datetime)StringToInteger(fields[2])!=signal_time)
    {
@@ -3707,6 +3710,7 @@ int V29_LoadExecutionIntent(const string symbol,
       g_v29_persistence_reason="Execution-intent snapshot fields or identity are invalid";
       return -1;
    }
+   const bool has_request_price=(count==20);
    intent.symbol=fields[0];
    intent.setup_id=(ulong)StringToInteger(fields[1]);
    intent.signal_time=(datetime)StringToInteger(fields[2]);
@@ -3715,20 +3719,23 @@ int V29_LoadExecutionIntent(const string symbol,
    intent.stop_loss=StringToDouble(fields[5]);
    intent.take_profit=StringToDouble(fields[6]);
    intent.worst_fill_price=StringToDouble(fields[7]);
-   intent.max_risk_money=StringToDouble(fields[8]);
-   intent.aggregate_cap_percent=StringToDouble(fields[9]);
-   intent.tp_mode=(int)StringToInteger(fields[10]);
-   intent.be_trigger_r=StringToDouble(fields[11]);
-   intent.trailing_enabled=(StringToInteger(fields[12])!=0);
-   intent.trailing_atr_multiple=StringToDouble(fields[13]);
-   intent.created_at=(datetime)StringToInteger(fields[14]);
-   intent.order_ticket=(ulong)StringToInteger(fields[15]);
-   intent.deal_ticket=(ulong)StringToInteger(fields[16]);
-   intent.retcode=(uint)StringToInteger(fields[17]);
-   intent.state=(int)StringToInteger(fields[18]);
+   intent.request_price=(has_request_price ? StringToDouble(fields[8]) : 0.0);
+   const int offset=(has_request_price ? 1 : 0);
+   intent.max_risk_money=StringToDouble(fields[8+offset]);
+   intent.aggregate_cap_percent=StringToDouble(fields[9+offset]);
+   intent.tp_mode=(int)StringToInteger(fields[10+offset]);
+   intent.be_trigger_r=StringToDouble(fields[11+offset]);
+   intent.trailing_enabled=(StringToInteger(fields[12+offset])!=0);
+   intent.trailing_atr_multiple=StringToDouble(fields[13+offset]);
+   intent.created_at=(datetime)StringToInteger(fields[14+offset]);
+   intent.order_ticket=(ulong)StringToInteger(fields[15+offset]);
+   intent.deal_ticket=(ulong)StringToInteger(fields[16+offset]);
+   intent.retcode=(uint)StringToInteger(fields[17+offset]);
+   intent.state=(int)StringToInteger(fields[18+offset]);
    if((intent.direction!=1 && intent.direction!=-1) ||
       intent.volume<=0.0 || intent.stop_loss<=0.0 ||
-      intent.worst_fill_price<=0.0 || intent.max_risk_money<=0.0 ||
+      intent.worst_fill_price<=0.0 || intent.request_price<0.0 ||
+      intent.max_risk_money<=0.0 ||
       intent.aggregate_cap_percent<=0.0 || intent.aggregate_cap_percent>100.0 ||
       intent.created_at<=0 ||
       intent.state<V29_INTENT_PREPARED ||
@@ -3755,6 +3762,62 @@ bool V29_AddUniqueIntentOrder(const ulong ticket,
    return true;
 }
 
+bool V29_IntentOrderFieldsMatch(const double volume,
+                                  const double order_price,
+                                  const double stop_loss,
+                                  const double take_profit,
+                                  const string comment,
+                                  const datetime setup_time,
+                                  const V29_ExecutionIntent &intent,
+                                  const string expected_comment,
+                                  const datetime from_time)
+{
+   if(setup_time<from_time || setup_time>TimeCurrent())
+      return false;
+   if(comment==expected_comment)
+      return true;
+
+   // A changed broker comment is accepted only when the persisted request
+   // quote and every independent order attribute identify this intent.
+   if(intent.request_price<=0.0 || volume<=0.0 || order_price<=0.0 ||
+      stop_loss<=0.0 || take_profit<=0.0)
+      return false;
+   const double point=SymbolInfoDouble(intent.symbol,SYMBOL_POINT);
+   const double tick_size=SymbolInfoDouble(intent.symbol,SYMBOL_TRADE_TICK_SIZE);
+   const double volume_step=SymbolInfoDouble(intent.symbol,SYMBOL_VOLUME_STEP);
+   if(point<=0.0 || volume_step<=0.0)
+      return false;
+   const double price_tolerance=MathMax(point*2.0,tick_size*2.0);
+   const double volume_tolerance=MathMax(volume_step*0.5,1.0e-8);
+   if(MathAbs(volume-intent.volume)>volume_tolerance ||
+      MathAbs(order_price-intent.request_price)>price_tolerance ||
+      MathAbs(stop_loss-intent.stop_loss)>price_tolerance ||
+      MathAbs(take_profit-intent.take_profit)>price_tolerance)
+      return false;
+   return true;
+}
+
+bool V29_HistoryOrderMatchesIntent(const ulong ticket,
+                                   const V29_ExecutionIntent &intent,
+                                   const string expected_comment,
+                                   const datetime from_time)
+{
+   if(ticket==0 ||
+      (ulong)HistoryOrderGetInteger(ticket,ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
+      HistoryOrderGetString(ticket,ORDER_SYMBOL)!=intent.symbol ||
+      (ENUM_ORDER_TYPE)HistoryOrderGetInteger(ticket,ORDER_TYPE)!=
+         (intent.direction==1 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL))
+      return false;
+   return V29_IntentOrderFieldsMatch(
+      HistoryOrderGetDouble(ticket,ORDER_VOLUME_INITIAL),
+      HistoryOrderGetDouble(ticket,ORDER_PRICE_OPEN),
+      HistoryOrderGetDouble(ticket,ORDER_SL),
+      HistoryOrderGetDouble(ticket,ORDER_TP),
+      HistoryOrderGetString(ticket,ORDER_COMMENT),
+      (datetime)HistoryOrderGetInteger(ticket,ORDER_TIME_SETUP),
+      intent,expected_comment,from_time);
+}
+
 bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
 {
    const datetime from_time=intent.created_at-30;
@@ -3773,53 +3836,60 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
    ArrayResize(candidate_orders,0);
    int candidate_count=0;
 
-   // Search active orders first.
+   // Active orders: exact comment OR a strict multi-field fallback.
    for(int i=0;i<OrdersTotal();i++)
    {
       const ulong ticket=OrderGetTicket(i);
       if(ticket==0) return false;
       if((ulong)OrderGetInteger(ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
          OrderGetString(ORDER_SYMBOL)!=intent.symbol ||
-         (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE)!=wanted ||
-         OrderGetString(ORDER_COMMENT)!=expected_comment ||
-         (datetime)OrderGetInteger(ORDER_TIME_SETUP)<from_time)
+         (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE)!=wanted)
+         continue;
+      if(!V29_IntentOrderFieldsMatch(
+         OrderGetDouble(ORDER_VOLUME_INITIAL),
+         OrderGetDouble(ORDER_PRICE_OPEN),
+         OrderGetDouble(ORDER_SL),OrderGetDouble(ORDER_TP),
+         OrderGetString(ORDER_COMMENT),
+         (datetime)OrderGetInteger(ORDER_TIME_SETUP),
+         intent,expected_comment,from_time))
          continue;
       if(!V29_AddUniqueIntentOrder(ticket,candidate_orders,candidate_count))
          return false;
    }
 
-   // Search historical orders.
+   // Historical orders are the primary recovery path after a completed fill.
    for(int i=0;i<HistoryOrdersTotal();i++)
    {
       const ulong ticket=HistoryOrderGetTicket(i);
       if(ticket==0) return false;
-      if((ulong)HistoryOrderGetInteger(ticket,ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
-         HistoryOrderGetString(ticket,ORDER_SYMBOL)!=intent.symbol ||
-         (ENUM_ORDER_TYPE)HistoryOrderGetInteger(ticket,ORDER_TYPE)!=wanted ||
-         HistoryOrderGetString(ticket,ORDER_COMMENT)!=expected_comment ||
-         (datetime)HistoryOrderGetInteger(ticket,ORDER_TIME_SETUP)<from_time)
+      if(!V29_HistoryOrderMatchesIntent(
+         ticket,intent,expected_comment,from_time))
          continue;
       if(!V29_AddUniqueIntentOrder(ticket,candidate_orders,candidate_count))
          return false;
    }
 
-   // Deals may survive even when the matching order response was not saved.
+   // A deal can identify its parent order even if its own comment was changed.
    for(int i=0;i<HistoryDealsTotal();i++)
    {
       const ulong deal=HistoryDealGetTicket(i);
       if(deal==0) return false;
       if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=EA_MAGIC_NUMBER ||
          HistoryDealGetString(deal,DEAL_SYMBOL)!=intent.symbol ||
-         HistoryDealGetString(deal,DEAL_COMMENT)!=expected_comment ||
          (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)!=wanted_deal ||
          (datetime)HistoryDealGetInteger(deal,DEAL_TIME)<from_time)
          continue;
       const ulong order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+      if(order==0 || !HistoryOrderSelect(order))
+         return false;
+      if(!V29_HistoryOrderMatchesIntent(
+         order,intent,expected_comment,from_time))
+         continue;
       if(!V29_AddUniqueIntentOrder(order,candidate_orders,candidate_count))
          return false;
    }
 
-   // Also search live positions, then link them back through their history.
+   // A live position is linked through its opening deals and their parent orders.
    for(int i=0;i<PositionsTotal();i++)
    {
       const ulong position_ticket=PositionGetTicket(i);
@@ -3827,7 +3897,6 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
       if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER ||
          PositionGetString(POSITION_SYMBOL)!=intent.symbol ||
          (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE)!=wanted_position ||
-         PositionGetString(POSITION_COMMENT)!=expected_comment ||
          (datetime)PositionGetInteger(POSITION_TIME)<from_time)
          continue;
       const ulong position_id=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
@@ -3837,14 +3906,19 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
       {
          const ulong deal=HistoryDealGetTicket(j);
          if(deal==0) return false;
-         if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==EA_MAGIC_NUMBER &&
-            HistoryDealGetString(deal,DEAL_SYMBOL)==intent.symbol &&
-            (ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)==position_id)
-         {
-            const ulong order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
-            if(!V29_AddUniqueIntentOrder(order,candidate_orders,candidate_count))
-               return false;
-         }
+         if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=EA_MAGIC_NUMBER ||
+            HistoryDealGetString(deal,DEAL_SYMBOL)!=intent.symbol ||
+            (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)!=wanted_deal ||
+            (ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)!=position_id)
+            continue;
+         const ulong order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+         if(order==0 || !HistoryOrderSelect(order))
+            return false;
+         if(!V29_HistoryOrderMatchesIntent(
+            order,intent,expected_comment,from_time))
+            continue;
+         if(!V29_AddUniqueIntentOrder(order,candidate_orders,candidate_count))
+            return false;
       }
    }
 
@@ -3852,7 +3926,7 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
       return false;
    intent.order_ticket=candidate_orders[0];
 
-   // Refresh the full history window after any HistorySelectByPosition call.
+   // Restore the full history window after HistorySelectByPosition calls.
    if(!HistorySelect(from_time,now))
       return false;
    for(int i=0;i<HistoryDealsTotal();i++)
@@ -3861,7 +3935,8 @@ bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
       if(deal==0) return false;
       if((ulong)HistoryDealGetInteger(deal,DEAL_ORDER)==intent.order_ticket &&
          (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==EA_MAGIC_NUMBER &&
-         HistoryDealGetString(deal,DEAL_SYMBOL)==intent.symbol)
+         HistoryDealGetString(deal,DEAL_SYMBOL)==intent.symbol &&
+         (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)==wanted_deal)
       {
          intent.deal_ticket=deal;
          break;
@@ -4049,6 +4124,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    intent.stop_loss=stop_loss;
    intent.take_profit=take_profit;
    intent.worst_fill_price=worst_fill_price;
+   intent.request_price=request.price;
    intent.max_risk_money=max_risk_money;
    intent.aggregate_cap_percent=aggregate_cap_percent;
    intent.tp_mode=tp_mode;
