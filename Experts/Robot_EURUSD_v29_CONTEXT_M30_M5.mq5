@@ -6730,33 +6730,52 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          plan.trailing_atr_multiple=InpTrailingATRMultiple;
          plan.revision=(long)TimeLocal();
 
-         if(plan.position_identifier==0 || plan.initial_sl<=0.0 ||
-            plan.initial_risk_distance<=0.0 ||
-            !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
+         const bool position_plan_saved=
+            (plan.position_identifier>0 && plan.initial_sl>0.0 &&
+             plan.initial_risk_distance>0.0 &&
+             V28_SavePositionPlan(EA_MAGIC_NUMBER,plan));
+         if(!position_plan_saved)
          {
-            V28_BlockNewEntries("Execution or account state uncertain");
-            Print("V29 CRITICAL: position is protected, but its management plan could not be saved. New entries blocked.");
+            // Keep the durable M5 intent IN_PROGRESS. Reconciliation can
+            // rebuild and save this plan from the confirmed server fill.
+            // Consuming the signal here would orphan the filled position's
+            // management plan and make the recovery path unreachable.
+            g_v29_unresolved_intent=true;
+            g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+                  g_entry_count,g_last_entry_signal_time,
+                  g_pending_entry_signal_time))
+               Print("V29 CRITICAL: unresolved filled-position snapshot could not be persisted.");
+            V28_StoreActiveDirection();
+            V28_BlockNewEntries("Execution or account state uncertain: filled position management plan is not persisted");
+            Print("V29 CRITICAL: position is protected, but its management plan could not be saved. Signal retained for reconciliation.");
          }
-         // Consume this exact M5 signal durably, then start a new M5 setup
-         // identity so the persistence cursor never regresses within one ID.
-         g_entry_count++;
-         if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
-               g_m5.signal_time,"M5_REARM",
-               "M5 signal consumed after confirmed market fill"))
+         else
          {
-            // The server fill is real; if its consumed-signal marker cannot
-            // be persisted, fail closed rather than risk a duplicate entry.
-            V28_BlockNewEntries("Execution or account state uncertain");
-            Print("V29 CRITICAL: filled entry signal could not be durably consumed. New entries blocked.");
+            // Consume this exact M5 signal only after its position plan is
+            // durable. Reconciliation needs the IN_PROGRESS snapshot until
+            // both the fill and its management plan are safely committed.
+            g_entry_count++;
+            if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
+                  g_m5.signal_time,"M5_REARM",
+                  "M5 signal consumed after confirmed market fill"))
+            {
+               g_v29_unresolved_intent=true;
+               V28_BlockNewEntries("Execution or account state uncertain: filled entry signal could not be durably consumed");
+               Print("V29 CRITICAL: filled entry signal could not be durably consumed. Reconciliation will retry.");
+            }
+            else
+            {
+               V29_LogTradingEvent(InpSymbol,m5_id,direction,
+                  PERIOD_M5,"ORDER_SEND","EXECUTED",execution.reason,
+                  StringFormat("position=%I64u | volume=%.2f | entries_on_setup=%d",
+                     execution.position_ticket,execution.filled_volume,g_entry_count));
+               PrintFormat("V29 execution recorded | setup=%I64u | entry_count=%d | signal=%s | %s",
+                           m5_id,g_entry_count,
+                           TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
+                           execution.reason);
+            }
          }
-         V29_LogTradingEvent(InpSymbol,m5_id,direction,
-            PERIOD_M5,"ORDER_SEND","EXECUTED",execution.reason,
-            StringFormat("position=%I64u | volume=%.2f | entries_on_setup=%d",
-               execution.position_ticket,execution.filled_volume,g_entry_count));
-         PrintFormat("V29 execution recorded | setup=%I64u | entry_count=%d | signal=%s | %s",
-                     m5_id,g_entry_count,
-                     TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
-                     execution.reason);
          }
       }
       else
