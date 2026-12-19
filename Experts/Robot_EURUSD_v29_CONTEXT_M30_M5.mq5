@@ -6765,6 +6765,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          // setup remains eligible for a later, independent M5 confirmation.
          if(execution.block_new_entries)
          {
+            // A sent/accepted request may complete after OrderSend returns.
+            // Keep the intent marked unresolved so OnTimer can reconcile it
+            // without requiring an EA or VPS restart.
+            g_v29_unresolved_intent=true;
             g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
             if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
                   g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
@@ -6887,13 +6891,15 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
 //+------------------------------------------------------------------+
 //| Position management                                              |
 //+------------------------------------------------------------------+
-void V28_ManageAllOwnedPositions()
+bool V28_ManageAllOwnedPositions()
 {
+   bool all_managed=true;
    for(int i=PositionsTotal()-1;i>=0;i--)
    {
       const ulong ticket=PositionGetTicket(i);
       if(ticket==0)
       {
+         all_managed=false;
          V28_BlockNewEntries("Execution or account state uncertain");
          continue;
       }
@@ -6903,11 +6909,13 @@ void V28_ManageAllOwnedPositions()
       string reason;
       if(!V28_ManagePosition(ticket,EA_MAGIC_NUMBER,14,reason))
       {
+         all_managed=false;
          PrintFormat("V29 position management warning | ticket=%I64u | %s",
                      ticket,reason);
          V28_BlockNewEntries("Execution or account state uncertain");
       }
    }
+   return all_managed;
 }
 
 //+------------------------------------------------------------------+
@@ -7268,10 +7276,32 @@ void OnTick()
 
 void OnTimer()
 {
-   if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
-                                            InpMaxDeviationPoints))
+   const bool safety_ok=V28_SafetySweepUnprotectedPositions(
+      EA_MAGIC_NUMBER,InpMaxDeviationPoints);
+   if(!safety_ok)
       V28_BlockNewEntries("Execution or account state uncertain");
-   V28_ManageAllOwnedPositions();
+   const bool management_ok=V28_ManageAllOwnedPositions();
+
+   // OrderSend may return PLACED before the final deal/position transactions
+   // arrive. Retry durable-intent reconciliation on a throttled timer instead
+   // of leaving the global entry gate closed until a manual restart.
+   static datetime last_reconciliation_retry=0;
+   const datetime now=TimeCurrent();
+   if(g_v29_unresolved_intent && safety_ok && management_ok &&
+      !g_v29_persistence_corrupt && now>0 &&
+      (last_reconciliation_retry<=0 ||
+       now-last_reconciliation_retry>=10))
+   {
+      last_reconciliation_retry=now;
+      if(V29_ReconcileAllPendingIntents() &&
+         g_v29_reconciliation_resolved &&
+         !g_v29_unresolved_intent &&
+         !g_v29_reconciliation_deferred &&
+         !g_v29_persistence_corrupt &&
+         V28_ClearGlobalEntryBlockAfterReconciliation())
+         g_block_new_entries=false;
+   }
+
    if(g_v29_persistence_corrupt && !g_block_new_entries)
       V28_BlockNewEntries(g_v29_persistence_reason);
 }
