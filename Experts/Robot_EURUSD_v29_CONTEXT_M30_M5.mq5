@@ -2075,6 +2075,9 @@ bool V28_ProcessM5Trigger(const string symbol,
               closed_bar.close<parallel_direct_pivot.price-parallel_buffer)))
          {
             trigger.state=V28_M5_SIGNAL_CONFIRMED;
+            trigger.pivot_reference_time=parallel_direct_pivot.pivot_time;
+            trigger.pivot_reference_price=parallel_direct_pivot.price;
+            trigger.pivot_reference_type=(direction==1 ? 1 : -1);
             trigger.signal_time=closed_bar.time+PeriodSeconds(PERIOD_M5);
             trigger.signal_close=closed_bar.close;
             trigger.reason=(direction==1 ?
@@ -2370,9 +2373,7 @@ bool V28_ProcessM5Trigger(const string symbol,
 
 // Structural stop: latest M5 pivot confirmed by signal time +/- configured ATR margin.
 // The caller freezes the returned value at signal confirmation.
-bool V28_BuildStructuralStop(const string symbol,
-                             const int direction,
-                             const datetime signal_time,
+bool V28_BuildStructuralStop(const V28_M5Trigger &trigger,
                              const int pivot_size,
                              const int lookback,
                              const double atr_m5,
@@ -2380,24 +2381,44 @@ bool V28_BuildStructuralStop(const string symbol,
                              double &stop_loss)
 {
    stop_loss=0.0;
-   if(symbol=="" || (direction!=1 && direction!=-1) ||
-      signal_time<=0 || pivot_size<1 || atr_m5<=0.0 ||
-      atr_margin<0.0)
+   const int direction=trigger.direction;
+   if(trigger.symbol=="" || (direction!=1 && direction!=-1) ||
+      trigger.signal_time<=0 || pivot_size<1 || lookback<30 ||
+      atr_m5<=0.0 || atr_margin<0.0)
       return false;
 
-   V28_SwingPoint swing;
-   if(!V28_M5_GetLatestPivot(symbol,(direction==-1),
-                             pivot_size,lookback,signal_time,swing))
+   double structural_anchor=0.0;
+   if(trigger.pivot_reference_type==2)
+   {
+      // Sweep/reclaim path: the invalidation point is the actual extreme
+      // of the qualified liquidity sweep, not an unrelated later pivot.
+      if(trigger.wick_time<=0 || trigger.wick_extreme<=0.0)
+         return false;
+      structural_anchor=trigger.wick_extreme;
+   }
+   else if(trigger.pivot_reference_type==1 ||
+           trigger.pivot_reference_type==-1)
+   {
+      // Direct breakout path: use the latest confirmed opposite-side M5
+      // pivot that was already known when the signal closed.
+      V28_SwingPoint swing;
+      if(!V28_M5_GetLatestPivot(trigger.symbol,(direction==-1),
+                                pivot_size,lookback,
+                                trigger.signal_time,swing))
+         return false;
+      structural_anchor=swing.price;
+   }
+   else
       return false;
 
-   const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
-   const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
-   if(tick_size<=0.0 || digits<0)
+   const double tick_size=SymbolInfoDouble(trigger.symbol,SYMBOL_TRADE_TICK_SIZE);
+   const int digits=(int)SymbolInfoInteger(trigger.symbol,SYMBOL_DIGITS);
+   if(tick_size<=0.0 || digits<0 || structural_anchor<=0.0)
       return false;
 
    double raw_stop=(direction==1 ?
-      swing.price-atr_margin*atr_m5 :
-      swing.price+atr_margin*atr_m5);
+      structural_anchor-atr_margin*atr_m5 :
+      structural_anchor+atr_margin*atr_m5);
 
    // Round outward, never inward toward the market.
    if(direction==1)
@@ -6287,8 +6308,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    double stop_loss=0.0;
-   if(!V28_BuildStructuralStop(InpSymbol,direction,
-                               g_m5.signal_time,InpM5PivotSize,
+   if(!V28_BuildStructuralStop(g_m5,InpM5PivotSize,
                                InpStructureLookback,atr_m5,
                                InpM5SL_ATR_Margin,stop_loss))
    {
