@@ -1,5 +1,5 @@
 #property strict
-#property version "1.341"
+#property version "1.342"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
