@@ -5903,23 +5903,6 @@ datetime V29_LoadBarCursor(const string symbol,
       return saved;
    }
 
-   // One-time migration from the former terminal-global cursor store.
-   const string legacy_key=V29_BarCursorKey(symbol,timeframe,direction);
-   if(GlobalVariableCheck(legacy_key))
-   {
-      const datetime legacy=(datetime)GlobalVariableGet(legacy_key);
-      if(legacy>0)
-      {
-         if(!V29_SaveBarCursor(symbol,timeframe,direction,legacy))
-         {
-            g_v29_persistence_corrupt=true;
-            g_v29_persistence_reason="Legacy bar cursor could not be migrated to durable storage";
-            return 0;
-         }
-         return legacy;
-      }
-   }
-
    // If the M5 cursor file is absent but its independent trigger snapshot
    // survived, resume from the last candle committed by that snapshot.
    if(timeframe==PERIOD_M5)
@@ -5941,6 +5924,23 @@ datetime V29_LoadBarCursor(const string symbol,
          g_v29_persistence_reason=
             "M5 cursor file is missing and recovery from trigger snapshot could not be persisted";
          return 0;
+      }
+   }
+
+   // One-time migration from the former terminal-global cursor store.
+   const string legacy_key=V29_BarCursorKey(symbol,timeframe,direction);
+   if(GlobalVariableCheck(legacy_key))
+   {
+      const datetime legacy=(datetime)GlobalVariableGet(legacy_key);
+      if(legacy>0)
+      {
+         if(!V29_SaveBarCursor(symbol,timeframe,direction,legacy))
+         {
+            g_v29_persistence_corrupt=true;
+            g_v29_persistence_reason="Legacy bar cursor could not be migrated to durable storage";
+            return 0;
+         }
+         return legacy;
       }
    }
 
