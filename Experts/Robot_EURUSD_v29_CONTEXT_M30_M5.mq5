@@ -1,5 +1,5 @@
 #property strict
-#property version "1.340"
+#property version "1.341"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -5062,16 +5062,16 @@ input int    InpH4PivotLeft=3;
 input int    InpH4PivotRight=3;
 input int    InpH1PivotSize=3;
 input int    InpM30PivotSize=3;
-input int    InpM5PivotSize=2; // Pivots structurels 2/2 ; comparer 3/3 et 5/5 sans déclarer de gagnant
-input int    InpM5InternalPivotSize=1; // Pivots internes distincts pour la confirmation après balayage
-input double InpM5MinPivotSwingATR=0.25; // Filtre qualité : amplitude minimale entre pivots opposés
+input int    InpM5PivotSize=2; // Variante 2/2 prioritaire au premier test ; comparer 3/3 et 5/5, aucun gagnant déclaré
+input int    InpM5InternalPivotSize=1; // Variante initiale interne après balayage ; profondeur à comparer en test
+input double InpM5MinPivotSwingATR=0.00; // Filtre expérimental désactivé par défaut ; 0.25 ATR à tester séparément
 input int    InpStructureLookback=240;
 input int    InpM5TriggerExpiryBars=24; // Expiration M5 unique : 24 bougies = 2 heures
 input double InpM5BreakBufferATR=0.10;
 input double InpM5MinSweepATR=0.05; // Experimental minimum distance beyond pivot
 input double InpM5MinWickRangeRatio=0.35; // Experimental minimum wick/range ratio
 input double InpM5MinReclaimATR=0.02; // Experimental close reclaim beyond pivot
-input double InpM5SL_ATR_Margin=0.20;
+input double InpM5SL_ATR_Margin=0.20; // Marge structurelle de référence du Cahier maître
 
 input bool   InpUseOptionalFVG=false;
 input double InpFVGMinimumGapATR=0.10;
