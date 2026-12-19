@@ -1,5 +1,5 @@
 #property strict
-#property version "1.345"
+#property version "1.346"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -7070,7 +7070,12 @@ int OnInit()
                                            InpMaxDeviationPoints))
       V28_BlockNewEntries("Execution or account state uncertain");
 
-   EventSetTimer(1);
+   ResetLastError();
+   if(!EventSetTimer(1))
+   {
+      PrintFormat("V29 INIT FAILED: reconciliation timer could not be started | error=%d",GetLastError());
+      return INIT_FAILED;
+   }
    PrintFormat("V29 initialized | account=%I64d | server=%s | demo_only=%s | entries_enabled=%s | magic=%I64u",
       g_account.login,g_account.server,
       (AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO ? "YES" : "NO"),
