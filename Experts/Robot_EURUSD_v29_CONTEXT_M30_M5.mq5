@@ -1984,6 +1984,7 @@ bool V28_ProcessM5Trigger(const string symbol,
                           const MqlRates &closed_bar,
                           const int pivot_size,
                           const int internal_pivot_size,
+                          const double min_pivot_swing_atr,
                           const int lookback,
                           const double atr_m5,
                           const double break_buffer_atr,
@@ -1995,7 +1996,8 @@ bool V28_ProcessM5Trigger(const string symbol,
 {
    if(symbol=="" || active_m5_setup_id==0 ||
       (direction!=1 && direction!=-1) ||
-      pivot_size<1 || internal_pivot_size<1 || lookback<30 || atr_m5<=0.0 ||
+      pivot_size<1 || internal_pivot_size<1 || min_pivot_swing_atr<0.0 ||
+      lookback<30 || atr_m5<=0.0 ||
       break_buffer_atr<0.0 || min_sweep_atr<0.0 ||
       min_wick_range_ratio<0.0 || min_wick_range_ratio>1.0 ||
       min_reclaim_atr<0.0 || expiry_bars<1)
@@ -2191,7 +2193,7 @@ bool V28_ProcessM5Trigger(const string symbol,
       string pivot_quality_reason;
       const bool quality_ok=V28_M5_PivotHasMinimumSwing(
          symbol,direct_pivot,pivot_size,lookback,
-         InpM5MinPivotSwingATR,atr_m5,pivot_quality_reason);
+         min_pivot_swing_atr,atr_m5,pivot_quality_reason);
       const bool not_consumed=(quality_ok &&
          !V28_M5_PivotConsumed(symbol,want_direct_high,direct_pivot.price,
                                direct_pivot.shift,pivot_size,lookback));
@@ -2237,7 +2239,7 @@ bool V28_ProcessM5Trigger(const string symbol,
       string sweep_quality_reason;
       const bool sweep_quality_ok=V28_M5_PivotHasMinimumSwing(
          symbol,sweep_pivot,pivot_size,lookback,
-         InpM5MinPivotSwingATR,atr_m5,sweep_quality_reason);
+         min_pivot_swing_atr,atr_m5,sweep_quality_reason);
       const bool sweep_not_consumed=(sweep_quality_ok &&
          !V28_M5_PivotConsumed(symbol,want_sweep_high,sweep_pivot.price,
                                sweep_pivot.shift,pivot_size,lookback));
@@ -6722,7 +6724,8 @@ bool V28_ProcessM5Bar(const MqlRates &bar,const double atr_m5)
    const bool signal_confirmed=V28_ProcessM5Trigger(
       InpSymbol,g_m5.m5_setup_id,direction,activation,
       fresh_pivot_after,bar,
-      InpM5PivotSize,InpM5InternalPivotSize,InpStructureLookback,atr_m5,
+      InpM5PivotSize,InpM5InternalPivotSize,InpM5MinPivotSwingATR,
+      InpStructureLookback,atr_m5,
       InpM5BreakBufferATR,
       InpM5MinSweepATR,InpM5MinWickRangeRatio,InpM5MinReclaimATR,
       InpM5TriggerExpiryBars,
