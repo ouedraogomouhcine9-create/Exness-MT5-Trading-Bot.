@@ -7333,6 +7333,13 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    double risk=0.0;
    int count=0;
    if(!V28_BuildOwnedInventory(risk,count))
-      V28_BlockNewEntries("Execution or account state uncertain");
+   {
+      // A transient inventory read failure must enter the same retry path
+      // as an uncertain order. OnTimer will reconcile both M5 directions
+      // after protection and position management become reliable again.
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: trade-transaction inventory could not be read");
+      Print("V29 WARNING: trade-transaction inventory is uncertain; periodic reconciliation has been scheduled.");
+   }
 }
 //+------------------------------------------------------------------+
