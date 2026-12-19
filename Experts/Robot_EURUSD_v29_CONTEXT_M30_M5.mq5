@@ -7306,7 +7306,8 @@ void OnTimer()
    // of leaving the global entry gate closed until a manual restart.
    static datetime last_reconciliation_retry=0;
    const datetime now=TimeCurrent();
-   if(g_v29_unresolved_intent && safety_ok && management_ok &&
+   if((g_v29_unresolved_intent || g_v29_reconciliation_deferred) &&
+      safety_ok && management_ok &&
       !g_v29_persistence_corrupt && now>0 &&
       (last_reconciliation_retry<=0 ||
        now-last_reconciliation_retry>=10))
