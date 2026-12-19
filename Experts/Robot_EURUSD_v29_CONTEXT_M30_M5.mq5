@@ -6795,6 +6795,14 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             V28_StoreActiveDirection();
             V28_BlockNewEntries("Execution or account state uncertain");
          }
+         else if(!execution.request_sent)
+         {
+            // No server order exists to reconcile. A quote/filling/OrderCheck
+            // failure before OrderSend is not a definitive server rejection.
+            // Keep the still-fresh M5 signal retryable instead of consuming it.
+            V28_KeepSignalPendingForRetry(
+               "Pre-send execution validation: "+execution.reason);
+         }
          else
          {
             if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
@@ -6804,7 +6812,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          }
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
             PERIOD_M5,"ORDER_SEND",
-            (execution.block_new_entries ? "UNCERTAIN" : "REJECTED"),
+            (execution.block_new_entries ? "UNCERTAIN" :
+             (!execution.request_sent ? "WAIT" : "REJECTED")),
             execution.reason,
             StringFormat("retcode=%u | request_sent=%s",execution.retcode,
                (execution.request_sent ? "true" : "false")));
