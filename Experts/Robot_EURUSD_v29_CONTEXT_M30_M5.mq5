@@ -5864,12 +5864,37 @@ datetime V29_LoadBarCursor(const string symbol,
          g_v29_persistence_reason="Bar cursor snapshot fields are incomplete or mismatched";
          return 0;
       }
-      const datetime saved=(datetime)StringToInteger(fields[2]);
+      datetime saved=(datetime)StringToInteger(fields[2]);
       if(saved<=0)
       {
          g_v29_persistence_corrupt=true;
          g_v29_persistence_reason="Bar cursor snapshot contains an invalid timestamp";
          return 0;
+      }
+
+      // M5 state is committed before its cursor. If the terminal stops
+      // between those durable writes, resume from the newer M5 checkpoint.
+      if(timeframe==PERIOD_M5)
+      {
+         const int side=V28_DirectionIndex(direction);
+         if(side>=0 && side<2 &&
+            g_m5_by_direction[side].last_processed_bar>saved)
+         {
+            const datetime state_cursor=
+               g_m5_by_direction[side].last_processed_bar;
+            if(!V29_SaveBarCursor(symbol,timeframe,direction,state_cursor))
+            {
+               g_v29_persistence_corrupt=true;
+               g_v29_persistence_reason=
+                  "M5 state checkpoint is newer than cursor but cursor reconciliation failed";
+               return 0;
+            }
+            PrintFormat("V29 M5 cursor reconciled from durable trigger state | direction=%s | old=%s | recovered=%s",
+               (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
+               TimeToString(saved,TIME_DATE|TIME_MINUTES),
+               TimeToString(state_cursor,TIME_DATE|TIME_MINUTES));
+            saved=state_cursor;
+         }
       }
       const int saved_shift=iBarShift(symbol,timeframe,saved,true);
       if(saved_shift<1)
@@ -5895,7 +5920,32 @@ datetime V29_LoadBarCursor(const string symbol,
       }
    }
 
-   // No file and no legacy cursor is a genuine first-start state.
+   // If the M5 cursor file is absent but its independent trigger snapshot
+   // survived, resume from the last candle committed by that snapshot.
+   if(timeframe==PERIOD_M5)
+   {
+      const int side=V28_DirectionIndex(direction);
+      if(side>=0 && side<2 &&
+         g_m5_by_direction[side].last_processed_bar>0)
+      {
+         const datetime state_cursor=
+            g_m5_by_direction[side].last_processed_bar;
+         if(V29_SaveBarCursor(symbol,timeframe,direction,state_cursor))
+         {
+            PrintFormat("V29 M5 cursor recovered from durable trigger snapshot | direction=%s | recovered=%s",
+               (direction==V28_SETUP_BUY ? "BUY" : "SELL"),
+               TimeToString(state_cursor,TIME_DATE|TIME_MINUTES));
+            return state_cursor;
+         }
+         g_v29_persistence_corrupt=true;
+         g_v29_persistence_reason=
+            "M5 cursor file is missing and recovery from trigger snapshot could not be persisted";
+         return 0;
+      }
+   }
+
+   // No durable M5 checkpoint (or genuine first-start state): start at the
+   // latest closed bar so a new setup is not backfilled with stale candles.
    const datetime latest=iTime(symbol,timeframe,1);
    if(latest>0 && V29_SaveBarCursor(symbol,timeframe,direction,latest))
       return latest;
@@ -6904,6 +6954,15 @@ int OnInit()
    {
       Print("V29 INIT FAILED: cannot select "+InpSymbol);
       return INIT_FAILED;
+   }
+
+   // OnTick events are generated for the chart symbol. Fail during startup
+   // rather than silently running an EA that cannot receive target-symbol ticks.
+   if(_Symbol!=InpSymbol)
+   {
+      PrintFormat("V29 INIT FAILED: attach this EA to the exact target chart symbol | target=%s | chart=%s",
+                  InpSymbol,_Symbol);
+      return INIT_PARAMETERS_INCORRECT;
    }
 
    if(!V28_ReadAccountIdentity(g_account))
