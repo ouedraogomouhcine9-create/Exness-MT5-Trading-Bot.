@@ -3789,8 +3789,14 @@ bool V29_IntentOrderFieldsMatch(const double volume,
       return false;
    const double price_tolerance=MathMax(point*2.0,tick_size*2.0);
    const double volume_tolerance=MathMax(volume_step*0.5,1.0e-8);
+   const bool price_within_authorized_range=
+      (intent.direction==1 ?
+         (order_price>=intent.request_price-price_tolerance &&
+          order_price<=intent.worst_fill_price+price_tolerance) :
+         (order_price<=intent.request_price+price_tolerance &&
+          order_price>=intent.worst_fill_price-price_tolerance));
    if(MathAbs(volume-intent.volume)>volume_tolerance ||
-      MathAbs(order_price-intent.request_price)>price_tolerance ||
+      !price_within_authorized_range ||
       MathAbs(stop_loss-intent.stop_loss)>price_tolerance ||
       MathAbs(take_profit-intent.take_profit)>price_tolerance)
       return false;
