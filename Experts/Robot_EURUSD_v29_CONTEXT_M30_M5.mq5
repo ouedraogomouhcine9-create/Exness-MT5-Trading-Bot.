@@ -6030,6 +6030,38 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       return true;
    }
 
+      // A confirmed fill may already have been closed by SL, TP or a manual
+      // action before a restart. If server history is reliable and no live
+      // remainder/position exists, consume the M5 signal as a completed fill;
+      // do not leave the EA permanently blocked waiting for a vanished position.
+      if(!snapshot.position_found &&
+         snapshot.filled_volume>0.0 &&
+         !partial_remainder_pending)
+      {
+         intent.state=V29_INTENT_FILLED;
+         if(!V29_SaveExecutionIntent(intent))
+         {
+            g_v29_unresolved_intent=true;
+            V28_BlockNewEntries("Execution or account state uncertain: closed-fill intent status could not be persisted");
+            return false;
+         }
+
+         const ulong m5_id=g_m5.m5_setup_id;
+         g_entry_count++;
+         if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,pending_time,
+               "ORDER_RECOVERY","Confirmed server fill recovered; no live position remains"))
+         {
+            g_v29_unresolved_intent=true;
+            V28_BlockNewEntries("Execution or account state uncertain: closed-fill M5 signal could not be committed");
+            return false;
+         }
+         g_v29_reconciliation_resolved=true;
+         PrintFormat("V29 recovered completed fill with no live position | M5_setup=%I64u | order=%I64u | signal=%s",
+            m5_id,intent.order_ticket,
+            TimeToString(pending_time,TIME_DATE|TIME_MINUTES));
+         return true;
+      }
+
    if(snapshot.state==V28_EXEC_REJECTED ||
       snapshot.state==V28_EXEC_CANCELLED)
       return V29_ConsumeRejectedIntent(intent,direction,pending_time,
