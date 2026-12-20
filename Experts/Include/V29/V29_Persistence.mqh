@@ -532,10 +532,10 @@ input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
 input double InpRiskPercent=20.00; // Reference sizing target; not an individual hard ceiling
 input double InpAggregateRiskCapPercent=60.00; // Fixed maximum aggregate EA risk across all open positions
-input int    InpMaxOpenPositions=3; // DEMO EXPERIMENT ONLY: maximum three concurrent EA positions
+input int    InpMaxOpenPositions=3; // Maximum three concurrent EA positions
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=20.0; // provisional 2.0-pip ceiling for the reported Standard-account spread; validate on demo
-input double InpMaxSpreadNewsPoints=25.0; // provisional hard ceiling; validate on live demo
+input double InpMaxSpreadNewsPoints=25.0; // Advisory spread reference during NEWS mode
 input int    InpMaxQuoteAgeSeconds=3; // provisional freshness ceiling; validate on demo
 input double InpMaxMarginFraction=0.50;
 
@@ -2089,9 +2089,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    double rechecked_risk=0.0;
    if(!V28_BuildOwnedInventory(rechecked_risk,rechecked_count))
    {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: final locked position inventory could not be read");
-      reason="Final position inventory/risk recheck is unreliable";
+      reason="Final position inventory/risk recheck is temporarily unavailable";
+      V28_KeepSignalPendingForRetry(reason);
    }
    else if(rechecked_count>=InpMaxOpenPositions)
    {
