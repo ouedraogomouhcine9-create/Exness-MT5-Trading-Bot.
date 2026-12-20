@@ -1,5 +1,5 @@
 #property strict
-#property version "1.348"
+#property version "1.349"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -762,6 +762,7 @@ struct V28_ExecutionSnapshot
    ENUM_POSITION_TYPE live_position_types[V28_MAX_EXECUTION_POSITIONS];
    double live_position_volumes[V28_MAX_EXECUTION_POSITIONS];
    double live_position_sls[V28_MAX_EXECUTION_POSITIONS];
+   ulong live_position_identifiers[V28_MAX_EXECUTION_POSITIONS];
    int live_position_count;
    string symbol;
    long magic;
@@ -1098,6 +1099,7 @@ bool V28_ReconcileOrder(const ulong order_ticket,
       }
       const int slot=snapshot.live_position_count;
       snapshot.live_position_tickets[slot]=live_ticket;
+      snapshot.live_position_identifiers[slot]=snapshot.position_identifiers[p];
       snapshot.live_position_types[slot]=live_type;
       snapshot.live_position_volumes[slot]=live_volume;
       snapshot.live_position_sls[slot]=live_sl;
@@ -5808,123 +5810,163 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
             "Previously emergency-closed fill confirmed absent after restart",false);
       if(snapshot.position_found)
       {
-         if(snapshot.live_position_ticket==0)
+         if(snapshot.live_position_count<=0)
          {
             g_v29_unresolved_intent=true;
-            V28_BlockNewEntries("Execution or account state uncertain: filled position ticket is missing");
+            V28_BlockNewEntries("Execution or account state uncertain: live position count is missing");
             return false;
          }
-
-         V28_TradeExecutionResult protection;
-         const bool protected_ok=V28_ProtectOrEmergencyClose(
-            snapshot.live_position_ticket,InpSymbol,EA_MAGIC_NUMBER,
-            intent.stop_loss,InpMaxDeviationPoints,protection);
-         if(protection.emergency_close_confirmed)
-            return V29_ConsumeRejectedIntent(intent,direction,pending_time,
-               "Recovered fill could not be protected and was emergency-closed",false);
-         if(!protected_ok || !protection.protection_confirmed)
+         double recovered_execution_risk=0.0;
+         bool position_validation_ok=true;
+         string validation_reason="";
+         int protected_live_count=0;
+         for(int p=0;p<snapshot.live_position_count;p++)
          {
-            g_v29_unresolved_intent=true;
-            V28_BlockNewEntries("Execution or account state uncertain: recovered position protection is not confirmed");
-            return false;
-         }
-
-         if(PositionSelectByTicket(snapshot.live_position_ticket))
-         {
-            const ENUM_POSITION_TYPE position_type=
-               (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+            const ulong ticket=snapshot.live_position_tickets[p];
+            const ulong identifier=snapshot.live_position_identifiers[p];
+            if(ticket==0 || identifier==0 || !PositionSelectByTicket(ticket))
+            {
+               position_validation_ok=false;
+               validation_reason="A recovered position ticket/identifier cannot be selected";
+               break;
+            }
+            if((ulong)PositionGetInteger(POSITION_IDENTIFIER)!=identifier ||
+               PositionGetString(POSITION_SYMBOL)!=InpSymbol ||
+               (ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER ||
+               (PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY ? 1 : -1)!=intent.direction)
+            {
+               position_validation_ok=false;
+               validation_reason="A recovered position identity does not match its durable intent";
+               break;
+            }
+            V28_TradeExecutionResult protection;
+            const bool protected_ok=V28_ProtectOrEmergencyClose(
+               ticket,InpSymbol,EA_MAGIC_NUMBER,intent.stop_loss,
+               InpMaxDeviationPoints,protection);
+            if(protection.emergency_close_confirmed) continue;
+            if(!protected_ok || !protection.protection_confirmed ||
+               !PositionSelectByTicket(ticket))
+            {
+               position_validation_ok=false;
+               validation_reason="A recovered position has no confirmed server-side protection: "+protection.reason;
+               break;
+            }
+            const ENUM_POSITION_TYPE position_type=(ENUM_POSITION_TYPE)
+               PositionGetInteger(POSITION_TYPE);
             const ENUM_ORDER_TYPE order_type=(position_type==POSITION_TYPE_BUY ?
                ORDER_TYPE_BUY : ORDER_TYPE_SELL);
-            if((position_type==POSITION_TYPE_BUY ? 1 : -1)!=intent.direction ||
-               (ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER ||
-               PositionGetString(POSITION_SYMBOL)!=InpSymbol ||
-               (ulong)PositionGetInteger(POSITION_IDENTIFIER)!=snapshot.position_identifier)
-            {
-               g_v29_unresolved_intent=true;
-               V28_BlockNewEntries("Execution or account state uncertain: recovered position identity does not match its intent");
-               return false;
-            }
             const double live_volume=PositionGetDouble(POSITION_VOLUME);
             const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
             const double live_sl=PositionGetDouble(POSITION_SL);
             double pnl_at_sl=0.0;
-            const bool risk_calc_ok=(live_volume>0.0 && live_entry>0.0 &&
-               live_sl>0.0 && OrderCalcProfit(order_type,InpSymbol,
-                  live_volume,live_entry,live_sl,pnl_at_sl));
-            const double actual_risk=(risk_calc_ok ? MathMax(0.0,-pnl_at_sl) : 1.0e100);
-
-            double inventory_risk=0.0;
-            int inventory_count=0;
-            string inventory_reason="";
-            const bool inventory_ok=V28_BuildOwnedInventory(
-               inventory_risk,inventory_count,inventory_reason);
-            const double equity=AccountInfoDouble(ACCOUNT_EQUITY);
-            const double aggregate_cap_money=equity*
-               intent.aggregate_cap_percent/100.0;
-            const double individual_tolerance=V29_RiskMoneyTolerance(intent.max_risk_money);
-            const double aggregate_tolerance=V29_RiskMoneyTolerance(aggregate_cap_money);
-            const bool risk_within_budget=(risk_calc_ok && inventory_ok &&
-               equity>0.0 &&
-               actual_risk<=intent.max_risk_money+individual_tolerance &&
-               inventory_risk<=aggregate_cap_money+aggregate_tolerance);
-
-            if(!risk_within_budget)
+            if(live_volume<=0.0 || live_entry<=0.0 || live_sl<=0.0 ||
+               !OrderCalcProfit(order_type,InpSymbol,live_volume,
+                  live_entry,live_sl,pnl_at_sl))
             {
-               string risk_reason="Recovered fill failed post-execution risk validation";
-               if(!risk_calc_ok)
-                  risk_reason="Actual risk at the server SL could not be calculated after restart";
-               else if(!inventory_ok)
-                  risk_reason="Owned-position risk inventory is unreliable after restart: "+inventory_reason;
-               else if(actual_risk>intent.max_risk_money+individual_tolerance)
-                  risk_reason="Recovered fill exceeds its persisted individual risk budget";
-               else if(inventory_risk>aggregate_cap_money+aggregate_tolerance)
-                  risk_reason="Recovered fill exceeds the persisted aggregate risk ceiling";
-
-               string close_reason="";
-               if(!V28_ForceClosePosition(snapshot.live_position_ticket,InpSymbol,
-                     EA_MAGIC_NUMBER,InpMaxDeviationPoints,close_reason))
-               {
-                  g_v29_unresolved_intent=true;
-                  V28_BlockNewEntries("Execution or account state uncertain: "+risk_reason+
-                     " | emergency close not confirmed | "+close_reason);
-                  return false;
-               }
-
-               double residual_risk=0.0;
-               int residual_count=0;
-               string residual_reason="";
-               const bool residual_ok=V28_BuildOwnedInventory(
-                  residual_risk,residual_count,residual_reason);
-               const bool residual_within=(residual_ok && equity>0.0 &&
-                  residual_risk<=aggregate_cap_money+aggregate_tolerance);
-               if(!residual_within)
-                  risk_reason+="; residual account risk remains uncertain: "+residual_reason;
-               return V29_ConsumeRejectedIntent(intent,direction,pending_time,
-                  risk_reason,!residual_within);
+               position_validation_ok=false;
+               validation_reason="Actual risk of one recovered position could not be calculated";
+               break;
             }
-
+            const bool sl_wrong_side=
+               (position_type==POSITION_TYPE_BUY && live_sl>=live_entry) ||
+               (position_type==POSITION_TYPE_SELL && live_sl<=live_entry);
+            if(sl_wrong_side)
+            {
+               position_validation_ok=false;
+               validation_reason="A recovered position has its server SL on the wrong side";
+               break;
+            }
+            recovered_execution_risk+=MathMax(0.0,-pnl_at_sl);
+            protected_live_count++;
+         }
+         double inventory_risk=0.0;
+         int inventory_count=0;
+         string inventory_reason="";
+         const bool inventory_ok=V28_BuildOwnedInventory(
+            inventory_risk,inventory_count,inventory_reason);
+         const double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+         const double aggregate_cap_money=equity*
+            intent.aggregate_cap_percent/100.0;
+         const double individual_tolerance=V29_RiskMoneyTolerance(intent.max_risk_money);
+         const double aggregate_tolerance=V29_RiskMoneyTolerance(aggregate_cap_money);
+         const bool risk_within_budget=(position_validation_ok && inventory_ok &&
+            equity>0.0 &&
+            recovered_execution_risk<=intent.max_risk_money+individual_tolerance &&
+            inventory_risk<=aggregate_cap_money+aggregate_tolerance);
+         if(!risk_within_budget)
+         {
+            string risk_reason=validation_reason;
+            if(risk_reason=="")
+            {
+               if(!inventory_ok)
+                  risk_reason="Owned-position risk inventory is unreliable after restart: "+inventory_reason;
+               else if(recovered_execution_risk>intent.max_risk_money+individual_tolerance)
+                  risk_reason="Combined risk of recovered positions exceeds this order's persisted risk budget";
+               else if(inventory_risk>aggregate_cap_money+aggregate_tolerance)
+                  risk_reason="Recovered execution exceeds the persisted account aggregate risk ceiling";
+               else
+                  risk_reason="Recovered execution risk validation failed";
+            }
+            bool all_closed=true;
+            string close_reason="";
+            for(int p=0;p<snapshot.live_position_count;p++)
+            {
+               const ulong ticket=snapshot.live_position_tickets[p];
+               if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+               string one_close_reason;
+               if(!V28_ForceClosePosition(ticket,InpSymbol,EA_MAGIC_NUMBER,
+                     InpMaxDeviationPoints,one_close_reason))
+               {
+                  all_closed=false;
+                  close_reason+=" | "+one_close_reason;
+               }
+            }
+            double residual_risk=0.0;
+            int residual_count=0;
+            string residual_reason="";
+            const bool residual_ok=V28_BuildOwnedInventory(
+               residual_risk,residual_count,residual_reason);
+            const bool residual_within=(residual_ok && equity>0.0 &&
+               residual_risk<=aggregate_cap_money+aggregate_tolerance);
+            if(!all_closed || !residual_within)
+            {
+               g_v29_unresolved_intent=true;
+               V28_BlockNewEntries("Execution or account state uncertain: "+risk_reason+
+                  " | emergency close/residual inventory uncertain "+close_reason+
+                  " | "+residual_reason);
+               return false;
+            }
+            return V29_ConsumeRejectedIntent(intent,direction,pending_time,
+               risk_reason,false);
+         }
+         if(protected_live_count<=0)
+            return V29_ConsumeRejectedIntent(intent,direction,pending_time,
+               "All recovered positions from this order were already closed or emergency-closed",false);
+         for(int p=0;p<snapshot.live_position_count;p++)
+         {
+            const ulong ticket=snapshot.live_position_tickets[p];
+            if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+            const ulong identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
             V28_PositionPlan plan;
-            plan.position_identifier=snapshot.position_identifier;
+            plan.position_identifier=identifier;
             plan.symbol=InpSymbol;
             plan.direction=intent.direction;
-            plan.initial_entry=snapshot.average_fill_price;
-            plan.initial_sl=intent.stop_loss;
-            plan.initial_tp=intent.take_profit;
-            plan.initial_volume=snapshot.filled_volume;
-            plan.initial_risk_distance=MathAbs(
-               plan.initial_entry-plan.initial_sl);
+            plan.initial_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+            plan.initial_sl=PositionGetDouble(POSITION_SL);
+            plan.initial_tp=PositionGetDouble(POSITION_TP);
+            plan.initial_volume=PositionGetDouble(POSITION_VOLUME);
+            plan.initial_risk_distance=MathAbs(plan.initial_entry-plan.initial_sl);
             plan.tp_mode=intent.tp_mode;
             plan.be_trigger_r=intent.be_trigger_r;
             plan.trailing_enabled=intent.trailing_enabled;
             plan.trailing_atr_multiple=intent.trailing_atr_multiple;
             plan.revision=(long)TimeLocal();
-            if(plan.position_identifier==0 ||
-               plan.initial_entry<=0.0 || plan.initial_sl<=0.0 ||
-               plan.initial_risk_distance<=0.0 ||
+            if(identifier==0 || plan.initial_entry<=0.0 ||
+               plan.initial_sl<=0.0 || plan.initial_risk_distance<=0.0 ||
                !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
             {
                g_v29_unresolved_intent=true;
-               V28_BlockNewEntries("Execution or account state uncertain: filled position plan could not be restored");
+               V28_BlockNewEntries("Execution or account state uncertain: one recovered position management plan could not be persisted");
                return false;
             }
          }
@@ -6875,107 +6917,120 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
          if(!post_fill_aggregate_ok)
          {
-            string close_reason;
-            const bool closed=V28_ForceClosePosition(
-               execution.position_ticket,InpSymbol,EA_MAGIC_NUMBER,
-               InpMaxDeviationPoints,close_reason);
-            bool residual_inventory_ok=false;
+            bool all_closed=true;
+            string close_reason="";
+            for(int p=0;p<execution.position_count;p++)
+            {
+               const ulong ticket=execution.position_tickets[p];
+               if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+               string one_close_reason;
+               if(!V28_ForceClosePosition(ticket,InpSymbol,EA_MAGIC_NUMBER,
+                     InpMaxDeviationPoints,one_close_reason))
+               {
+                  all_closed=false;
+                  close_reason+=" | "+one_close_reason;
+               }
+            }
             double residual_risk=0.0;
             int residual_count=0;
-            if(closed)
-               residual_inventory_ok=V28_BuildOwnedInventory(
-                  residual_risk,residual_count);
-
-            if(closed)
+            const bool residual_inventory_ok=all_closed &&
+               V28_BuildOwnedInventory(residual_risk,residual_count);
+            const bool residual_within=(residual_inventory_ok &&
+               residual_risk<=aggregate_cap_money+aggregate_tolerance);
+            if(all_closed && residual_within)
             {
                if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
                      g_m5.signal_time,"POST_FILL_RISK_CLOSE",
-                     "Filled position was emergency-closed after aggregate-risk verification"))
+                     "All positions from this execution were closed after aggregate-risk verification"))
                   V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
             }
             else
             {
                g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+               g_v29_unresolved_intent=true;
                if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
                      g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
                   V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
+               V28_BlockNewEntries("Post-fill aggregate risk or one emergency close remains uncertain");
             }
-            if(!closed || !residual_inventory_ok ||
-               residual_risk>aggregate_cap_money+aggregate_tolerance)
-               V28_BlockNewEntries("Post-fill aggregate risk or emergency close remains uncertain");
-
             success=false;
             PrintFormat(
-               "V29 POST-FILL AGGREGATE RISK CHECK FAILED | inventory_ok=%s | risk=%.2f | cap=%.2f | close_confirmed=%s | residual_ok=%s | residual_risk=%.2f | reason=%s",
+               "V29 POST-FILL AGGREGATE RISK CHECK FAILED | inventory_ok=%s | risk=%.2f | cap=%.2f | all_closed=%s | residual_ok=%s | residual_risk=%.2f | reason=%s",
                (post_fill_inventory_ok ? "true" : "false"),
                post_fill_aggregate_risk,aggregate_cap_money,
-               (closed ? "true" : "false"),
+               (all_closed ? "true" : "false"),
                (residual_inventory_ok ? "true" : "false"),
                residual_risk,close_reason);
          }
          else
          {
-         V28_PositionPlan plan;
-         plan.position_identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
-         plan.symbol=PositionGetString(POSITION_SYMBOL);
-         plan.direction=(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY ? 1 : -1);
-         plan.initial_entry=PositionGetDouble(POSITION_PRICE_OPEN);
-         plan.initial_sl=PositionGetDouble(POSITION_SL);
-         plan.initial_tp=PositionGetDouble(POSITION_TP);
-         plan.initial_volume=PositionGetDouble(POSITION_VOLUME);
-         plan.initial_risk_distance=MathAbs(plan.initial_entry-plan.initial_sl);
-         plan.tp_mode=(int)InpTakeProfitMode;
-         plan.be_trigger_r=InpBreakEvenTriggerR;
-         plan.trailing_enabled=InpEnableATRTrailing;
-         plan.trailing_atr_multiple=InpTrailingATRMultiple;
-         plan.revision=(long)TimeLocal();
-
-         const bool position_plan_saved=
-            (plan.position_identifier>0 && plan.initial_sl>0.0 &&
-             plan.initial_risk_distance>0.0 &&
-             V28_SavePositionPlan(EA_MAGIC_NUMBER,plan));
-         if(!position_plan_saved)
-         {
-            // Keep the durable M5 intent IN_PROGRESS. Reconciliation can
-            // rebuild and save this plan from the confirmed server fill.
-            // Consuming the signal here would orphan the filled position's
-            // management plan and make the recovery path unreachable.
-            g_v29_unresolved_intent=true;
-            g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
-            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
-                  g_entry_count,g_last_entry_signal_time,
-                  g_pending_entry_signal_time))
-               Print("V29 CRITICAL: unresolved filled-position snapshot could not be persisted.");
-            V28_StoreActiveDirection();
-            V28_BlockNewEntries("Execution or account state uncertain: filled position management plan is not persisted");
-            Print("V29 CRITICAL: position is protected, but its management plan could not be saved. Signal retained for reconciliation.");
-         }
-         else
-         {
-            // Consume this exact M5 signal only after its position plan is
-            // durable. Reconciliation needs the IN_PROGRESS snapshot until
-            // both the fill and its management plan are safely committed.
-            g_entry_count++;
-            if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
-                  g_m5.signal_time,"M5_REARM",
-                  "M5 signal consumed after confirmed market fill"))
+            bool all_position_plans_saved=true;
+            for(int p=0;p<execution.position_count;p++)
+            {
+               const ulong ticket=execution.position_tickets[p];
+               if(ticket==0 || !PositionSelectByTicket(ticket))
+               {
+                  all_position_plans_saved=false;
+                  break;
+               }
+               V28_PositionPlan plan;
+               plan.position_identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+               plan.symbol=PositionGetString(POSITION_SYMBOL);
+               plan.direction=(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY ? 1 : -1);
+               plan.initial_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+               plan.initial_sl=PositionGetDouble(POSITION_SL);
+               plan.initial_tp=PositionGetDouble(POSITION_TP);
+               plan.initial_volume=PositionGetDouble(POSITION_VOLUME);
+               plan.initial_risk_distance=MathAbs(plan.initial_entry-plan.initial_sl);
+               plan.tp_mode=(int)InpTakeProfitMode;
+               plan.be_trigger_r=InpBreakEvenTriggerR;
+               plan.trailing_enabled=InpEnableATRTrailing;
+               plan.trailing_atr_multiple=InpTrailingATRMultiple;
+               plan.revision=(long)TimeLocal();
+               if(plan.position_identifier==0 || plan.initial_sl<=0.0 ||
+                  plan.initial_risk_distance<=0.0 ||
+                  !V28_SavePositionPlan(EA_MAGIC_NUMBER,plan))
+               {
+                  all_position_plans_saved=false;
+                  break;
+               }
+            }
+            if(!all_position_plans_saved)
             {
                g_v29_unresolved_intent=true;
-               V28_BlockNewEntries("Execution or account state uncertain: filled entry signal could not be durably consumed");
-               Print("V29 CRITICAL: filled entry signal could not be durably consumed. Reconciliation will retry.");
+               g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+               if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+                     g_entry_count,g_last_entry_signal_time,
+                     g_pending_entry_signal_time))
+                  Print("V29 CRITICAL: unresolved multi-position snapshot could not be persisted.");
+               V28_StoreActiveDirection();
+               V28_BlockNewEntries("Execution or account state uncertain: at least one position management plan is not persisted");
+               Print("V29 CRITICAL: positions are protected, but not every management plan could be saved.");
             }
             else
             {
-               V29_LogTradingEvent(InpSymbol,m5_id,direction,
-                  PERIOD_M5,"ORDER_SEND","EXECUTED",execution.reason,
-                  StringFormat("position=%I64u | volume=%.2f | entries_on_setup=%d",
-                     execution.position_ticket,execution.filled_volume,g_entry_count));
-               PrintFormat("V29 execution recorded | setup=%I64u | entry_count=%d | signal=%s | %s",
-                           m5_id,g_entry_count,
-                           TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
-                           execution.reason);
+               g_entry_count++;
+               if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
+                     g_m5.signal_time,"M5_REARM",
+                     "M5 signal consumed after every position management plan was persisted"))
+               {
+                  g_v29_unresolved_intent=true;
+                  V28_BlockNewEntries("Execution or account state uncertain: filled entry signal could not be durably consumed");
+                  Print("V29 CRITICAL: filled entry signal could not be durably consumed. Reconciliation will retry.");
+               }
+               else
+               {
+                  V29_LogTradingEvent(InpSymbol,m5_id,direction,
+                     PERIOD_M5,"ORDER_SEND","EXECUTED",execution.reason,
+                     StringFormat("positions=%d | first_position=%I64u | volume=%.2f | entries_on_setup=%d",
+                        execution.position_count,execution.position_ticket,
+                        execution.filled_volume,g_entry_count));
+                  PrintFormat("V29 execution recorded | setup=%I64u | positions=%d | entry_count=%d | signal=%s | %s",
+                     m5_id,execution.position_count,g_entry_count,
+                     TimeToString(g_last_entry_signal_time,TIME_DATE|TIME_MINUTES),
+                     execution.reason);
+               }
             }
-         }
          }
       }
       else
