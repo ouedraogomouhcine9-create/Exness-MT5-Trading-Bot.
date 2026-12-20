@@ -1363,8 +1363,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    double aggregate_risk=0.0;
    if(!V28_BuildOwnedInventory(aggregate_risk,owned_count))
    {
-      Print("V29 entry blocked: EA position inventory/risk is unknown.");
-      V28_BlockNewEntries("Execution or account state uncertain");
+      g_v29_unresolved_intent=true;
+      Print("V29 entry blocked: EA position inventory/risk is temporarily unknown.");
+      V28_BlockNewEntries("Execution or account state uncertain: pre-entry position inventory could not be read");
       return false;
    }
    if(owned_count>=InpMaxOpenPositions)
@@ -1547,7 +1548,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    double rechecked_risk=0.0;
    if(!V28_BuildOwnedInventory(rechecked_risk,rechecked_count))
    {
-      V28_BlockNewEntries("Final position inventory/risk is unknown under entry lock");
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: final locked position inventory could not be read");
       reason="Final position inventory/risk recheck is unreliable";
    }
    else if(rechecked_count>=InpMaxOpenPositions)
@@ -1961,7 +1963,8 @@ bool V28_ManageAllOwnedPositions()
       if(ticket==0)
       {
          all_managed=false;
-         V28_BlockNewEntries("Execution or account state uncertain");
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: position inventory read failed during management");
          continue;
       }
       if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER)
@@ -1971,9 +1974,10 @@ bool V28_ManageAllOwnedPositions()
       if(!V28_ManagePosition(ticket,EA_MAGIC_NUMBER,14,reason))
       {
          all_managed=false;
+         g_v29_unresolved_intent=true;
          PrintFormat("V29 position management warning | ticket=%I64u | %s",
                      ticket,reason);
-         V28_BlockNewEntries("Execution or account state uncertain");
+         V28_BlockNewEntries("Execution or account state uncertain: owned position management requires retry");
       }
    }
    return all_managed;
@@ -2136,8 +2140,11 @@ int OnInit()
       V28_BlockNewEntries(g_v29_persistence_reason);
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
-                                           InpMaxDeviationPoints))
-      V28_BlockNewEntries("Execution or account state uncertain");
+                                            InpMaxDeviationPoints))
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: safety sweep requires retry");
+   }
 
    ResetLastError();
    if(!EventSetTimer(1))
@@ -2328,7 +2335,10 @@ void OnTick()
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
-      V28_BlockNewEntries("Execution or account state uncertain");
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: safety sweep requires retry");
+   }
 
    // Do not let generic history reconstruction race ahead of an unresolved
    // durable order intent. Keep server-side SL protection active; reconcile
@@ -2344,7 +2354,20 @@ void OnTimer()
    const bool safety_ok=V28_SafetySweepUnprotectedPositions(
       EA_MAGIC_NUMBER,InpMaxDeviationPoints);
    if(!safety_ok)
-      V28_BlockNewEntries("Execution or account state uncertain");
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: timer safety sweep requires retry");
+   }
+
+   double timer_inventory_risk=0.0;
+   int timer_inventory_count=0;
+   const bool inventory_ok=(safety_ok &&
+      V28_BuildOwnedInventory(timer_inventory_risk,timer_inventory_count));
+   if(safety_ok && !inventory_ok)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: timer inventory verification failed");
+   }
 
    // Resolve the durable execution intent before generic position management.
    // Otherwise a missing plan can be reconstructed with disabled BE/trailing
@@ -2352,7 +2375,7 @@ void OnTimer()
    static datetime last_reconciliation_retry=0;
    const datetime now=TimeCurrent();
    if((g_v29_unresolved_intent || g_v29_reconciliation_deferred) &&
-      safety_ok && !g_v29_persistence_corrupt && now>0 &&
+      safety_ok && inventory_ok && !g_v29_persistence_corrupt && now>0 &&
       (last_reconciliation_retry<=0 ||
        now-last_reconciliation_retry>=10))
    {
