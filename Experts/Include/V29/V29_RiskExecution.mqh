@@ -159,6 +159,55 @@ bool V28_CheckBrokerStopDistance(const string symbol,
    return true;
 }
 
+// Adapt an already calculated structural SL to the live broker distance.
+// The stop can only be extended away from market, never tightened.
+bool V28_AdjustStructuralStopForBroker(const string symbol,
+                                       const ENUM_ORDER_TYPE order_type,
+                                       const double structural_sl,
+                                       double &execution_sl,
+                                       string &reason)
+{
+   execution_sl=0.0;
+   reason="";
+   if(symbol=="" || structural_sl<=0.0 ||
+      (order_type!=ORDER_TYPE_BUY && order_type!=ORDER_TYPE_SELL))
+   { reason="Invalid structural SL adjustment inputs"; return false; }
+
+   MqlTick tick;
+   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   const double tick_size=SymbolInfoDouble(symbol,SYMBOL_TRADE_TICK_SIZE);
+   const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+   const long stops_level=SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
+   if(!SymbolInfoTick(symbol,tick) || tick.bid<=0.0 || tick.ask<=0.0 ||
+      point<=0.0 || tick_size<=0.0 || digits<0 || stops_level<0)
+   { reason="Live quote or broker stop constraints unavailable"; return false; }
+
+   const double min_distance=(double)stops_level*point+tick_size;
+   if(order_type==ORDER_TYPE_BUY)
+   {
+      const double allowed=tick.bid-min_distance;
+      if(allowed<=0.0) { reason="No valid BUY SL beyond broker minimum distance"; return false; }
+      execution_sl=NormalizeDouble(
+         MathMin(structural_sl,MathFloor(allowed/tick_size)*tick_size),digits);
+      if(execution_sl>=structural_sl || execution_sl>=tick.bid ||
+         tick.bid-execution_sl+point*1e-8<min_distance)
+      { reason="Adjusted BUY SL failed outward-only validation"; return false; }
+   }
+   else
+   {
+      const double allowed=tick.ask+min_distance;
+      execution_sl=NormalizeDouble(
+         MathMax(structural_sl,MathCeil(allowed/tick_size)*tick_size),digits);
+      if(execution_sl<=structural_sl || execution_sl<=tick.ask ||
+         execution_sl-tick.ask+point*1e-8<min_distance)
+      { reason="Adjusted SELL SL failed outward-only validation"; return false; }
+   }
+   reason=(MathAbs(execution_sl-structural_sl)>tick_size*0.1 ?
+      "Structural SL extended outward for broker minimum distance" :
+      "Structural SL already satisfies broker distance");
+   return true;
+}
+
 //+------------------------------------------------------------------+
 //| Size a position from equity risk and the exact proposed SL.      |
 //| Unknown existing risk or unreliable inventory blocks the trade. |
@@ -235,9 +284,10 @@ bool V28_CalculateRiskVolume(const string symbol,
    }
 
    decision.risk_per_lot=one_lot_loss;
-   const double permitted_risk=MathMin(
+   const double sizing_risk=MathMin(
       decision.trade_risk_budget,remaining_aggregate);
-   double raw_volume=permitted_risk/one_lot_loss;
+   const double permitted_risk=remaining_aggregate;
+   double raw_volume=sizing_risk/one_lot_loss;
 
    const double min_volume=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MIN);
    const double max_volume=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MAX);
@@ -282,23 +332,25 @@ bool V28_CalculateRiskVolume(const string symbol,
          MathAbs(entry_price-stop_loss)/point : 0.0);
       const double minimum_required_equity=(risk_percent>0.0 ?
          minimum_volume_risk/(risk_percent/100.0) : 0.0);
-      const bool exceeds_trade_budget=
-         minimum_volume_risk>decision.trade_risk_budget+
-            V29_RiskMoneyTolerance(decision.trade_risk_budget);
       const bool exceeds_aggregate_budget=
          minimum_volume_risk>remaining_aggregate+
             V29_RiskMoneyTolerance(remaining_aggregate);
-      const string rejection_class=(exceeds_trade_budget ?
-         "PERMANENT: minimum volume exceeds per-trade risk budget" :
-         (exceeds_aggregate_budget ?
-          "TEMPORARY: minimum volume exceeds remaining aggregate risk" :
-          "PERMANENT: broker minimum volume/step is inconsistent with calculated risk sizing"));
-      decision.reason=StringFormat(
-         "%s | equity=%.2f | risk_budget=%.2f | aggregate_remaining=%.2f | permitted=%.2f | min_volume=%.4f | min_volume_risk=%.2f | min_equity_for_trade_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
-         rejection_class,decision.equity,decision.trade_risk_budget,
-         remaining_aggregate,permitted_risk,min_volume,minimum_volume_risk,
-         minimum_required_equity,raw_volume,volume_step,stop_points);
-      return false;
+      if(!exceeds_aggregate_budget)
+      {
+         volume=min_volume;
+         raw_volume=min_volume;
+      }
+      else
+      {
+         const string rejection_class=
+            "TEMPORARY: broker minimum volume exceeds remaining aggregate risk";
+         decision.reason=StringFormat(
+            "%s | equity=%.2f | target_risk=%.2f | aggregate_remaining=%.2f | min_volume=%.4f | min_volume_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
+            rejection_class,decision.equity,decision.trade_risk_budget,
+            remaining_aggregate,min_volume,minimum_volume_risk,
+            raw_volume,volume_step,stop_points);
+         return false;
+      }
    }
 
    double final_profit=0.0;
@@ -310,9 +362,10 @@ bool V28_CalculateRiskVolume(const string symbol,
    }
 
    const double final_risk=MathMax(0.0,-final_profit);
-   if(final_risk<=0.0 || final_risk>permitted_risk+V29_RiskMoneyTolerance(permitted_risk))
+   if(final_risk<=0.0 || final_risk>remaining_aggregate+
+      V29_RiskMoneyTolerance(remaining_aggregate))
    {
-      decision.reason="Rounded volume exceeds permitted risk";
+      decision.reason="Rounded/minimum volume exceeds remaining aggregate risk budget";
       return false;
    }
 
