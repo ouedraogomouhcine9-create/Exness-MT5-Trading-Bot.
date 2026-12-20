@@ -2213,6 +2213,38 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else
       {
+      // Persist the full execution intent BEFORE marking the M5 setup
+      // IN_PROGRESS. A restart between these writes can therefore identify
+      // a safe pre-send state instead of creating an orphan pending signal.
+      V29_ExecutionIntent prepared_intent;
+      prepared_intent.symbol=InpSymbol;
+      prepared_intent.setup_id=m5_id;
+      prepared_intent.signal_time=g_m5.signal_time;
+      prepared_intent.direction=direction;
+      prepared_intent.volume=final_risk.volume;
+      prepared_intent.stop_loss=final_stop_loss;
+      prepared_intent.take_profit=final_tp;
+      prepared_intent.worst_fill_price=final_risk_entry;
+      prepared_intent.request_price=0.0;
+      prepared_intent.max_risk_money=final_risk.estimated_risk_money;
+      prepared_intent.aggregate_cap_percent=V29_GetEffectiveAggregateRiskCapPercent();
+      prepared_intent.tp_mode=(int)InpTakeProfitMode;
+      prepared_intent.be_trigger_r=InpBreakEvenTriggerR;
+      prepared_intent.trailing_enabled=InpEnableATRTrailing;
+      prepared_intent.trailing_atr_multiple=InpTrailingATRMultiple;
+      prepared_intent.created_at=TimeCurrent();
+      prepared_intent.order_ticket=0;
+      prepared_intent.deal_ticket=0;
+      prepared_intent.retcode=0;
+      prepared_intent.state=V29_INTENT_PREPARED_SAFE;
+      if(!V29_SaveExecutionIntent(prepared_intent))
+      {
+         V28_ReleaseEntryLock();
+         V28_LogTemporaryEntryBlock(
+            "Durable execution intent could not be prepared; no M5 IN_PROGRESS marker and no OrderSend were issued.");
+         return false;
+      }
+
       g_pending_entry_signal_time=g_m5.signal_time;
       g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
       if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
