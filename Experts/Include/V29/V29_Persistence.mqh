@@ -1027,13 +1027,42 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
    }
 
    V29_ExecutionIntent intent;
+   const bool persistence_was_corrupt=g_v29_persistence_corrupt;
    const int intent_status=V29_LoadExecutionIntent(
       InpSymbol,g_m5.m5_setup_id,pending_time,intent);
    if(intent_status!=1)
    {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: durable intent is missing or corrupt");
-      return false;
+      const bool recoverable_intent_corruption=
+         (intent_status<0 &&
+          (g_v29_persistence_reason=="Execution-intent snapshot fields or identity are invalid" ||
+           g_v29_persistence_reason=="Execution-intent snapshot failed semantic validation"));
+      const bool intent_rebuilt=
+         (intent_status==0 || recoverable_intent_corruption) &&
+         V29_RebuildExecutionIntentFromServer(
+            InpSymbol,g_m5.m5_setup_id,pending_time,direction,
+            InpAggregateRiskCapPercent,(int)InpTakeProfitMode,
+            InpBreakEvenTriggerR,InpEnableATRTrailing,
+            InpTrailingATRMultiple,intent) &&
+         V29_SaveExecutionIntent(intent);
+      if(!intent_rebuilt)
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: durable intent is missing/corrupt and no unique exact-comment server order could be rebuilt");
+         return false;
+      }
+
+      // Clear only the corruption flag created by this exact intent record.
+      // Never clear a pre-existing or unrelated persistence failure.
+      if(!persistence_was_corrupt && recoverable_intent_corruption &&
+         (g_v29_persistence_reason=="Execution-intent snapshot fields or identity are invalid" ||
+          g_v29_persistence_reason=="Execution-intent snapshot failed semantic validation"))
+      {
+         g_v29_persistence_corrupt=false;
+         g_v29_persistence_reason="";
+      }
+      PrintFormat("V29 recovered missing/corrupt execution intent from one exact server order | setup=%I64u | order=%I64u | direction=%s",
+         intent.setup_id,intent.order_ticket,
+         (direction==V28_SETUP_BUY ? "BUY" : "SELL"));
    }
 
    // PREPARED_SAFE is durably written before the M5 IN_PROGRESS snapshot.
