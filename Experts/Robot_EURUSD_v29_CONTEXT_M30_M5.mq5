@@ -4389,6 +4389,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    }
    outcome.position_ticket=(outcome.position_count>0 ?
       outcome.position_tickets[0] : 0);
+   outcome.protection_confirmed=(outcome.position_count>0);
 
    // The risk budget belongs to the submitted order as a whole. Several
    // hedging positions from partial deals share that one budget; it is not
@@ -6897,8 +6898,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          g_m5.signal_time,(int)InpTakeProfitMode,InpBreakEvenTriggerR,
          InpEnableATRTrailing,InpTrailingATRMultiple,execution);
 
-      if(success && execution.position_ticket>0 &&
-         PositionSelectByTicket(execution.position_ticket))
+      if(success && execution.position_count>0)
       {
          double post_fill_aggregate_risk=0.0;
          int post_fill_position_count=0;
