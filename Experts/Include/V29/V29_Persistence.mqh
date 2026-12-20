@@ -645,6 +645,9 @@ void V28_StoreActiveDirection()
 void V28_BlockNewEntries(const string reason)
 {
    g_block_new_entries=true;
+   // Event journaling is best-effort only. A missing journal file, lock
+   // contention, or CSV write failure must never alter this gate decision
+   // or delay any independent signal/execution path.
    V29_LogTradingEvent(InpSymbol,g_m5.m5_setup_id,g_active_setup_direction,
        PERIOD_CURRENT,"GLOBAL_GATE","BLOCKED",reason,
       "new entries disabled; open-position management remains active");
