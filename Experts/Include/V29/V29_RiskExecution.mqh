@@ -189,7 +189,7 @@ bool V28_AdjustStructuralStopForBroker(const string symbol,
       if(allowed<=0.0) { reason="No valid BUY SL beyond broker minimum distance"; return false; }
       execution_sl=NormalizeDouble(
          MathMin(structural_sl,MathFloor(allowed/tick_size)*tick_size),digits);
-      if(execution_sl>=structural_sl || execution_sl>=tick.bid ||
+      if(execution_sl>structural_sl+tick_size*0.1 || execution_sl>=tick.bid ||
          tick.bid-execution_sl+point*1e-8<min_distance)
       { reason="Adjusted BUY SL failed outward-only validation"; return false; }
    }
@@ -198,7 +198,7 @@ bool V28_AdjustStructuralStopForBroker(const string symbol,
       const double allowed=tick.ask+min_distance;
       execution_sl=NormalizeDouble(
          MathMax(structural_sl,MathCeil(allowed/tick_size)*tick_size),digits);
-      if(execution_sl<=structural_sl || execution_sl<=tick.ask ||
+      if(execution_sl<structural_sl-tick_size*0.1 || execution_sl<=tick.ask ||
          execution_sl-tick.ask+point*1e-8<min_distance)
       { reason="Adjusted SELL SL failed outward-only validation"; return false; }
    }
