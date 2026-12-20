@@ -1903,9 +1903,9 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    double aggregate_risk=0.0;
    if(!V28_BuildOwnedInventory(aggregate_risk,owned_count))
    {
-      g_v29_unresolved_intent=true;
-      Print("V29 entry blocked: EA position inventory/risk is temporarily unknown.");
-      V28_BlockNewEntries("Execution or account state uncertain: pre-entry position inventory could not be read");
+      // No new order can be risk-sized while inventory is unreadable, but
+      // this is a retryable per-attempt condition, not a persistent global lock.
+      V28_LogTemporaryEntryBlock("EA position inventory/risk is temporarily unavailable; retrying on the next tick.");
       return false;
    }
    if(owned_count>=InpMaxOpenPositions)
@@ -2537,8 +2537,8 @@ int OnInit()
    if(InpSymbol=="" ||
       InpRiskPercent<0.01 ||
       InpAggregateRiskCapPercent<0.0 ||
-      InpAggregateRiskCapPercent>100.0 ||
-      InpMaxOpenPositions<1 ||
+      InpAggregateRiskCapPercent>60.0 ||
+      InpMaxOpenPositions<1 || InpMaxOpenPositions>3 ||
       InpMaxSpreadNormalPoints<=0.0 ||
       InpMaxSpreadNewsPoints<InpMaxSpreadNormalPoints ||
       InpMaxQuoteAgeSeconds<1 ||
@@ -2901,10 +2901,7 @@ void OnTimer()
    const bool inventory_ok=(safety_ok &&
       V28_BuildOwnedInventory(timer_inventory_risk,timer_inventory_count));
    if(safety_ok && !inventory_ok)
-   {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: timer inventory verification failed");
-   }
+      Print("V29 INVENTORY WARNING: current risk inventory could not be read; new orders will retry after the next reliable inventory scan.");
 
    // Resolve the durable execution intent before generic position management.
    // Otherwise a missing plan can be reconstructed with disabled BE/trailing
@@ -2945,12 +2942,9 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    int count=0;
    if(!V28_BuildOwnedInventory(risk,count))
    {
-      // A transient inventory read failure must enter the same retry path
-      // as an uncertain order. OnTimer will reconcile both M5 directions
-      // after protection and position management become reliable again.
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: trade-transaction inventory could not be read");
-      Print("V29 WARNING: trade-transaction inventory is uncertain; periodic reconciliation has been scheduled.");
+      // A transient inventory read failure is retried; it is not an order
+      // intent and must not persist a terminal-wide entry block.
+      Print("V29 WARNING: trade-transaction inventory is temporarily unavailable; periodic inventory retry will continue.");
    }
 }
 //+------------------------------------------------------------------+
