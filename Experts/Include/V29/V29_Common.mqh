@@ -543,7 +543,8 @@ bool V28_ClearGlobalEntryBlockAfterReconciliation()
    const string reason_guard=StringFormat("V29.BLOCK.BAD.%I64d.%I64u",
       AccountInfoInteger(ACCOUNT_LOGIN),EA_MAGIC_NUMBER);
    if(g_v29_persistence_corrupt || !g_v29_reconciliation_resolved ||
-      g_v29_unresolved_intent || g_v28_entry_block_key=="")
+      g_v29_unresolved_intent || g_v29_reconciliation_deferred ||
+      g_v28_entry_block_key=="")
       return false;
 
    double block_lock_lease=0.0;
@@ -569,9 +570,16 @@ bool V28_ClearGlobalEntryBlockAfterReconciliation()
       return false;
    }
    const string reason=StringSubstr(body,separator+1);
-   if(StringFind(reason,"Execution or account state uncertain")<0 &&
-      StringFind(reason,"unresolved IN_PROGRESS")<0 &&
-      StringFind(reason,"Another instance has an unresolved")<0)
+   // The reason is not the authority for clearing the gate. A clean,
+   // complete BUY+SELL reconciliation is. Keep the reason filter only to
+   // prevent unrelated administrative/manual blocks from being cleared.
+   const bool recoverable_execution_block=
+      StringFind(reason,"Execution or account state uncertain")>=0 ||
+      StringFind(reason,"Uncertain M5 execution state")>=0 ||
+      StringFind(reason,"unresolved IN_PROGRESS")>=0 ||
+      StringFind(reason,"Another instance has an unresolved")>=0 ||
+      StringFind(reason,"BLOCK_REASON_PERSISTENCE_FAILURE_REQUIRES_MANUAL_RECONCILIATION")>=0;
+   if(!recoverable_execution_block)
    {
       V29_ReleaseBlockStateLock(block_lock_lease);
       return false;
