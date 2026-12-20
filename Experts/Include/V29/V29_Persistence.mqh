@@ -2162,12 +2162,18 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       if(!final_news_ok || !final_quote_ok || !final_market_ok ||
          !final_stop_ok || final_risk_entry<=0.0 || !final_risk_ok)
       {
-         reason=(!final_news_ok ? "Final news check temporarily blocked entry" :
-                 (!final_quote_ok ? "Final quote unavailable" :
-                  (!final_market_ok ? "Final market conditions blocked entry" :
-                   (!final_stop_ok ? "Final SL/broker-distance check failed: "+final_stop_reason :
-                    (!final_risk_ok ? "Final risk sizing unavailable: "+final_risk.reason :
-                    "Final risk-sized entry price is invalid"))));
+         if(!final_news_ok)
+            reason="Final news check temporarily blocked entry";
+         else if(!final_quote_ok)
+            reason="Final quote unavailable";
+         else if(!final_market_ok)
+            reason="Final market conditions blocked entry";
+         else if(!final_stop_ok)
+            reason="Final SL/broker-distance check failed: "+final_stop_reason;
+         else if(!final_risk_ok)
+            reason="Final risk sizing unavailable: "+final_risk.reason;
+         else
+            reason="Final risk-sized entry price is invalid";
 
          const bool permanent_minimum_lot_rejection=
             final_news_ok && final_quote_ok && final_market_ok &&
