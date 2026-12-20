@@ -1,5 +1,5 @@
 #property strict
-#property version "1.349"
+#property version "1.350"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -5889,7 +5889,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
          const bool risk_within_budget=(position_validation_ok && inventory_ok &&
             equity>0.0 &&
             recovered_execution_risk<=intent.max_risk_money+individual_tolerance &&
-            inventory_risk<=aggregate_cap_money+aggregate_tolerance);
+            inventory_risk<=aggregate_cap_money+aggregate_tolerance &&
+            inventory_count<=InpMaxOpenPositions);
          if(!risk_within_budget)
          {
             string risk_reason=validation_reason;
@@ -5901,6 +5902,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                   risk_reason="Combined risk of recovered positions exceeds this order's persisted risk budget";
                else if(inventory_risk>aggregate_cap_money+aggregate_tolerance)
                   risk_reason="Recovered execution exceeds the persisted account aggregate risk ceiling";
+               else if(inventory_count>InpMaxOpenPositions)
+                  risk_reason="Recovered execution exceeds the configured maximum number of concurrent EA positions";
                else
                   risk_reason="Recovered execution risk validation failed";
             }
@@ -6914,9 +6917,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             post_fill_equity>0.0 &&
             V28_BuildOwnedInventory(post_fill_aggregate_risk,
                                     post_fill_position_count);
+         const bool post_fill_position_cap_ok=
+            post_fill_inventory_ok &&
+            post_fill_position_count<=InpMaxOpenPositions;
          const bool post_fill_aggregate_ok=
             post_fill_inventory_ok &&
-            post_fill_aggregate_risk<=aggregate_cap_money+aggregate_tolerance;
+            post_fill_aggregate_risk<=aggregate_cap_money+aggregate_tolerance &&
+            post_fill_position_cap_ok;
 
          if(!post_fill_aggregate_ok)
          {
@@ -6958,9 +6965,10 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
             }
             success=false;
             PrintFormat(
-               "V29 POST-FILL AGGREGATE RISK CHECK FAILED | inventory_ok=%s | risk=%.2f | cap=%.2f | all_closed=%s | residual_ok=%s | residual_risk=%.2f | reason=%s",
+               "V29 POST-FILL RISK/POSITION CHECK FAILED | inventory_ok=%s | risk=%.2f | cap=%.2f | positions=%d | max_positions=%d | all_closed=%s | residual_ok=%s | residual_risk=%.2f | reason=%s",
                (post_fill_inventory_ok ? "true" : "false"),
                post_fill_aggregate_risk,aggregate_cap_money,
+               post_fill_position_count,InpMaxOpenPositions,
                (all_closed ? "true" : "false"),
                (residual_inventory_ok ? "true" : "false"),
                residual_risk,close_reason);
