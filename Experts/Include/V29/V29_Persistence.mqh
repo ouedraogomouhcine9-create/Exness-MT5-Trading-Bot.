@@ -2061,16 +2061,33 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
    if(persisted_status!=V28_ENTRY_UNPROCESSED)
    {
-      g_setup_entry_status=persisted_status;
-      if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
+      // The locked server snapshot is authoritative over this instance's RAM.
+      // Import it before returning so a peer-discovered IN_PROGRESS intent is
+      // visible to OnTimer and can be reconciled automatically after releasing
+      // the shared order-serialization lock.
+      g_m5_by_direction[side]=persisted_m5;
+      g_entry_status_by_direction[side]=persisted_status;
+      g_entry_count_by_direction[side]=persisted_count;
+      g_last_entry_signal_time_by_direction[side]=persisted_consumed;
+      g_pending_entry_signal_time_by_direction[side]=persisted_pending;
+      V28_ActivateDirection(direction);
+
+      if(persisted_status==V28_ENTRY_IN_PROGRESS)
+      {
+         // This is a per-symbol deferred reconciliation, not a persistent
+         // circuit-breaker. OnTimer retries the server check after lock release.
+         g_v29_reconciliation_deferred=true;
          V28_LogTemporaryEntryBlock(
-            "This M5 direction already has an unresolved order in another instance; waiting for its reconciliation.");
+            "This M5 direction has an IN_PROGRESS server intent in the durable snapshot; automatic reconciliation is queued.");
+      }
       else
+      {
          V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
             "PERSISTED_M5","WAIT",
             "Persisted M5 entry status is not UNPROCESSED",
             StringFormat("persisted_entry_status=%d; no duplicate order request was sent",
                (int)persisted_status));
+      }
       V28_ReleaseEntryLock();
       return false;
    }
@@ -2914,7 +2931,7 @@ void OnTimer()
    if((g_v29_unresolved_intent || g_v29_reconciliation_deferred) &&
       safety_ok && inventory_ok && !g_v29_persistence_corrupt && now>0 &&
       (last_reconciliation_retry<=0 ||
-       now-last_reconciliation_retry>=10))
+       now-last_reconciliation_retry>=5))
    {
       last_reconciliation_retry=now;
       if(V29_ReconcileAllPendingIntents() &&
