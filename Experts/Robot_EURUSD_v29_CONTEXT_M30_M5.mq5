@@ -1,5 +1,5 @@
 #property strict
-#property version "1.347"
+#property version "1.348"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -742,10 +742,16 @@ enum V28_ExecutionState
    V28_EXEC_PARTIAL = 5
 };
 
+#define V28_MAX_EXECUTION_POSITIONS 32
+
 struct V28_ExecutionSnapshot
 {
    ulong order_ticket;
    ulong first_deal_ticket;
+   // Keep every distinct POSITION_IDENTIFIER returned by opening deals.
+   // Legacy singular fields remain for callers that handle one position.
+   ulong position_identifiers[V28_MAX_EXECUTION_POSITIONS];
+   int position_count;
    ulong position_identifier;
    ulong live_position_ticket;
    ENUM_POSITION_TYPE live_position_type;
@@ -766,6 +772,22 @@ struct V28_ExecutionSnapshot
    bool reliable;
    string reason;
 };
+
+bool V28_AddExecutionPositionIdentifier(V28_ExecutionSnapshot &snapshot,
+                                        const ulong identifier)
+{
+   if(identifier==0)
+      return false;
+   for(int i=0;i<snapshot.position_count;i++)
+      if(snapshot.position_identifiers[i]==identifier)
+         return true;
+   if(snapshot.position_count<0 ||
+      snapshot.position_count>=V28_MAX_EXECUTION_POSITIONS)
+      return false;
+   snapshot.position_identifiers[snapshot.position_count]=identifier;
+   snapshot.position_count++;
+   return true;
+}
 
 //+------------------------------------------------------------------+
 //| Find a live position by its stable POSITION_IDENTIFIER.          |
@@ -960,7 +982,6 @@ bool V28_ReconcileOrder(const ulong order_ticket,
    double filled=0.0;
    double weighted_price=0.0;
    ulong first_deal=0;
-   ulong position_id=0;
    const int deals_total=HistoryDealsTotal();
 
    for(int i=0;i<deals_total;i++)
@@ -1020,28 +1041,37 @@ bool V28_ReconcileOrder(const ulong order_ticket,
       if(first_deal==0) first_deal=deal_ticket;
       const ulong deal_position_id=(ulong)HistoryDealGetInteger(
          deal_ticket,DEAL_POSITION_ID);
-      if(deal_position_id==0 ||
-         (position_id>0 && position_id!=deal_position_id))
+      if(!V28_AddExecutionPositionIdentifier(snapshot,deal_position_id))
       {
-         snapshot.reason="Entry deals refer to missing or conflicting position identifiers";
+         snapshot.reason="Entry deal has an invalid position identifier or execution exceeds the bounded position capacity";
          return false;
       }
-      position_id=deal_position_id;
    }
 
    snapshot.filled_volume=filled;
    snapshot.first_deal_ticket=first_deal;
-   snapshot.position_identifier=position_id;
+   snapshot.position_identifier=(snapshot.position_count>0 ?
+      snapshot.position_identifiers[0] : 0);
    snapshot.deal_found=(filled>0.0 && first_deal>0);
 
    if(filled>0.0)
       snapshot.average_fill_price=weighted_price/filled;
 
-   if(position_id>0)
+   // Until the complete protection/management/recovery path supports
+   // every position, fail closed instead of managing only the first one.
+   if(snapshot.position_count>1)
+   {
+      snapshot.reason=StringFormat(
+         "Execution produced %d distinct positions; multi-position lifecycle must be completed before this fill can be accepted",
+         snapshot.position_count);
+      return false;
+   }
+
+   if(snapshot.position_identifier>0)
    {
       bool position_scan_reliable=true;
       snapshot.position_found=V28_ReadLivePosition(
-         position_id,
+         snapshot.position_identifier,
          expected_symbol,
          expected_magic,
          snapshot.live_position_ticket,
