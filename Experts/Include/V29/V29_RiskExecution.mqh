@@ -1294,6 +1294,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
          outcome.reason="A position could not be protected: "+protection.reason;
          // The current signal remains unresolved and is reconciled separately.
          // A failed repair/emergency close must not create a terminal-wide lock.
+         outcome.execution_reliable=false;
          outcome.block_new_entries=false;
          return false;
       }
