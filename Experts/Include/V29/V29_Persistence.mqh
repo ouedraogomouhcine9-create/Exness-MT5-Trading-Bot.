@@ -2060,12 +2060,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    {
       g_setup_entry_status=persisted_status;
       if(g_setup_entry_status==V28_ENTRY_IN_PROGRESS)
-         V28_BlockNewEntries("Another instance has an unresolved IN_PROGRESS M5 signal");
+         V28_LogTemporaryEntryBlock(
+            "This M5 direction already has an unresolved order in another instance; waiting for its reconciliation.");
       else
          V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
-            "PERSISTED_M5","BLOCKED",
+            "PERSISTED_M5","WAIT",
             "Persisted M5 entry status is not UNPROCESSED",
-            StringFormat("persisted_entry_status=%d; no order request was sent",
+            StringFormat("persisted_entry_status=%d; no duplicate order request was sent",
                (int)persisted_status));
       V28_ReleaseEntryLock();
       return false;
