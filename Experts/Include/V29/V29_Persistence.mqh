@@ -2306,9 +2306,16 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
       if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
       {
-         // The anti-duplicate marker must be durable before OrderSend.
-         V28_BlockNewEntries("Execution or account state uncertain");
-         Print("V29 CRITICAL: could not persist IN_PROGRESS setup state; order not sent.");
+         // SUBMITTING was never persisted and OrderSend is not called below.
+         // PREPARED_SAFE proves that this attempt cannot have reached the server.
+         // Restore the in-memory signal to retryable state; do not create a
+         // persistent execution-uncertainty block for a known pre-send failure.
+         g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+         g_pending_entry_signal_time=0;
+         V28_StoreActiveDirection();
+         V28_LogTemporaryEntryBlock(
+            "Could not persist M5 IN_PROGRESS marker; no OrderSend was issued, signal remains retryable.");
+         Print("V29 WARNING: M5 IN_PROGRESS snapshot could not be persisted; request not sent and signal remains retryable.");
       }
       else
       {
