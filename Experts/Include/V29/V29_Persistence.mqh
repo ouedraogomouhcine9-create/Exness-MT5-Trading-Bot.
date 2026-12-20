@@ -530,8 +530,8 @@ enum V29_M30RetestToleranceMode
 
 input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
-input double InpRiskPercent=20.00; // DEMO EXPERIMENT ONLY: 20% of current equity per position; live entries are blocked
-input double InpAggregateRiskCapPercent=0.00; // 0 = automatic; 20% x 3 positions = 60% aggregate demo risk
+input double InpRiskPercent=20.00; // Reference sizing target; not an individual hard ceiling
+input double InpAggregateRiskCapPercent=60.00; // Fixed maximum aggregate EA risk across all open positions
 input int    InpMaxOpenPositions=3; // DEMO EXPERIMENT ONLY: maximum three concurrent EA positions
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
 input double InpMaxSpreadNormalPoints=20.0; // provisional 2.0-pip ceiling for the reported Standard-account spread; validate on demo
@@ -575,7 +575,7 @@ double V29_GetEffectiveAggregateRiskCapPercent()
 {
    if(InpAggregateRiskCapPercent>0.0)
       return InpAggregateRiskCapPercent;
-   return MathMin(InpRiskPercent*(double)InpMaxOpenPositions,100.0);
+   return 60.0;
 }
 
 // Tiny relative tolerance only for floating-point comparison. A fixed one-cent
@@ -2014,19 +2014,6 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       aggregate_risk,V29_GetEffectiveAggregateRiskCapPercent(),true,
       InpMaxMarginFraction,risk) || !risk.allowed)
    {
-      if(StringFind(risk.reason,
-         "PERMANENT: minimum volume exceeds per-trade risk budget")==0)
-      {
-         V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
-            "RISK_VOLUME","REJECTED",risk.reason,
-            "Broker minimum lot cannot respect configured per-trade risk; no OrderSend was sent");
-         Print("V29 risk rejection: "+risk.reason);
-         if(!V29_ConsumeRejectedM5Signal(
-            "Broker minimum lot exceeds configured per-trade risk budget"))
-            return false;
-         return false;
-      }
-
       V28_LogTemporaryEntryBlock("Risk sizing temporarily unavailable: "+risk.reason);
       return false;
    }
@@ -2175,22 +2162,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          else
             reason="Final risk-sized entry price is invalid";
 
-         const bool permanent_minimum_lot_rejection=
-            final_news_ok && final_quote_ok && final_market_ok &&
-            final_risk_entry>0.0 && !final_risk_ok &&
-            StringFind(final_risk.reason,
-               "PERMANENT: minimum volume exceeds per-trade risk budget")==0;
-         if(permanent_minimum_lot_rejection)
-         {
-            V29_LogTradingEvent(InpSymbol,m5_id,direction,PERIOD_M5,
-               "RISK_VOLUME","REJECTED",final_risk.reason,
-               "Final locked risk check: broker minimum lot exceeds individual risk; no OrderSend was sent");
-            if(!V29_ConsumeRejectedM5Signal(
-                  "Final locked risk check: broker minimum lot exceeds per-trade risk budget"))
-               V28_BlockNewEntries("Final permanent M5 risk rejection could not be persisted");
-         }
-         else
-            V28_KeepSignalPendingForRetry(reason);
+         V28_KeepSignalPendingForRetry(reason);
       }
       else if(!final_target_ok ||
               !V28_ComputeTakeProfit(InpSymbol,direction,final_risk_entry,
@@ -2530,8 +2502,7 @@ bool V28_ManageAllOwnedPositions()
       if(ticket==0)
       {
          all_managed=false;
-         g_v29_unresolved_intent=true;
-         V28_BlockNewEntries("Execution or account state uncertain: position inventory read failed during management");
+         Print("V29 position-management warning: a position ticket could not be read; retrying on the next management cycle.");
          continue;
       }
       if((ulong)PositionGetInteger(POSITION_MAGIC)!=EA_MAGIC_NUMBER)
@@ -2541,10 +2512,8 @@ bool V28_ManageAllOwnedPositions()
       if(!V28_ManagePosition(ticket,EA_MAGIC_NUMBER,14,reason))
       {
          all_managed=false;
-         g_v29_unresolved_intent=true;
-         PrintFormat("V29 position management warning | ticket=%I64u | %s",
+         PrintFormat("V29 position-management warning | ticket=%I64u | %s | retry scheduled on next management cycle",
                      ticket,reason);
-         V28_BlockNewEntries("Execution or account state uncertain: owned position management requires retry");
       }
    }
    return all_managed;
@@ -2556,7 +2525,7 @@ bool V28_ManageAllOwnedPositions()
 int OnInit()
 {
    if(InpSymbol=="" ||
-      InpRiskPercent<0.01 || InpRiskPercent>20.0 ||
+      InpRiskPercent<0.01 ||
       InpAggregateRiskCapPercent<0.0 ||
       InpAggregateRiskCapPercent>100.0 ||
       InpMaxOpenPositions<1 ||
@@ -2708,10 +2677,7 @@ int OnInit()
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
-   {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: safety sweep requires retry");
-   }
+      Print("V29 SAFETY WARNING: an unprotected position could not yet be reconciled/closed; retry remains active and no global entry lock is created.");
 
    ResetLastError();
    if(!EventSetTimer(1))
@@ -2902,10 +2868,7 @@ void OnTick()
 
    if(!V28_SafetySweepUnprotectedPositions(EA_MAGIC_NUMBER,
                                             InpMaxDeviationPoints))
-   {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: safety sweep requires retry");
-   }
+      Print("V29 SAFETY WARNING: an unprotected position could not yet be reconciled/closed; retry remains active and no global entry lock is created.");
 
    // Do not let generic history reconstruction race ahead of an unresolved
    // durable order intent. Keep server-side SL protection active; reconcile
@@ -2921,10 +2884,7 @@ void OnTimer()
    const bool safety_ok=V28_SafetySweepUnprotectedPositions(
       EA_MAGIC_NUMBER,InpMaxDeviationPoints);
    if(!safety_ok)
-   {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: timer safety sweep requires retry");
-   }
+      Print("V29 SAFETY WARNING: timer safety sweep needs another attempt; no global entry lock is created.");
 
    double timer_inventory_risk=0.0;
    int timer_inventory_count=0;
