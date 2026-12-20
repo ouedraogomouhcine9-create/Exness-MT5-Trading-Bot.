@@ -1,5 +1,5 @@
 #property strict
-#property version "1.352"
+#property version "1.353"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -5814,7 +5814,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
    if(snapshot.state==V28_EXEC_FILLED ||
       snapshot.state==V28_EXEC_PARTIAL)
    {
-      if(intent.state==V29_INTENT_REJECTED && !snapshot.position_found)
+      if(intent.state==V29_INTENT_REJECTED &&
+         !snapshot.position_found && !partial_remainder_pending)
          return V29_ConsumeRejectedIntent(intent,direction,pending_time,
             "Previously emergency-closed fill confirmed absent after restart",false);
       if(snapshot.position_found)
