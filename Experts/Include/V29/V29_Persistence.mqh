@@ -1192,9 +1192,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
             if(!all_closed || !residual_within)
             {
                g_v29_unresolved_intent=true;
-               V28_BlockNewEntries("Execution or account state uncertain: "+risk_reason+
-                  " | emergency close/residual inventory uncertain "+close_reason+
-                  " | "+residual_reason);
+               Print("V29 POSITION RECOVERY WARNING: emergency close or residual-risk verification needs retry; no global entry lock is created. "+
+                  risk_reason+" | "+close_reason+" | "+residual_reason);
                return false;
             }
             if(partial_remainder_pending)
@@ -2268,8 +2267,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                g_v29_unresolved_intent=true;
                if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
                      g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
-                  V28_BlockNewEntries("Post-fill aggregate-risk rejection could not be persisted");
-               V28_BlockNewEntries("Post-fill aggregate risk or one emergency close remains uncertain");
+                  Print("V29 WARNING: post-fill risk-recovery state could not be saved; reconciliation will retry.");
+               Print("V29 POSITION RECOVERY WARNING: emergency close/residual risk remains uncertain; no global entry lock is created.");
             }
             success=false;
             PrintFormat(
@@ -2356,11 +2355,22 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       {
          // A definite rejection consumes only this M5 signal; the same M30
          // setup remains eligible for a later, independent M5 confirmation.
-         if(execution.block_new_entries)
+         if(execution.request_sent && !execution.execution_reliable)
          {
-            // A sent/accepted request may complete after OrderSend returns.
-            // Keep the intent marked unresolved so OnTimer can reconcile it
-            // without requiring an EA or VPS restart.
+            // A server fill is known, but post-fill protection/closure needs retry.
+            // Keep only this M5 signal in progress; do not set a global entry lock.
+            g_v29_unresolved_intent=true;
+            g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
+            if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+                  g_entry_count,g_last_entry_signal_time,g_pending_entry_signal_time))
+               Print("V29 WARNING: unresolved signal snapshot could not be saved; retrying reconciliation.");
+            V28_StoreActiveDirection();
+            Print("V29 WARNING: this order remains under reconciliation; other independent M5 direction is not globally locked.");
+         }
+         else if(execution.block_new_entries)
+         {
+            // A pending/ambiguous server order still needs reconciliation to
+            // avoid duplicate execution. Keep the existing critical gate here.
             g_v29_unresolved_intent=true;
             g_setup_entry_status=V28_ENTRY_IN_PROGRESS;
             if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
