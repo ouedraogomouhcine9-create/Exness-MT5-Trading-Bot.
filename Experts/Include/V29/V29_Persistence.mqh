@@ -1042,7 +1042,6 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
    // can safely return to UNPROCESSED after a restart.
    if(intent.state==V29_INTENT_PREPARED_SAFE)
    {
-      const int side=V28_DirectionIndex(direction);
       const int previous_status=g_setup_entry_status;
       const datetime previous_pending=g_pending_entry_signal_time;
       g_setup_entry_status=V28_ENTRY_UNPROCESSED;
