@@ -1,5 +1,5 @@
 #property strict
-#property version "1.357"
+#property version "1.358"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 // Six modules physiques. Persistence intègre les dépendances dans l'ordre requis.
