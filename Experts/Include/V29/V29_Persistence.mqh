@@ -1834,13 +1834,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    const datetime now=TimeCurrent();
    if(now<=0 || g_m5.signal_time<=0 || now<g_m5.signal_time ||
-      now-g_m5.signal_time>=PeriodSeconds(PERIOD_M5))
+      now-g_m5.signal_time>=(datetime)(20*60))
    {
-      if(!V29_ConsumeRejectedM5Signal("M5 signal expired before validation completed"))
+      if(!V29_ConsumeRejectedM5Signal("M5 signal exceeded the 20-minute validation window"))
             return false;
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
          PERIOD_M5,"FINAL_VALIDATION","REJECTED",
-         "M5 signal timing is not reliable",
+         "M5 signal exceeded its 20-minute freshness window",
          StringFormat("now=%s | signal=%s",TimeToString(now,TIME_DATE|TIME_MINUTES),
             TimeToString(g_m5.signal_time,TIME_DATE|TIME_MINUTES)));
       Print("V29 entry rejected: M5 signal timing is not reliable.");
@@ -1924,6 +1924,20 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       return false;
    }
 
+   double execution_stop_loss=0.0;
+   string stop_adjustment_reason;
+   if(!V28_AdjustStructuralStopForBroker(
+         InpSymbol,order_type,stop_loss,execution_stop_loss,
+         stop_adjustment_reason))
+   {
+      V28_LogTemporaryEntryBlock(
+         "Structural SL cannot be reconciled with broker: "+stop_adjustment_reason);
+      return false;
+   }
+   if(MathAbs(execution_stop_loss-stop_loss)>
+      SymbolInfoDouble(InpSymbol,SYMBOL_TRADE_TICK_SIZE)*0.1)
+      Print("V29 SL adjustment: "+stop_adjustment_reason);
+
    V28_FVGZone fvg;
    // The optional entry filter is always evaluated on M5. A higher
    // timeframe FVG must never become a hidden M30/H1/H4 entry dependency.
@@ -1981,7 +1995,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    double take_profit=0.0;
-   if(!V28_ComputeTakeProfit(InpSymbol,direction,risk_entry,stop_loss,
+   if(!V28_ComputeTakeProfit(InpSymbol,direction,risk_entry,execution_stop_loss,
                              InpTakeProfitMode,structural_target,1.0,take_profit))
    {
       V29_LogTradingEvent(InpSymbol,m5_id,direction,
@@ -1995,7 +2009,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
 
    V28_RiskDecision risk;
    if(!V28_CalculateRiskVolume(
-      InpSymbol,order_type,risk_entry,stop_loss,
+      InpSymbol,order_type,risk_entry,execution_stop_loss,
       InpRiskPercent*news.risk_multiplier,
       aggregate_risk,V29_GetEffectiveAggregateRiskCapPercent(),true,
       InpMaxMarginFraction,risk) || !risk.allowed)
@@ -2125,6 +2139,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
                                    InpMaxQuoteAgeSeconds,reason));
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
+      double final_stop_loss=execution_stop_loss;
+      string final_stop_reason;
+      const bool final_stop_ok=final_quote_ok &&
+         V28_AdjustStructuralStopForBroker(InpSymbol,order_type,
+            execution_stop_loss,final_stop_loss,final_stop_reason);
       const double final_risk_entry=(order_type==ORDER_TYPE_BUY ?
          final_entry+InpMaxDeviationPoints*point :
          final_entry-InpMaxDeviationPoints*point);
@@ -2133,20 +2152,21 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          V28_GetStructuralTarget(direction,g_m5.signal_time,
                                   final_risk_entry,final_structural_target));
 
-      const bool final_risk_ok=(final_risk_entry>0.0 &&
+      const bool final_risk_ok=(final_stop_ok && final_risk_entry>0.0 &&
          V28_CalculateRiskVolume(
-            InpSymbol,order_type,final_risk_entry,stop_loss,
+            InpSymbol,order_type,final_risk_entry,final_stop_loss,
             InpRiskPercent*final_news.risk_multiplier,
             rechecked_risk,V29_GetEffectiveAggregateRiskCapPercent(),true,
             InpMaxMarginFraction,final_risk) && final_risk.allowed);
 
       if(!final_news_ok || !final_quote_ok || !final_market_ok ||
-         final_risk_entry<=0.0 || !final_risk_ok)
+         !final_stop_ok || final_risk_entry<=0.0 || !final_risk_ok)
       {
          reason=(!final_news_ok ? "Final news check temporarily blocked entry" :
                  (!final_quote_ok ? "Final quote unavailable" :
                   (!final_market_ok ? "Final market conditions blocked entry" :
-                   (!final_risk_ok ? "Final risk sizing unavailable: "+final_risk.reason :
+                   (!final_stop_ok ? "Final SL/broker-distance check failed: "+final_stop_reason :
+                    (!final_risk_ok ? "Final risk sizing unavailable: "+final_risk.reason :
                     "Final risk-sized entry price is invalid"))));
 
          const bool permanent_minimum_lot_rejection=
@@ -2208,7 +2228,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       {
       V28_TradeExecutionResult execution;
       success=V28_SendProtectedMarketOrder(
-         InpSymbol,order_type,final_risk.volume,stop_loss,final_tp,
+         InpSymbol,order_type,final_risk.volume,final_stop_loss,final_tp,
          final_risk_entry,final_risk.estimated_risk_money,
          V29_GetEffectiveAggregateRiskCapPercent(),EA_MAGIC_NUMBER,InpMaxDeviationPoints,m5_id,
          g_m5.signal_time,(int)InpTakeProfitMode,InpBreakEvenTriggerR,
