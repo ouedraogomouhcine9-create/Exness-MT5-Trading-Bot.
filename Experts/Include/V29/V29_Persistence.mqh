@@ -1032,10 +1032,14 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       InpSymbol,g_m5.m5_setup_id,pending_time,intent);
    if(intent_status!=1)
    {
+      const string intent_file_name=V29_IntentFileName(
+         InpSymbol,g_m5.m5_setup_id,pending_time);
       const bool recoverable_intent_corruption=
          (intent_status<0 &&
           (g_v29_persistence_reason=="Execution-intent snapshot fields or identity are invalid" ||
-           g_v29_persistence_reason=="Execution-intent snapshot failed semantic validation"));
+           g_v29_persistence_reason=="Execution-intent snapshot failed semantic validation" ||
+           (intent_file_name!="" &&
+            StringFind(g_v29_persistence_reason,intent_file_name)>=0)));
       const bool intent_rebuilt=
          (intent_status==0 || recoverable_intent_corruption) &&
          V29_RebuildExecutionIntentFromServer(
