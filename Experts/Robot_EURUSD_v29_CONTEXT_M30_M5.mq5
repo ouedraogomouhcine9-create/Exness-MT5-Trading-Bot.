@@ -5794,14 +5794,10 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       return false;
    }
 
-   if(snapshot.state==V28_EXEC_PARTIAL &&
-      snapshot.server_order_state==ORDER_STATE_PARTIAL &&
-      snapshot.remaining_volume>SymbolInfoDouble(InpSymbol,SYMBOL_VOLUME_STEP)*0.5)
-   {
-      g_v29_unresolved_intent=true;
-      V28_BlockNewEntries("Execution or account state uncertain: partially filled server order still has an active remainder");
-      return false;
-   }
+   const bool partial_remainder_pending=
+      (snapshot.state==V28_EXEC_PARTIAL &&
+       snapshot.server_order_state==ORDER_STATE_PARTIAL &&
+       snapshot.remaining_volume>SymbolInfoDouble(InpSymbol,SYMBOL_VOLUME_STEP)*0.5);
 
    if(snapshot.state==V28_EXEC_FILLED ||
       snapshot.state==V28_EXEC_PARTIAL)
@@ -5971,6 +5967,13 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                return false;
             }
          }
+      }
+
+      if(partial_remainder_pending)
+      {
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: current partial-fill positions are protected and planned, but the server order still has an unfilled remainder");
+         return false;
       }
 
       intent.state=V29_INTENT_FILLED;
