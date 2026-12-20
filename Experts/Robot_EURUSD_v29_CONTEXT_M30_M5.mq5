@@ -757,6 +757,12 @@ struct V28_ExecutionSnapshot
    ENUM_POSITION_TYPE live_position_type;
    double live_position_volume;
    double live_position_sl;
+   // Every currently open position created by the reconciled order.
+   ulong live_position_tickets[V28_MAX_EXECUTION_POSITIONS];
+   ENUM_POSITION_TYPE live_position_types[V28_MAX_EXECUTION_POSITIONS];
+   double live_position_volumes[V28_MAX_EXECUTION_POSITIONS];
+   double live_position_sls[V28_MAX_EXECUTION_POSITIONS];
+   int live_position_count;
    string symbol;
    long magic;
    ENUM_ORDER_TYPE order_type;
@@ -1057,37 +1063,56 @@ bool V28_ReconcileOrder(const ulong order_ticket,
    if(filled>0.0)
       snapshot.average_fill_price=weighted_price/filled;
 
-   // Until the complete protection/management/recovery path supports
-   // every position, fail closed instead of managing only the first one.
-   if(snapshot.position_count>1)
+   // Resolve every distinct position identifier. Hedging accounts can
+   // expose several live positions for one order; netting normally maps
+   // the opening deals to one aggregate position identifier.
+   snapshot.position_found=false;
+   snapshot.live_position_count=0;
+   for(int p=0;p<snapshot.position_count;p++)
    {
-      snapshot.reason=StringFormat(
-         "Execution produced %d distinct positions; multi-position lifecycle must be completed before this fill can be accepted",
-         snapshot.position_count);
-      return false;
-   }
-
-   if(snapshot.position_identifier>0)
-   {
+      ulong live_ticket=0;
+      ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)-1;
+      double live_volume=0.0;
+      double live_sl=0.0;
       bool position_scan_reliable=true;
-      snapshot.position_found=V28_ReadLivePosition(
-         snapshot.position_identifier,
+      const bool is_live=V28_ReadLivePosition(
+         snapshot.position_identifiers[p],
          expected_symbol,
          expected_magic,
-         snapshot.live_position_ticket,
-         snapshot.live_position_type,
-         snapshot.live_position_volume,
-         snapshot.live_position_sl,
-         position_scan_reliable
-      );
+         live_ticket,
+         live_type,
+         live_volume,
+         live_sl,
+         position_scan_reliable);
       if(!position_scan_reliable)
       {
-         snapshot.reason="Live position inventory could not be read reliably during execution reconciliation";
+         snapshot.reason="Live position inventory could not be read reliably during multi-position reconciliation";
          return false;
       }
-      // A filled deal can belong to a position that has already been
-      // closed. Absence is accepted only after a complete reliable scan.
+      if(!is_live)
+         continue; // reliably absent: this identifier may already be closed
+      if(snapshot.live_position_count>=V28_MAX_EXECUTION_POSITIONS)
+      {
+         snapshot.reason="Live position count exceeds bounded reconciliation capacity";
+         return false;
+      }
+      const int slot=snapshot.live_position_count;
+      snapshot.live_position_tickets[slot]=live_ticket;
+      snapshot.live_position_types[slot]=live_type;
+      snapshot.live_position_volumes[slot]=live_volume;
+      snapshot.live_position_sls[slot]=live_sl;
+      snapshot.live_position_count++;
+      if(!snapshot.position_found)
+      {
+         snapshot.live_position_ticket=live_ticket;
+         snapshot.live_position_type=live_type;
+         snapshot.live_position_volume=live_volume;
+         snapshot.live_position_sl=live_sl;
+         snapshot.position_found=true;
+      }
    }
+   // A filled deal can belong to a position that has already been closed.
+   // Absence is accepted only after every identifier was scanned reliably.
 
    if(!snapshot.order_found && !snapshot.deal_found)
    {
@@ -3436,6 +3461,11 @@ struct V28_TradeExecutionResult
    ulong order_ticket;
    ulong deal_ticket;
    ulong position_ticket;
+   // All live positions created by this one order; risk is aggregated
+   // across this array before the execution can be accepted.
+   ulong position_tickets[V28_MAX_EXECUTION_POSITIONS];
+   ulong position_identifiers[V28_MAX_EXECUTION_POSITIONS];
+   int position_count;
    double filled_volume;
    double average_fill_price;
    string reason;
@@ -4071,6 +4101,9 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    outcome.order_ticket=0;
    outcome.deal_ticket=0;
    outcome.position_ticket=0;
+   outcome.position_count=0;
+   ArrayInitialize(outcome.position_tickets,0);
+   ArrayInitialize(outcome.position_identifiers,0);
    outcome.filled_volume=0.0;
    outcome.average_fill_price=0.0;
    outcome.reason="Execution not started";
@@ -4261,74 +4294,126 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
-   bool position_scan_reliable=true;
-   if(!execution.position_found ||
-      !V28_FindPositionByIdentifier(execution.position_identifier,
-                                    outcome.position_ticket,
-                                    position_scan_reliable) ||
-      !position_scan_reliable)
+   if(execution.live_position_count<=0)
    {
       intent.state=V29_INTENT_UNCERTAIN;
       V29_SaveExecutionIntent(intent);
-      outcome.reason="Fill reported but live position cannot be reconciled";
+      outcome.reason="Fill reported but no live position can be reconciled";
       outcome.block_new_entries=true;
       return false;
    }
 
-   if(!V28_ProtectOrEmergencyClose(outcome.position_ticket,symbol,
-                                   magic_number,stop_loss,
-                                   deviation_points,outcome))
+   double execution_actual_risk=0.0;
+   for(int p=0;p<execution.live_position_count;p++)
    {
-      intent.state=V29_INTENT_UNCERTAIN;
-      V29_SaveExecutionIntent(intent);
-      outcome.block_new_entries=true;
-      return false;
-   }
+      const ulong ticket=execution.live_position_tickets[p];
+      if(ticket==0 || !PositionSelectByTicket(ticket))
+      {
+         intent.state=V29_INTENT_UNCERTAIN;
+         V29_SaveExecutionIntent(intent);
+         outcome.reason="One of the filled positions disappeared before protection";
+         outcome.block_new_entries=true;
+         return false;
+      }
+      const ulong identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      if(identifier==0 ||
+         PositionGetString(POSITION_SYMBOL)!=symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+      {
+         intent.state=V29_INTENT_UNCERTAIN;
+         V29_SaveExecutionIntent(intent);
+         outcome.reason="A reconciled position failed symbol, magic or identifier validation";
+         outcome.block_new_entries=true;
+         return false;
+      }
 
-   // Market/Exchange Execution may ignore request.price and deviation.
-   // Therefore verify the actual server fill against the risk budget after
-   // the position has a confirmed server-side SL.
-   if(!PositionSelectByTicket(outcome.position_ticket))
-   {
-      outcome.reason="Position disappeared before post-fill risk verification";
-      outcome.block_new_entries=true;
-      return false;
+      V28_TradeExecutionResult protection;
+      if(!V28_ProtectOrEmergencyClose(ticket,symbol,magic_number,
+                                      stop_loss,deviation_points,protection))
+      {
+         intent.state=V29_INTENT_UNCERTAIN;
+         V29_SaveExecutionIntent(intent);
+         outcome.reason="A position could not be protected: "+protection.reason;
+         outcome.block_new_entries=true;
+         return false;
+      }
+      if(protection.emergency_close_confirmed)
+         continue;
+      if(!PositionSelectByTicket(ticket))
+      {
+         intent.state=V29_INTENT_UNCERTAIN;
+         V29_SaveExecutionIntent(intent);
+         outcome.reason="A position disappeared after protection verification";
+         outcome.block_new_entries=true;
+         return false;
+      }
+
+      const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
+         PositionGetInteger(POSITION_TYPE);
+      const ENUM_ORDER_TYPE live_order_type=(live_type==POSITION_TYPE_BUY ?
+         ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+      const double live_volume=PositionGetDouble(POSITION_VOLUME);
+      const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
+      const double live_sl=PositionGetDouble(POSITION_SL);
+      double live_pnl_at_sl=0.0;
+      if(live_volume<=0.0 || live_entry<=0.0 || live_sl<=0.0 ||
+         !OrderCalcProfit(live_order_type,symbol,live_volume,
+                          live_entry,live_sl,live_pnl_at_sl))
+      {
+         outcome.reason="Actual risk for one filled position could not be calculated; entries blocked";
+         outcome.block_new_entries=true;
+         return false;
+      }
+      const bool live_sl_wrong_side=
+         (live_type==POSITION_TYPE_BUY && live_sl>=live_entry) ||
+         (live_type==POSITION_TYPE_SELL && live_sl<=live_entry);
+      if(live_sl_wrong_side)
+      {
+         outcome.reason="One filled position has a stop loss on the wrong side of its entry";
+         outcome.block_new_entries=true;
+         return false;
+      }
+      execution_actual_risk+=MathMax(0.0,-live_pnl_at_sl);
+      const int slot=outcome.position_count;
+      if(slot>=V28_MAX_EXECUTION_POSITIONS)
+      {
+         outcome.reason="Execution position result exceeds bounded capacity";
+         outcome.block_new_entries=true;
+         return false;
+      }
+      outcome.position_tickets[slot]=ticket;
+      outcome.position_identifiers[slot]=identifier;
+      outcome.position_count++;
    }
-   const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
-      PositionGetInteger(POSITION_TYPE);
-   const ENUM_ORDER_TYPE live_order_type=(live_type==POSITION_TYPE_BUY ?
-      ORDER_TYPE_BUY : ORDER_TYPE_SELL);
-   const double live_volume=PositionGetDouble(POSITION_VOLUME);
-   const double live_entry=PositionGetDouble(POSITION_PRICE_OPEN);
-   const double live_sl=PositionGetDouble(POSITION_SL);
-   double live_pnl_at_sl=0.0;
-   if(live_volume<=0.0 || live_entry<=0.0 || live_sl<=0.0 ||
-      !OrderCalcProfit(live_order_type,symbol,live_volume,
-                       live_entry,live_sl,live_pnl_at_sl))
+   outcome.position_ticket=(outcome.position_count>0 ?
+      outcome.position_tickets[0] : 0);
+
+   // The risk budget belongs to the submitted order as a whole. Several
+   // hedging positions from partial deals share that one budget; it is not
+   // multiplied by the number of deals/positions.
+   if(outcome.position_count<=0 ||
+      execution_actual_risk>max_risk_money+
+         V29_RiskMoneyTolerance(max_risk_money))
    {
-      outcome.reason="Actual fill risk using the server SL could not be calculated; entries blocked";
-      outcome.block_new_entries=true;
-      return false;
-   }
-   const bool live_sl_wrong_side=
-      (live_type==POSITION_TYPE_BUY && live_sl>=live_entry) ||
-      (live_type==POSITION_TYPE_SELL && live_sl<=live_entry);
-   const double actual_risk=MathMax(0.0,-live_pnl_at_sl);
-   if(live_sl_wrong_side || actual_risk>max_risk_money+V29_RiskMoneyTolerance(max_risk_money))
-   {
-      string close_reason;
-      const bool closed=V28_ForceClosePosition(
-         outcome.position_ticket,symbol,magic_number,
-         deviation_points,close_reason);
-      outcome.emergency_close_confirmed=closed;
-      // A verified full close resolves this individual overrun. Keep the
-      // global entry gate closed only when the close itself is uncertain.
-      outcome.block_new_entries=!closed;
-      intent.state=(closed ? V29_INTENT_REJECTED : V29_INTENT_UNCERTAIN);
+      bool all_closed=true;
+      string close_reasons="";
+      for(int p=0;p<outcome.position_count;p++)
+      {
+         string close_reason;
+         if(!V28_ForceClosePosition(outcome.position_tickets[p],symbol,
+               magic_number,deviation_points,close_reason))
+         {
+            all_closed=false;
+            close_reasons+=" | "+close_reason;
+         }
+      }
+      outcome.emergency_close_confirmed=all_closed;
+      outcome.block_new_entries=!all_closed;
+      intent.state=(all_closed ? V29_INTENT_REJECTED : V29_INTENT_UNCERTAIN);
       V29_SaveExecutionIntent(intent);
       outcome.reason=StringFormat(
-         "Actual fill invalidates SL side or exceeds risk budget (risk %.2f / max %.2f). %s",
-         actual_risk,max_risk_money,close_reason);
+         "Aggregate risk of positions from this order exceeds its single risk budget (%.2f / %.2f). %s",
+         execution_actual_risk,max_risk_money,close_reasons);
       return false;
    }
 
