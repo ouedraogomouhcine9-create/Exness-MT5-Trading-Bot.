@@ -1163,8 +1163,8 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    intent.state=V29_INTENT_PREPARED_SAFE;
    if(!V29_SaveExecutionIntent(intent))
    {
-      outcome.reason="Could not persist execution intent before OrderSend; request not sent";
-      outcome.block_new_entries=true;
+      outcome.reason="Could not refresh the already prepared execution intent; OrderSend was not called";
+      outcome.block_new_entries=false;
       return false;
    }
 
