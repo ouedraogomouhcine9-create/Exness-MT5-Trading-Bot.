@@ -356,8 +356,7 @@ bool V28_InitEntryLock(const ulong magic_number)
 // keep independent entry gates; account-wide risk limits remain separate.
 bool V29_AcquireBlockStateLock(double &lease_value)
 {
-   // Keep the established lock key so older running V29 instances
-   // still coordinate during a rolling reload/recompile.
+   // This state lock is isolated by account, server, symbol and Magic.
    const string lock_key=StringFormat("V29.BLOCK.LOCK.%I64d.%u.%u.%u",
       AccountInfoInteger(ACCOUNT_LOGIN),
       V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
@@ -381,8 +380,7 @@ bool V29_AcquireBlockStateLock(double &lease_value)
 
 void V29_ReleaseBlockStateLock(const double lease_value)
 {
-   // Keep the established lock key so older running V29 instances
-   // still coordinate during a rolling reload/recompile.
+   // This state lock is isolated by account, server, symbol and Magic.
    const string lock_key=StringFormat("V29.BLOCK.LOCK.%I64d.%u.%u.%u",
       AccountInfoInteger(ACCOUNT_LOGIN),
       V28_SymbolHash(AccountInfoString(ACCOUNT_SERVER)),
@@ -407,7 +405,7 @@ bool V28_SetGlobalEntryBlock(const string reason)
       GlobalVariableSet(g_v28_entry_block_key,
                         (double)MathMax(1,(int)TimeLocal()));
       GlobalVariablesFlush();
-      Print("V29 CRITICAL: block-state lock unavailable; fail-closed terminal gate activated.");
+      Print("V29 CRITICAL: symbol block-state lock unavailable; this symbol gate is fail-closed.");
       return false;
    }
 
@@ -421,7 +419,7 @@ bool V28_SetGlobalEntryBlock(const string reason)
                         (double)MathMax(1,(int)TimeLocal()));
       GlobalVariablesFlush();
       V29_ReleaseBlockStateLock(block_lock_lease);
-      Print("V29 WARNING: global block reason could not be saved to durable diagnostics.");
+      Print("V29 WARNING: symbol block reason could not be saved to durable diagnostics.");
       Print("V29 SYMBOL ENTRY BLOCK SET: "+reason);
       return true;
    }
@@ -477,7 +475,7 @@ bool V28_IsGlobalEntryBlocked()
       if(separator<0)
       {
          g_v29_persistence_corrupt=true;
-         g_v29_persistence_reason="Durable global entry-block record is malformed";
+         g_v29_persistence_reason="Durable symbol entry-block record is malformed";
          return true;
       }
       const string reason=StringSubstr(body,separator+1);
@@ -535,7 +533,7 @@ bool V28_IsGlobalEntryBlocked()
    {
       g_v29_persistence_corrupt=true;
       if(g_v29_persistence_reason=="")
-         g_v29_persistence_reason="Durable global entry-block record is corrupt";
+         g_v29_persistence_reason="Durable symbol entry-block record is corrupt";
       return true;
    }
    if(GlobalVariableCheck(g_v28_entry_block_key))
