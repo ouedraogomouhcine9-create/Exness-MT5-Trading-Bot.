@@ -1,5 +1,5 @@
 #property strict
-#property version "1.350"
+#property version "1.351"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -4275,6 +4275,12 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    outcome.filled_volume=execution.filled_volume;
    outcome.average_fill_price=execution.average_fill_price;
 
+   const bool partial_remainder_pending=
+      (execution.state==V28_EXEC_PARTIAL &&
+       execution.server_order_state==ORDER_STATE_PARTIAL &&
+       execution.remaining_volume>
+          MathMax(SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP),0.00000001)*0.5);
+
    if(execution.state==V28_EXEC_REJECTED ||
       execution.state==V28_EXEC_CANCELLED ||
       execution.state==V28_EXEC_PENDING)
@@ -4411,6 +4417,14 @@ bool V28_SendProtectedMarketOrder(const string symbol,
          }
       }
       outcome.emergency_close_confirmed=all_closed;
+      if(all_closed && partial_remainder_pending)
+      {
+         outcome.block_new_entries=true;
+         intent.state=V29_INTENT_UNCERTAIN;
+         V29_SaveExecutionIntent(intent);
+         outcome.reason="Current partial-fill positions were closed, but the server order still has an unfilled remainder; new entries remain blocked";
+         return false;
+      }
       outcome.block_new_entries=!all_closed;
       intent.state=(all_closed ? V29_INTENT_REJECTED : V29_INTENT_UNCERTAIN);
       V29_SaveExecutionIntent(intent);
@@ -4420,9 +4434,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
-   if(execution.state==V28_EXEC_PARTIAL &&
-      execution.server_order_state==ORDER_STATE_PARTIAL &&
-      execution.remaining_volume>MathMax(SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP),0.00000001)*0.5)
+   if(partial_remainder_pending)
    {
       intent.state=V29_INTENT_UNCERTAIN;
       V29_SaveExecutionIntent(intent);
@@ -5936,12 +5948,26 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                   " | "+residual_reason);
                return false;
             }
+            if(partial_remainder_pending)
+            {
+               g_v29_unresolved_intent=true;
+               V28_BlockNewEntries("Execution or account state uncertain: recovered positions were closed, but the server order still has an unfilled remainder");
+               return false;
+            }
             return V29_ConsumeRejectedIntent(intent,direction,pending_time,
                risk_reason,false);
          }
          if(protected_live_count<=0)
+         {
+            if(partial_remainder_pending)
+            {
+               g_v29_unresolved_intent=true;
+               V28_BlockNewEntries("Execution or account state uncertain: no recovered position remains, but the server order still has an unfilled remainder");
+               return false;
+            }
             return V29_ConsumeRejectedIntent(intent,direction,pending_time,
                "All recovered positions from this order were already closed or emergency-closed",false);
+         }
          for(int p=0;p<snapshot.live_position_count;p++)
          {
             const ulong ticket=snapshot.live_position_tickets[p];
