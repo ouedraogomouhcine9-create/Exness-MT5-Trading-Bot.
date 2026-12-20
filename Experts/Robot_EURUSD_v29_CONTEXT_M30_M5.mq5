@@ -1,5 +1,5 @@
 #property strict
-#property version "1.351"
+#property version "1.352"
 #property description "v29 EURUSD autonomous M5 direct-break and liquidity-sweep engine; demo guard."
 
 /*
@@ -7589,7 +7589,11 @@ void OnTick()
                                             InpMaxDeviationPoints))
       V28_BlockNewEntries("Execution or account state uncertain");
 
-   V28_ManageAllOwnedPositions();
+   // Do not let generic history reconstruction race ahead of an unresolved
+   // durable order intent. Keep server-side SL protection active; reconcile
+   // the intent first, then resume BE/trailing management for all positions.
+   if(!g_v29_unresolved_intent && !g_v29_reconciliation_deferred)
+      V28_ManageAllOwnedPositions();
    if(g_v29_persistence_corrupt && !g_block_new_entries)
       V28_BlockNewEntries(g_v29_persistence_reason);
 }
@@ -7600,16 +7604,14 @@ void OnTimer()
       EA_MAGIC_NUMBER,InpMaxDeviationPoints);
    if(!safety_ok)
       V28_BlockNewEntries("Execution or account state uncertain");
-   const bool management_ok=V28_ManageAllOwnedPositions();
 
-   // OrderSend may return PLACED before the final deal/position transactions
-   // arrive. Retry durable-intent reconciliation on a throttled timer instead
-   // of leaving the global entry gate closed until a manual restart.
+   // Resolve the durable execution intent before generic position management.
+   // Otherwise a missing plan can be reconstructed with disabled BE/trailing
+   // settings and mark persistence corrupt before the intent can restore them.
    static datetime last_reconciliation_retry=0;
    const datetime now=TimeCurrent();
    if((g_v29_unresolved_intent || g_v29_reconciliation_deferred) &&
-      safety_ok && management_ok &&
-      !g_v29_persistence_corrupt && now>0 &&
+      safety_ok && !g_v29_persistence_corrupt && now>0 &&
       (last_reconciliation_retry<=0 ||
        now-last_reconciliation_retry>=10))
    {
@@ -7622,6 +7624,12 @@ void OnTimer()
          V28_ClearGlobalEntryBlockAfterReconciliation())
          g_block_new_entries=false;
    }
+
+   // If reconciliation is still pending, the server SL remains the active
+   // protection. Resume BE/trailing management only after the durable intent
+   // and every per-position plan have been reconciled.
+   if(!g_v29_unresolved_intent && !g_v29_reconciliation_deferred)
+      V28_ManageAllOwnedPositions();
 
    if(g_v29_persistence_corrupt && !g_block_new_entries)
       V28_BlockNewEntries(g_v29_persistence_reason);
