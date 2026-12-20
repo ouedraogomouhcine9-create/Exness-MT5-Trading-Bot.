@@ -448,6 +448,50 @@ bool V29_ConsumeRejectedIntent(V29_ExecutionIntent &intent,
    return true;
 }
 
+// Record a server-confirmed fill that has no remaining live position because
+// it was closed by SL/TP, manual action, or the emergency-protection path.
+// A filled order must never be relabeled REJECTED merely because no position
+// remains after recovery.
+bool V29_ConsumeCompletedFill(V29_ExecutionIntent &intent,
+                              const int direction,
+                              const datetime pending_time,
+                              const string reason)
+{
+   if(g_m5.m5_setup_id==0 || g_m5.direction!=direction ||
+      intent.setup_id!=g_m5.m5_setup_id ||
+      intent.signal_time!=pending_time || intent.direction!=direction ||
+      pending_time<=0)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: completed fill does not match the active M5 identity");
+      return false;
+   }
+
+   intent.state=V29_INTENT_FILLED;
+   if(!V29_SaveExecutionIntent(intent))
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: completed-fill intent status could not be persisted");
+      return false;
+   }
+
+   const ulong m5_id=g_m5.m5_setup_id;
+   g_entry_count++;
+   if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,pending_time,
+         "ORDER_RECOVERY",reason))
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: completed-fill M5 signal could not be committed");
+      return false;
+   }
+
+   g_v29_reconciliation_resolved=true;
+   PrintFormat("V29 recovered completed fill | M5_setup=%I64u | order=%I64u | signal=%s | %s",
+      m5_id,intent.order_ticket,
+      TimeToString(pending_time,TIME_DATE|TIME_MINUTES),reason);
+   return true;
+}
+
 bool V29_ReconcilePendingIntentUnlocked(const int direction)
 {
    V28_ActivateDirection(direction);
@@ -642,8 +686,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                V28_BlockNewEntries("Execution or account state uncertain: recovered positions were closed, but the server order still has an unfilled remainder");
                return false;
             }
-            return V29_ConsumeRejectedIntent(intent,direction,pending_time,
-               risk_reason,false);
+            return V29_ConsumeCompletedFill(intent,direction,pending_time,
+               "Server fill was emergency-closed during risk recovery: "+risk_reason);
          }
          if(protected_live_count<=0)
          {
@@ -653,8 +697,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                V28_BlockNewEntries("Execution or account state uncertain: no recovered position remains, but the server order still has an unfilled remainder");
                return false;
             }
-            return V29_ConsumeRejectedIntent(intent,direction,pending_time,
-               "All recovered positions from this order were already closed or emergency-closed",false);
+            return V29_ConsumeCompletedFill(intent,direction,pending_time,
+               "Server fill was already closed or emergency-closed; no live position remains");
          }
          for(int p=0;p<snapshot.live_position_count;p++)
          {
@@ -725,28 +769,8 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
          snapshot.filled_volume>0.0 &&
          !partial_remainder_pending)
       {
-         intent.state=V29_INTENT_FILLED;
-         if(!V29_SaveExecutionIntent(intent))
-         {
-            g_v29_unresolved_intent=true;
-            V28_BlockNewEntries("Execution or account state uncertain: closed-fill intent status could not be persisted");
-            return false;
-         }
-
-         const ulong m5_id=g_m5.m5_setup_id;
-         g_entry_count++;
-         if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,pending_time,
-               "ORDER_RECOVERY","Confirmed server fill recovered; no live position remains"))
-         {
-            g_v29_unresolved_intent=true;
-            V28_BlockNewEntries("Execution or account state uncertain: closed-fill M5 signal could not be committed");
-            return false;
-         }
-         g_v29_reconciliation_resolved=true;
-         PrintFormat("V29 recovered completed fill with no live position | M5_setup=%I64u | order=%I64u | signal=%s",
-            m5_id,intent.order_ticket,
-            TimeToString(pending_time,TIME_DATE|TIME_MINUTES));
-         return true;
+         return V29_ConsumeCompletedFill(intent,direction,pending_time,
+            "Confirmed server fill recovered; no live position remains");
       }
 
    if(snapshot.state==V28_EXEC_REJECTED ||
