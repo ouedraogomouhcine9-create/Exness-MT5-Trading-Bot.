@@ -374,7 +374,9 @@ bool V29_AcquireBlockStateLock(double &lease_value)
    const double current=GlobalVariableGet(lock_key);
    if(current>now)
       return false;
-   lease_value=now+15.0;
+   // State-file critical section is short; do not leave a 15-second
+   // contention window for ordinary block/clear bookkeeping.
+   lease_value=now+3.0;
    return GlobalVariableSetOnCondition(lock_key,lease_value,current);
 }
 
@@ -401,11 +403,14 @@ bool V28_SetGlobalEntryBlock(const string reason)
       AccountInfoInteger(ACCOUNT_LOGIN),V28_SymbolHash(InpSymbol),EA_MAGIC_NUMBER);
    if(!V29_AcquireBlockStateLock(block_lock_lease))
    {
-      GlobalVariableSet(reason_guard,1.0);
+      // The requested safety block remains active, but lock contention is
+      // only a deferred persistence task, not a persistence-corruption event.
+      // Guard value 2 is retried by V28_IsGlobalEntryBlocked.
+      GlobalVariableSet(reason_guard,2.0);
       GlobalVariableSet(g_v28_entry_block_key,
                         (double)MathMax(1,(int)TimeLocal()));
       GlobalVariablesFlush();
-      Print("V29 CRITICAL: symbol block-state lock unavailable; this symbol gate is fail-closed.");
+      Print("V29 WARNING: symbol block-state lock busy; block persistence deferred for automatic retry.");
       return false;
    }
 
@@ -447,16 +452,26 @@ bool V28_IsGlobalEntryBlocked()
       AccountInfoInteger(ACCOUNT_LOGIN),V28_SymbolHash(InpSymbol),EA_MAGIC_NUMBER);
    if(GlobalVariableCheck(reason_guard) && GlobalVariableGet(reason_guard)>0.0)
    {
+      const double guard_state=GlobalVariableGet(reason_guard);
       double recovery_lock=0.0;
       if(V29_AcquireBlockStateLock(recovery_lock))
       {
          const string recovery_file=V29_StateFileName("BLOCK",InpSymbol,"GLOBAL");
-         const string recovery_body=StringFormat("%I64d|BLOCK_REASON_PERSISTENCE_FAILURE_REQUIRES_MANUAL_RECONCILIATION",
-            (long)TimeCurrent());
+         const string recovery_reason=(guard_state==2.0 ?
+            "Execution or account state uncertain: deferred block persistence after brief lock contention" :
+            "BLOCK_REASON_PERSISTENCE_FAILURE_REQUIRES_MANUAL_RECONCILIATION");
+         const string recovery_body=StringFormat("%I64d|%s",
+            (long)TimeCurrent(),recovery_reason);
          if(V29_WriteAtomicRecord(recovery_file,recovery_body))
          {
             GlobalVariableSet(reason_guard,0.0);
             GlobalVariableSet(g_v28_entry_block_key,1.0);
+            GlobalVariablesFlush();
+         }
+         else if(guard_state==2.0)
+         {
+            // Failed durable write is now a real persistence failure.
+            GlobalVariableSet(reason_guard,1.0);
             GlobalVariablesFlush();
          }
          V29_ReleaseBlockStateLock(recovery_lock);
