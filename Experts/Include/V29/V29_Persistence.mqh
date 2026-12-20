@@ -1036,6 +1036,35 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       return false;
    }
 
+   // PREPARED_SAFE is durably written before the M5 IN_PROGRESS snapshot.
+   // The sender must persist SUBMITTING before calling OrderSend. Therefore
+   // this state proves that no server request was issued and the M5 signal
+   // can safely return to UNPROCESSED after a restart.
+   if(intent.state==V29_INTENT_PREPARED_SAFE)
+   {
+      const int side=V28_DirectionIndex(direction);
+      const int previous_status=g_setup_entry_status;
+      const datetime previous_pending=g_pending_entry_signal_time;
+      g_setup_entry_status=V28_ENTRY_UNPROCESSED;
+      g_pending_entry_signal_time=0;
+      if(!V29_SaveM5TriggerSnapshot(g_m5,g_setup_entry_status,
+            g_entry_count,g_last_entry_signal_time,
+            g_pending_entry_signal_time))
+      {
+         g_setup_entry_status=previous_status;
+         g_pending_entry_signal_time=previous_pending;
+         V28_StoreActiveDirection();
+         g_v29_unresolved_intent=true;
+         V28_BlockNewEntries("Execution or account state uncertain: safe pre-send M5 reset could not be persisted");
+         return false;
+      }
+      V28_StoreActiveDirection();
+      g_v29_reconciliation_resolved=true;
+      PrintFormat("V29 recovered a safe pre-send interruption; M5 signal restored to retryable state | direction=%s | setup=%I64u",
+         (direction==V28_SETUP_BUY ? "BUY" : "SELL"),g_m5.m5_setup_id);
+      return true;
+   }
+
    if(intent.order_ticket==0)
    {
       if(!V29_FindOrderForIntent(intent) ||
