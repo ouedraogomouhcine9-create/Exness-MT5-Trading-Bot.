@@ -643,7 +643,11 @@ enum V29_IntentState
    V29_INTENT_SENT=2,
    V29_INTENT_FILLED=3,
    V29_INTENT_REJECTED=4,
-   V29_INTENT_UNCERTAIN=5
+   V29_INTENT_UNCERTAIN=5,
+   // Durable marker written immediately before OrderSend. If the last
+   // persisted state is PREPARED_SAFE, no server request was issued.
+   V29_INTENT_PREPARED_SAFE=6,
+   V29_INTENT_SUBMITTING=7
 };
 
 struct V29_ExecutionIntent
@@ -688,7 +692,7 @@ bool V29_SaveExecutionIntent(const V29_ExecutionIntent &intent)
       intent.aggregate_cap_percent<=0.0 || intent.aggregate_cap_percent>100.0 ||
       intent.created_at<=0 ||
       intent.state<V29_INTENT_PREPARED ||
-      intent.state>V29_INTENT_UNCERTAIN)
+      intent.state>V29_INTENT_SUBMITTING)
       return false;
    const string body=StringFormat(
       "%s|%I64u|%I64d|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%.17g|%d|%.17g|%I64d|%I64u|%I64u|%u|%d",
@@ -751,7 +755,7 @@ int V29_LoadExecutionIntent(const string symbol,
       intent.aggregate_cap_percent<=0.0 || intent.aggregate_cap_percent>100.0 ||
       intent.created_at<=0 ||
       intent.state<V29_INTENT_PREPARED ||
-      intent.state>V29_INTENT_UNCERTAIN)
+      intent.state>V29_INTENT_SUBMITTING)
    {
       g_v29_persistence_corrupt=true;
       g_v29_persistence_reason="Execution-intent snapshot failed semantic validation";
@@ -1156,7 +1160,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
    intent.order_ticket=0;
    intent.deal_ticket=0;
    intent.retcode=0;
-   intent.state=V29_INTENT_PREPARED;
+   intent.state=V29_INTENT_PREPARED_SAFE;
    if(!V29_SaveExecutionIntent(intent))
    {
       outcome.reason="Could not persist execution intent before OrderSend; request not sent";
@@ -1164,10 +1168,21 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
+   // Persist a second phase marker before OrderSend. PREPARED_SAFE means
+   // no request has been issued; SUBMITTING means the request may be sent,
+   // so a restart must reconcile with the trade server before retrying.
+   intent.state=V29_INTENT_SUBMITTING;
+   if(!V29_SaveExecutionIntent(intent))
+   {
+      outcome.reason="Could not persist SUBMITTING marker; OrderSend was not called";
+      outcome.block_new_entries=false;
+      return false;
+   }
+
    // Keep the exact checked quote in the request. Refreshing it after
    // OrderCheck would invalidate the check and reset the deviation anchor.
    // From this point onward, a transport failure may leave the server
-   // outcome uncertain; keep the global entry gate closed until reconciled.
+   // outcome uncertain; keep the symbol entry gate closed until reconciled.
    outcome.block_new_entries=true;
    ResetLastError();
    const bool sent=OrderSend(request,result);
