@@ -73,9 +73,16 @@ bool V28_CheckMarketConditions(const string symbol,
    const double spread_points=(tick.ask-tick.bid)/point;
    if(spread_points>max_allowed_spread_points)
    {
-      reason=StringFormat("Spread %.1f points exceeds the active mode ceiling %.1f",
-                          spread_points,max_allowed_spread_points);
-      return false;
+      static string last_spread_warning="";
+      const string warning=StringFormat(
+         "SPREAD WARNING: %.1f points exceeds advisory reference %.1f; "
+         "entry remains subject to quote, slippage, margin, SL and R:R checks",
+         spread_points,max_allowed_spread_points);
+      if(warning!=last_spread_warning)
+      {
+         Print("V29 "+warning);
+         last_spread_warning=warning;
+      }
    }
 
    const ENUM_SYMBOL_TRADE_MODE trade_mode=(ENUM_SYMBOL_TRADE_MODE)
@@ -1285,7 +1292,9 @@ bool V28_SendProtectedMarketOrder(const string symbol,
          intent.state=V29_INTENT_UNCERTAIN;
          V29_SaveExecutionIntent(intent);
          outcome.reason="A position could not be protected: "+protection.reason;
-         outcome.block_new_entries=true;
+         // The current signal remains unresolved and is reconciled separately.
+         // A failed repair/emergency close must not create a terminal-wide lock.
+         outcome.block_new_entries=false;
          return false;
       }
       if(protection.emergency_close_confirmed)
