@@ -840,6 +840,140 @@ bool V29_HistoryOrderMatchesIntent(const ulong ticket,
       intent,expected_comment,from_time);
 }
 
+// Rebuild a lost/corrupt intent only from one unique server order whose
+// exact V29 comment embeds the M5 setup ID and signal timestamp. A broad
+// symbol/magic/time match is deliberately insufficient for reconstruction.
+bool V29_RebuildExecutionIntentFromServer(const string symbol,
+                                          const ulong setup_id,
+                                          const datetime signal_time,
+                                          const int direction,
+                                          const double aggregate_cap_percent,
+                                          const int tp_mode,
+                                          const double be_trigger_r,
+                                          const bool trailing_enabled,
+                                          const double trailing_atr_multiple,
+                                          V29_ExecutionIntent &intent)
+{
+   const datetime now=TimeCurrent();
+   const datetime from_time=signal_time-30;
+   if(symbol=="" || setup_id==0 || signal_time<=0 || now<=0 ||
+      from_time<=0 || (direction!=1 && direction!=-1) ||
+      aggregate_cap_percent<=0.0 || aggregate_cap_percent>100.0 ||
+      !HistorySelect(from_time,now))
+      return false;
+
+   const ENUM_ORDER_TYPE wanted=(direction==1 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   const string expected_comment=StringFormat("V29%I64u%I64d",
+      setup_id,(long)signal_time);
+   ulong candidates[];
+   ArrayResize(candidates,0);
+   int candidate_count=0;
+
+   // Exact comment + symbol + Magic + direction + time. No heuristic fallback.
+   for(int i=0;i<OrdersTotal();i++)
+   {
+      const ulong ticket=OrderGetTicket(i);
+      if(ticket==0) return false;
+      if((ulong)OrderGetInteger(ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
+         OrderGetString(ORDER_SYMBOL)!=symbol ||
+         (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE)!=wanted ||
+         OrderGetString(ORDER_COMMENT)!=expected_comment)
+         continue;
+      const datetime order_time=(datetime)OrderGetInteger(ORDER_TIME_SETUP);
+      if(order_time<from_time || order_time>now ||
+         !V29_AddUniqueIntentOrder(ticket,candidates,candidate_count))
+         return false;
+   }
+
+   for(int i=0;i<HistoryOrdersTotal();i++)
+   {
+      const ulong ticket=HistoryOrderGetTicket(i);
+      if(ticket==0) return false;
+      if((ulong)HistoryOrderGetInteger(ticket,ORDER_MAGIC)!=EA_MAGIC_NUMBER ||
+         HistoryOrderGetString(ticket,ORDER_SYMBOL)!=symbol ||
+         (ENUM_ORDER_TYPE)HistoryOrderGetInteger(ticket,ORDER_TYPE)!=wanted ||
+         HistoryOrderGetString(ticket,ORDER_COMMENT)!=expected_comment)
+         continue;
+      const datetime order_time=(datetime)HistoryOrderGetInteger(ticket,ORDER_TIME_SETUP);
+      if(order_time<from_time || order_time>now ||
+         !V29_AddUniqueIntentOrder(ticket,candidates,candidate_count))
+         return false;
+   }
+
+   if(candidate_count!=1)
+      return false;
+
+   const ulong order_ticket=candidates[0];
+   double volume=0.0,price=0.0,sl=0.0,tp=0.0;
+   datetime order_time=0;
+   if(OrderSelect(order_ticket))
+   {
+      volume=OrderGetDouble(ORDER_VOLUME_INITIAL);
+      price=OrderGetDouble(ORDER_PRICE_OPEN);
+      sl=OrderGetDouble(ORDER_SL);
+      tp=OrderGetDouble(ORDER_TP);
+      order_time=(datetime)OrderGetInteger(ORDER_TIME_SETUP);
+   }
+   else if(HistoryOrderSelect(order_ticket))
+   {
+      volume=HistoryOrderGetDouble(order_ticket,ORDER_VOLUME_INITIAL);
+      price=HistoryOrderGetDouble(order_ticket,ORDER_PRICE_OPEN);
+      sl=HistoryOrderGetDouble(order_ticket,ORDER_SL);
+      tp=HistoryOrderGetDouble(order_ticket,ORDER_TP);
+      order_time=(datetime)HistoryOrderGetInteger(order_ticket,ORDER_TIME_SETUP);
+   }
+   else
+      return false;
+
+   if(volume<=0.0 || price<=0.0 || sl<=0.0 || order_time<from_time ||
+      (direction==1 && sl>=price) || (direction==-1 && sl<=price))
+      return false;
+
+   double pnl_at_sl=0.0;
+   if(!OrderCalcProfit(wanted,symbol,volume,price,sl,pnl_at_sl) ||
+      pnl_at_sl>=0.0 || !MathIsValidNumber(pnl_at_sl))
+      return false;
+
+   intent.symbol=symbol;
+   intent.setup_id=setup_id;
+   intent.signal_time=signal_time;
+   intent.direction=direction;
+   intent.volume=volume;
+   intent.stop_loss=sl;
+   intent.take_profit=tp;
+   intent.worst_fill_price=price;
+   intent.request_price=price;
+   intent.max_risk_money=MathAbs(pnl_at_sl);
+   intent.aggregate_cap_percent=aggregate_cap_percent;
+   intent.tp_mode=tp_mode;
+   intent.be_trigger_r=be_trigger_r;
+   intent.trailing_enabled=trailing_enabled;
+   intent.trailing_atr_multiple=trailing_atr_multiple;
+   intent.created_at=order_time;
+   intent.order_ticket=order_ticket;
+   intent.deal_ticket=0;
+   intent.retcode=0;
+   intent.state=V29_INTENT_SUBMITTING;
+
+   // Restore one matching opening deal when present; absence is resolved by
+   // the normal order/deal/position reconciler, never treated as a rejection.
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0) return false;
+      if((ulong)HistoryDealGetInteger(deal,DEAL_ORDER)==order_ticket &&
+         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==EA_MAGIC_NUMBER &&
+         HistoryDealGetString(deal,DEAL_SYMBOL)==symbol &&
+         (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)==
+            (direction==1 ? DEAL_TYPE_BUY : DEAL_TYPE_SELL))
+      {
+         intent.deal_ticket=deal;
+         break;
+      }
+   }
+   return true;
+}
+
 bool V29_FindOrderForIntent(V29_ExecutionIntent &intent)
 {
    const datetime from_time=intent.created_at-30;
