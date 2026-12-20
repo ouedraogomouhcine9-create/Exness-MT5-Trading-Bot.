@@ -1141,14 +1141,17 @@ bool V28_ApplySpreadDanger(const string symbol,
    if(spread_points<=spread_ceiling)
       return true;
 
-   decision.mode=V28_NEWS_DANGER;
-   decision.allow_new_entry=false;
-   decision.reason=StringFormat(
-      "Spread %.1f points exceeds %.1f-point ceiling: DANGER mode",
+   reason=StringFormat(
+      "SPREAD WARNING: %.1f points exceeds advisory %.1f-point reference; "
+      "recheck quote, slippage, margin, SL distance and actual R:R",
       spread_points,spread_ceiling);
-   reason=decision.reason;
-   Print("V29 "+decision.reason);
-   return false;
+   static string last_spread_warning="";
+   if(reason!=last_spread_warning)
+   {
+      Print("V29 "+reason);
+      last_spread_warning=reason;
+   }
+   return true;
 }
 
 
