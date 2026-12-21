@@ -489,15 +489,15 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
                                   observed_sl))
    {
+      // A stop already at break-even or in profit is more protective
+      // than the original structural SL. Never roll it back after restart.
+      // V28_CheckPositionProtection has already verified it remains on the
+      // valid side of the live market price.
       const bool observed_sl_is_not_looser=
          (position_type==POSITION_TYPE_BUY ?
             observed_sl>=intended_sl-sl_tolerance :
             observed_sl<=intended_sl+sl_tolerance);
-      const bool observed_sl_correct_side=
-         (position_type==POSITION_TYPE_BUY ?
-            observed_sl<live_entry_before_repair :
-            observed_sl>live_entry_before_repair);
-      if(observed_sl_is_not_looser && observed_sl_correct_side)
+      if(observed_sl_is_not_looser)
       {
          outcome.protection_confirmed=true;
          outcome.reason="Server-side SL verified; intended structural level met or improved";
