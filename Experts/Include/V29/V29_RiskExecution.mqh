@@ -484,7 +484,6 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    const double sl_tolerance=MathMax(
       (intended_tick_size>0.0 ? intended_tick_size : 0.0),
       (intended_point>0.0 ? intended_point : 0.0));
-   const double live_entry_before_repair=PositionGetDouble(POSITION_PRICE_OPEN);
 
    if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
                                   observed_sl))
