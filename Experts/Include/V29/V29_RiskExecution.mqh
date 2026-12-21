@@ -291,11 +291,12 @@ bool V28_CalculateRiskVolume(const string symbol,
    }
 
    decision.risk_per_lot=one_lot_loss;
-   // Each position has its own hard risk ceiling, while the shared
-   // aggregate ceiling limits the sum of all V29 positions.
+   // 20% is the normal per-position sizing reference, not a hard cap.
+   // A broker-required minimum volume may exceed it when necessary,
+   // provided the absolute shared V29 aggregate ceiling is respected.
    const double sizing_risk=MathMin(
       decision.trade_risk_budget,remaining_aggregate);
-   const double permitted_risk=sizing_risk;
+   const double permitted_risk=remaining_aggregate;
    double raw_volume=sizing_risk/one_lot_loss;
 
    const double min_volume=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MIN);
@@ -339,23 +340,20 @@ bool V28_CalculateRiskVolume(const string symbol,
       const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
       const double stop_points=(point>0.0 ?
          MathAbs(entry_price-stop_loss)/point : 0.0);
-      const bool exceeds_position_budget=
-         minimum_volume_risk>decision.trade_risk_budget+
-            V29_RiskMoneyTolerance(decision.trade_risk_budget);
       const bool exceeds_aggregate_budget=
          minimum_volume_risk>remaining_aggregate+
             V29_RiskMoneyTolerance(remaining_aggregate);
-      if(!exceeds_position_budget && !exceeds_aggregate_budget)
+      if(!exceeds_aggregate_budget)
       {
+         // The minimum broker lot may exceed the 20% sizing reference.
+         // The aggregate ceiling remains an absolute non-negotiable limit.
          volume=min_volume;
          raw_volume=min_volume;
       }
       else
       {
          const string rejection_class=
-            (exceeds_position_budget ?
-             "TEMPORARY: broker minimum volume exceeds per-position risk" :
-             "TEMPORARY: broker minimum volume exceeds remaining aggregate risk");
+            "TEMPORARY: broker minimum volume exceeds remaining aggregate risk";
          decision.reason=StringFormat(
             "%s | equity=%.2f | target_risk=%.2f | aggregate_remaining=%.2f | min_volume=%.4f | min_volume_risk=%.2f | raw_volume=%.6f | volume_step=%.4f | SL_points=%.1f",
             rejection_class,decision.equity,decision.trade_risk_budget,
@@ -374,10 +372,10 @@ bool V28_CalculateRiskVolume(const string symbol,
    }
 
    const double final_risk=MathMax(0.0,-final_profit);
-   if(final_risk<=0.0 || final_risk>permitted_risk+
-      V29_RiskMoneyTolerance(permitted_risk))
+   if(final_risk<=0.0 || final_risk>remaining_aggregate+
+      V29_RiskMoneyTolerance(remaining_aggregate))
    {
-      decision.reason="Rounded/minimum volume exceeds per-position or remaining aggregate risk budget";
+      decision.reason="Rounded/minimum volume exceeds remaining aggregate risk budget";
       return false;
    }
 
