@@ -1999,12 +1999,13 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    }
 
    V28_NewsDecision news;
-   if(!V28_GetNewsDecision(InpNewsLeadMinutes,InpNewsPostMinutes,news) ||
-      !news.allow_new_entry)
+   if(!V28_GetNewsDecision(InpNewsLeadMinutes,InpNewsPostMinutes,news))
    {
-      V28_LogTemporaryEntryBlock("News filter: "+news.reason);
+      V28_LogTemporaryEntryBlock("News decision could not be computed: "+news.reason);
       return false;
    }
+   // NORMAL, ALERT and DANGER are all tradable. News state changes
+   // vigilance and the risk multiplier; it is never an entry veto.
 
    const ENUM_ORDER_TYPE order_type=(direction==1 ?
       ORDER_TYPE_BUY : ORDER_TYPE_SELL);
@@ -2261,8 +2262,8 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       final_risk.reason="Final risk calculation not completed";
       double final_tp=0.0;
       const bool final_news_ok=V28_GetNewsDecision(
-         InpNewsLeadMinutes,InpNewsPostMinutes,final_news) &&
-         final_news.allow_new_entry;
+         InpNewsLeadMinutes,InpNewsPostMinutes,final_news);
+      // Final locked validation preserves the same advisory-only news policy.
       const double final_spread_limit=(final_news.mode==V28_NEWS_MODE_NEWS ?
          InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
       const bool final_spread_ok=(!final_news_ok ||
@@ -2298,7 +2299,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          !final_stop_ok || final_risk_entry<=0.0 || !final_risk_ok)
       {
          if(!final_news_ok)
-            reason="Final news check temporarily blocked entry";
+            reason="Final news decision could not be computed";
          else if(!final_quote_ok)
             reason="Final quote unavailable";
          else if(!final_market_ok)
