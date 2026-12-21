@@ -1190,15 +1190,9 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
                validation_reason="Actual risk of one recovered position could not be calculated";
                break;
             }
-            const bool sl_wrong_side=
-               (position_type==POSITION_TYPE_BUY && live_sl>=live_entry) ||
-               (position_type==POSITION_TYPE_SELL && live_sl<=live_entry);
-            if(sl_wrong_side)
-            {
-               position_validation_ok=false;
-               validation_reason="A recovered position has its server SL on the wrong side";
-               break;
-            }
+            // A recovered SL beyond break-even is valid and more
+            // protective, not a wrong-side stop. OrderCalcProfit returns a
+            // nonnegative result there, so its remaining downside risk is zero.
             recovered_execution_risk+=MathMax(0.0,-pnl_at_sl);
             protected_live_count++;
          }
