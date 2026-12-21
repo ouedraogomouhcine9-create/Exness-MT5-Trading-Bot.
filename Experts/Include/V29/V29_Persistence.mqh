@@ -435,10 +435,12 @@ bool V28_ReconcileOrder(const ulong order_ticket,
             expected_symbol,SYMBOL_VOLUME_STEP);
          const double tolerance=MathMax(volume_step*0.5,0.0000001);
 
-         if(filled<=0.0 || MathAbs(filled-snapshot.requested_volume)>tolerance)
+         if(filled<=0.0 ||
+            MathAbs(filled-snapshot.requested_volume)>tolerance ||
+            snapshot.remaining_volume>tolerance)
          {
             snapshot.state=V28_EXEC_UNKNOWN;
-            snapshot.reason="Order says filled but deal volume is inconsistent";
+            snapshot.reason="Order says filled but deal/remaining volume is inconsistent";
             return false;
          }
 
@@ -450,10 +452,14 @@ bool V28_ReconcileOrder(const ulong order_ticket,
 
       if(snapshot.server_order_state==ORDER_STATE_PARTIAL)
       {
-         if(filled<=0.0 || filled>=snapshot.requested_volume)
+         const double volume_step=SymbolInfoDouble(
+            expected_symbol,SYMBOL_VOLUME_STEP);
+         const double tolerance=MathMax(volume_step*0.5,0.0000001);
+         if(filled<=0.0 || filled>=snapshot.requested_volume ||
+            snapshot.remaining_volume<=tolerance)
          {
             snapshot.state=V28_EXEC_UNKNOWN;
-            snapshot.reason="Partial order state conflicts with deal volume";
+            snapshot.reason="Partial order state conflicts with filled or remaining server volume";
             return false;
          }
          snapshot.state=V28_EXEC_PARTIAL;
