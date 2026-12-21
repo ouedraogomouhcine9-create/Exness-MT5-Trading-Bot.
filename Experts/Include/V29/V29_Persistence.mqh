@@ -1127,9 +1127,10 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       snapshot.state==V28_EXEC_PARTIAL)
    {
       if(intent.state==V29_INTENT_REJECTED &&
-         !snapshot.position_found && !partial_remainder_pending)
-         return V29_ConsumeRejectedIntent(intent,direction,pending_time,
-            "Previously emergency-closed fill confirmed absent after restart",false);
+         !snapshot.position_found && snapshot.filled_volume>0.0 &&
+         !partial_remainder_pending)
+         return V29_ConsumeCompletedFill(intent,direction,pending_time,
+            "Legacy rejected marker corrected: server history confirms a completed fill already closed before restart");
       if(snapshot.position_found)
       {
          if(snapshot.live_position_count<=0)
@@ -2473,9 +2474,33 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else
       {
+         // A server-confirmed fill that was already closed (or was closed
+         // for risk/protection) is still an executed trade, not a rejection.
+         // Consume its M5 signal and count the execution without creating a
+         // position-management plan for a position that no longer exists.
+         if(execution.request_sent && execution.execution_reliable &&
+            execution.emergency_close_confirmed &&
+            !execution.block_new_entries && execution.filled_volume>0.0)
+         {
+            g_entry_count++;
+            if(!V29_AdvanceM5SetupAfterConsumption(m5_id,direction,
+                  g_m5.signal_time,"COMPLETED_FILL",
+                  "Server-confirmed fill was already closed; execution recorded without a live position"))
+               V28_BlockNewEntries("Completed fill could not be durably consumed after its position closed");
+            else
+            {
+               V29_LogTradingEvent(InpSymbol,m5_id,direction,
+                  PERIOD_M5,"ORDER_SEND","EXECUTED",
+                  "Server-confirmed fill completed; no live position remains",
+                  StringFormat("filled_volume=%.2f | emergency_close_confirmed=true",
+                     execution.filled_volume));
+               PrintFormat("V29 completed fill recorded after position closure | setup=%I64u | volume=%.2f",
+                  m5_id,execution.filled_volume);
+            }
+         }
          // A definite rejection consumes only this M5 signal; the same M30
          // setup remains eligible for a later, independent M5 confirmation.
-         if(execution.request_sent && !execution.execution_reliable)
+         else if(execution.request_sent && !execution.execution_reliable)
          {
             // A server fill is known, but post-fill protection/closure needs retry.
             // Keep only this M5 signal in progress; do not set a global entry lock.
