@@ -2012,11 +2012,6 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
    const double active_spread_limit=(news.mode==V28_NEWS_MODE_NEWS ?
       InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
    string reason;
-   if(!V28_ApplySpreadDanger(InpSymbol,active_spread_limit,news,reason))
-   {
-      V28_LogTemporaryEntryBlock("Market conditions: "+reason);
-      return false;
-   }
    if(!V28_CheckMarketConditions(InpSymbol,order_type,
                                  active_spread_limit,
                                  InpMaxQuoteAgeSeconds,reason))
@@ -2266,13 +2261,11 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       // Final locked validation preserves the same advisory-only news policy.
       const double final_spread_limit=(final_news.mode==V28_NEWS_MODE_NEWS ?
          InpMaxSpreadNewsPoints : InpMaxSpreadNormalPoints);
-      const bool final_spread_ok=(!final_news_ok ||
-         V28_ApplySpreadDanger(InpSymbol,final_spread_limit,final_news,reason));
       const bool final_quote_ok=SymbolInfoTick(InpSymbol,final_tick) &&
          final_tick.bid>0.0 && final_tick.ask>0.0;
-      const bool final_market_ok=(final_spread_ok &&
-         V28_CheckMarketConditions(InpSymbol,order_type,final_spread_limit,
-                                   InpMaxQuoteAgeSeconds,reason));
+      const bool final_market_ok=V28_CheckMarketConditions(
+         InpSymbol,order_type,final_spread_limit,
+         InpMaxQuoteAgeSeconds,reason);
       const double final_entry=(order_type==ORDER_TYPE_BUY ?
          final_tick.ask : final_tick.bid);
       double final_stop_loss=execution_stop_loss;
