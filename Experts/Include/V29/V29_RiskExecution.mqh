@@ -1461,6 +1461,27 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       return false;
    }
 
+   const bool active_order_state=
+      (execution.server_order_state==ORDER_STATE_STARTED ||
+       execution.server_order_state==ORDER_STATE_PLACED ||
+       execution.server_order_state==ORDER_STATE_PARTIAL ||
+       execution.server_order_state==ORDER_STATE_REQUEST_ADD ||
+       execution.server_order_state==ORDER_STATE_REQUEST_MODIFY ||
+       execution.server_order_state==ORDER_STATE_REQUEST_CANCEL);
+   const double request_volume_tolerance=MathMax(
+      SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP)*0.5,0.0000001);
+   if(active_order_state &&
+      MathAbs(execution.requested_volume-intent.volume)>
+         request_volume_tolerance)
+   {
+      intent.state=V29_INTENT_UNCERTAIN;
+      V29_SaveExecutionIntent(intent);
+      outcome.reason="Active server order requested volume conflicts with the durable V29 execution intent";
+      outcome.execution_reliable=false;
+      outcome.block_new_entries=true;
+      return false;
+   }
+
    outcome.execution_reliable=true;
    outcome.filled_volume=execution.filled_volume;
    outcome.average_fill_price=execution.average_fill_price;
