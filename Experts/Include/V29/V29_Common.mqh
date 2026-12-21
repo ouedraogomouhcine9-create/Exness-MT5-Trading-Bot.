@@ -954,28 +954,32 @@ bool V28_GetNewsDecision(const int lead_minutes,
 {
    decision.mode=V28_NEWS_DANGER;
    decision.calendar_reliable=false;
-   decision.allow_new_entry=false;
+   decision.allow_new_entry=true;
    decision.high_impact_event_count=0;
-   decision.risk_multiplier=1.0;
+   decision.risk_multiplier=0.50;
    decision.next_event_time=0;
    decision.next_event_name="";
    decision.next_event_currency="";
    decision.next_event_importance=-1;
-   decision.reason="Calendar unavailable; new entries blocked";
+   decision.reason="DANGER WARNING: calendar unavailable; entry remains allowed with reduced risk";
 
    if(lead_minutes<0 || post_minutes<0)
    {
-      decision.allow_new_entry=false;
-      decision.reason="Invalid news-window configuration";
-      return false;
+      decision.allow_new_entry=true;
+      decision.risk_multiplier=0.50;
+      decision.mode=V28_NEWS_DANGER;
+      decision.reason="DANGER WARNING: invalid news-window configuration; entry remains allowed with reduced risk";
+      Print("V29 "+decision.reason);
+      return true;
    }
 
    const datetime now=TimeTradeServer();
    if(now<=0)
    {
       decision.mode=V28_NEWS_DANGER;
-      decision.allow_new_entry=false;
-      decision.reason="Trade-server time unavailable; new entries blocked";
+      decision.allow_new_entry=true;
+      decision.risk_multiplier=0.50;
+      decision.reason="DANGER WARNING: trade-server time unavailable; entry remains allowed with reduced risk";
       Print("V29 "+decision.reason);
       return true;
    }
@@ -989,9 +993,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
    if(count<0)
    {
       decision.mode=V28_NEWS_DANGER;
-      decision.allow_new_entry=false;
+      decision.allow_new_entry=true;
+      decision.risk_multiplier=0.50;
       decision.reason=StringFormat(
-         "EUR calendar unavailable (error %d); new entries blocked",GetLastError());
+         "DANGER WARNING: EUR calendar unavailable (error %d); entry remains allowed with reduced risk",GetLastError());
       Print("V29 "+decision.reason);
       return true;
    }
@@ -1003,9 +1008,10 @@ bool V28_GetNewsDecision(const int lead_minutes,
    if(usd_count<0)
    {
       decision.mode=V28_NEWS_DANGER;
-      decision.allow_new_entry=false;
+      decision.allow_new_entry=true;
+      decision.risk_multiplier=0.50;
       decision.reason=StringFormat(
-         "USD calendar unavailable (error %d); new entries blocked",GetLastError());
+         "DANGER WARNING: USD calendar unavailable (error %d); entry remains allowed with reduced risk",GetLastError());
       Print("V29 "+decision.reason);
       return true;
    }
@@ -1026,8 +1032,9 @@ bool V28_GetNewsDecision(const int lead_minutes,
          {
             decision.calendar_reliable=false;
             decision.mode=V28_NEWS_DANGER;
-            decision.allow_new_entry=false;
-            decision.reason="Calendar returned an event without a usable timestamp; new entries blocked";
+            decision.allow_new_entry=true;
+            decision.risk_multiplier=0.50;
+            decision.reason="DANGER WARNING: calendar event timestamp unavailable; entry remains allowed with reduced risk";
             Print("V29 "+decision.reason);
             continue;
          }
@@ -1037,15 +1044,16 @@ bool V28_GetNewsDecision(const int lead_minutes,
          {
             decision.calendar_reliable=false;
             decision.mode=V28_NEWS_DANGER;
-            decision.allow_new_entry=false;
-            decision.reason="Calendar event details unavailable; new entries blocked";
+            decision.allow_new_entry=true;
+            decision.risk_multiplier=0.50;
+            decision.reason="DANGER WARNING: calendar event details unavailable; entry remains allowed with reduced risk";
             Print("V29 "+decision.reason);
             return true;
          }
 
-         // Low-impact events do not block trading. Medium/high-impact events
-         // require an exact scheduled time; otherwise their risk window cannot
-         // be evaluated reliably and new entries fail closed.
+         // News classifications are advisory: they adjust vigilance and sizing,
+         // but never veto a structurally valid M5 entry. Missing event timing
+         // is treated as DANGER with reduced sizing, not as an entry prohibition.
          if(event.importance==CALENDAR_IMPORTANCE_LOW)
             continue;
 
@@ -1053,8 +1061,9 @@ bool V28_GetNewsDecision(const int lead_minutes,
          {
             decision.calendar_reliable=false;
             decision.mode=V28_NEWS_DANGER;
-            decision.allow_new_entry=false;
-            decision.reason="EUR/USD medium/high-impact event has no exact scheduled time; new entries blocked";
+            decision.allow_new_entry=true;
+            decision.risk_multiplier=0.50;
+            decision.reason="DANGER WARNING: EUR/USD event has no exact scheduled time; entry remains allowed with reduced risk";
             static string last_ignored_event_key="";
             const string ignored_key=StringFormat("%I64u|%d|%s",
                event_id,(int)event.time_mode,event.name);
@@ -1073,8 +1082,9 @@ bool V28_GetNewsDecision(const int lead_minutes,
          {
             decision.calendar_reliable=false;
             decision.mode=V28_NEWS_DANGER;
-            decision.allow_new_entry=false;
-            decision.reason="Calendar returned an unknown event-importance value; new entries blocked";
+            decision.allow_new_entry=true;
+            decision.risk_multiplier=0.50;
+            decision.reason="DANGER WARNING: unknown event-importance value; entry remains allowed with reduced risk";
             Print("V29 "+decision.reason);
             continue;
          }
@@ -1096,24 +1106,30 @@ bool V28_GetNewsDecision(const int lead_minutes,
             {
                decision.mode=V28_NEWS_MODE_NEWS;
                decision.allow_new_entry=true;
-               decision.reason="High-impact EUR/USD event: NEWS mode";
+               decision.risk_multiplier=0.75;
+               decision.reason="ALERT WARNING: high-impact EUR/USD event; entry allowed with reduced risk";
             }
          }
          else if(event.importance==CALENDAR_IMPORTANCE_MODERATE)
          {
             decision.mode=V28_NEWS_DANGER;
-            decision.allow_new_entry=false;
-            decision.reason="Medium-impact EUR/USD event: DANGER mode; new entries blocked";
+            decision.allow_new_entry=true;
+            decision.risk_multiplier=0.50;
+            decision.reason="DANGER WARNING: medium-impact EUR/USD event; entry allowed with reduced risk";
          }
       }
    }
 
-   // Reduce per-position risk by half when multiple high-impact events fall
-   // inside the active News window. A medium-impact event remains DANGER and
-   // takes priority over News.
+   // ALERT uses 75% of the normal sizing reference. DANGER uses 50%.
+   // Multiple high-impact events escalate ALERT to DANGER sizing. Calendar
+   // uncertainty also remains tradable but uses DANGER sizing.
    if(decision.mode==V28_NEWS_MODE_NEWS &&
       decision.high_impact_event_count>1)
+   {
+      decision.mode=V28_NEWS_DANGER;
       decision.risk_multiplier=0.50;
+      decision.reason="DANGER WARNING: multiple high-impact EUR/USD events; entry allowed with reduced risk";
+   }
 
    // Log only when the effective calendar decision changes, not on every
    // tick. This records the event and its distance from server time for demo
