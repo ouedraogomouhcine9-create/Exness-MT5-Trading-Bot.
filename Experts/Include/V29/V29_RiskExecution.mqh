@@ -505,9 +505,11 @@ bool V29_ReconcilePositionCloseVolume(const ulong identifier,
          reason="A deal ticket could not be read during close-volume reconciliation";
          return false;
       }
+      // The stable position identifier is the ownership boundary here.
+      // A manual close can carry magic=0 while still closing this exact V29
+      // position, so do not discard its closing deal by DEAL_MAGIC.
       if((ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)!=identifier ||
          HistoryDealGetString(deal,DEAL_SYMBOL)!=symbol ||
-         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=magic_number ||
          (long)HistoryDealGetInteger(deal,DEAL_TIME_MSC)<audit_start_msc ||
          (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)!=closing_type)
          continue;
