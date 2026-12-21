@@ -2541,12 +2541,22 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
          }
          V29_LogTradingEvent(InpSymbol,m5_id,direction,
             PERIOD_M5,"ORDER_SEND",
-            (execution.block_new_entries ? "UNCERTAIN" :
-             (!execution.request_sent ? "WAIT" : "REJECTED")),
+            (execution.emergency_close_confirmed &&
+             execution.execution_reliable && !execution.block_new_entries &&
+             execution.filled_volume>0.0 ? "EXECUTED" :
+             (execution.block_new_entries ? "UNCERTAIN" :
+              (!execution.request_sent ? "WAIT" : "REJECTED"))),
             execution.reason,
-            StringFormat("retcode=%u | request_sent=%s",execution.retcode,
-               (execution.request_sent ? "true" : "false")));
-         Print("V29 execution failed/uncertain: "+execution.reason);
+            StringFormat("retcode=%u | request_sent=%s | filled_volume=%.2f",
+               execution.retcode,(execution.request_sent ? "true" : "false"),
+               execution.filled_volume));
+         if(execution.emergency_close_confirmed &&
+            execution.execution_reliable && !execution.block_new_entries &&
+            execution.filled_volume>0.0)
+            PrintFormat("V29 confirmed fill recorded after position closure | setup=%I64u | volume=%.2f",
+               m5_id,execution.filled_volume);
+         else
+            Print("V29 execution failed/uncertain: "+execution.reason);
       }
       }
       }
