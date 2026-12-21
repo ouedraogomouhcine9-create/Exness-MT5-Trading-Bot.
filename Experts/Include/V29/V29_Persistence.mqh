@@ -456,10 +456,12 @@ bool V28_ReconcileOrder(const ulong order_ticket,
             expected_symbol,SYMBOL_VOLUME_STEP);
          const double tolerance=MathMax(volume_step*0.5,0.0000001);
          if(filled<=0.0 || filled>=snapshot.requested_volume ||
-            snapshot.remaining_volume<=tolerance)
+            snapshot.remaining_volume<=tolerance ||
+            MathAbs((filled+snapshot.remaining_volume)-
+                    snapshot.requested_volume)>tolerance)
          {
             snapshot.state=V28_EXEC_UNKNOWN;
-            snapshot.reason="Partial order state conflicts with filled or remaining server volume";
+            snapshot.reason="Partial order state conflicts with filled, remaining or requested server volume";
             return false;
          }
          snapshot.state=V28_EXEC_PARTIAL;
