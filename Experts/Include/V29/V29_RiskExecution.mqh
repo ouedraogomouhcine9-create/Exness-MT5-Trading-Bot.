@@ -596,10 +596,13 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
       return false;
    }
    const double initial_volume=PositionGetDouble(POSITION_VOLUME);
-   const long close_audit_start_msc=(long)TimeCurrent()*1000;
+   MqlTick audit_tick;
+   const bool audit_quote_ok=SymbolInfoTick(symbol,audit_tick);
+   const long close_audit_start_msc=(audit_quote_ok && audit_tick.time_msc>0 ?
+      audit_tick.time_msc : (long)TimeCurrent()*1000);
    if(initial_volume<=0.0 || close_audit_start_msc<=0)
    {
-      outcome.reason="Initial position volume or server-time reference unavailable for emergency-close reconciliation";
+      outcome.reason="Initial position volume or precise server-time reference unavailable for emergency-close reconciliation";
       outcome.block_new_entries=true;
       return false;
    }
@@ -1307,21 +1310,16 @@ bool V28_ForceClosePosition(const ulong position_ticket,
    const double volume=PositionGetDouble(POSITION_VOLUME);
    const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
       PositionGetInteger(POSITION_TYPE);
-   const long close_audit_start_msc=(long)TimeCurrent()*1000;
-   if(close_audit_start_msc<=0)
-   {
-      reason="Server-time reference unavailable for emergency-close reconciliation";
-      return false;
-   }
    MqlTick tick;
    ENUM_ORDER_TYPE_FILLING filling;
    if(volume<=0.0 || !SymbolInfoTick(symbol,tick) ||
-      tick.bid<=0.0 || tick.ask<=0.0 ||
+      tick.bid<=0.0 || tick.ask<=0.0 || tick.time_msc<=0 ||
       !V28_SelectFillingPolicy(symbol,filling))
    {
       reason="Emergency risk close prerequisites unavailable";
       return false;
    }
+   const long close_audit_start_msc=tick.time_msc;
 
    MqlTradeRequest request;
    MqlTradeResult result;
