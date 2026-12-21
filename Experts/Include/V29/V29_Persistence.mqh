@@ -2246,7 +2246,7 @@ bool V28_ExecuteConfirmedSignal(const double atr_m5)
       }
       else if(!final_target_ok ||
               !V28_ComputeTakeProfit(InpSymbol,direction,final_risk_entry,
-                                     stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
+                                     final_stop_loss,InpTakeProfitMode,final_structural_target,1.0,final_tp))
       {
          reason="Final structural target or take-profit calculation failed";
          if(!V29_ConsumeRejectedM5Signal("Final locked target/TP validation failed"))
