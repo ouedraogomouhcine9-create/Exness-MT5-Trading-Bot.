@@ -1273,13 +1273,19 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
          const double equity=AccountInfoDouble(ACCOUNT_EQUITY);
          const double aggregate_cap_money=equity*
             intent.aggregate_cap_percent/100.0;
-         const double individual_tolerance=V29_RiskMoneyTolerance(intent.max_risk_money);
          const double aggregate_tolerance=V29_RiskMoneyTolerance(aggregate_cap_money);
+         // intent.max_risk_money is the 20% normal sizing reference, not a
+         // per-order hard cap. Broker-minimum volume may exceed it. Recovery
+         // therefore enforces the shared aggregate ceiling and position limit,
+         // matching the live post-fill path.
          const bool risk_within_budget=(position_validation_ok && inventory_ok &&
             equity>0.0 &&
-            recovered_execution_risk<=intent.max_risk_money+individual_tolerance &&
             inventory_risk<=aggregate_cap_money+aggregate_tolerance &&
             inventory_count<=InpMaxOpenPositions);
+         PrintFormat("V29 RECOVERY PER-ORDER RISK INFO | actual=%.2f | sizing_reference=%.2f | aggregate=%.2f/%.2f | positions=%d/%d",
+            recovered_execution_risk,intent.max_risk_money,
+            inventory_risk,aggregate_cap_money,inventory_count,
+            InpMaxOpenPositions);
          if(!risk_within_budget)
          {
             string risk_reason=validation_reason;
@@ -1287,8 +1293,6 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
             {
                if(!inventory_ok)
                   risk_reason="Owned-position risk inventory is unreliable after restart: "+inventory_reason;
-               else if(recovered_execution_risk>intent.max_risk_money+individual_tolerance)
-                  risk_reason="Combined risk of recovered positions exceeds this order's persisted risk budget";
                else if(inventory_risk>aggregate_cap_money+aggregate_tolerance)
                   risk_reason="Recovered execution exceeds the persisted account aggregate risk ceiling";
                else if(inventory_count>InpMaxOpenPositions)
