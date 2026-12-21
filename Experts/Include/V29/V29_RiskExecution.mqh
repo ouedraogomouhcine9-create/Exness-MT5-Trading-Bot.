@@ -466,6 +466,82 @@ bool V29_FindLivePositionByIdentifier(const ulong identifier,
    return false;
 }
 
+// Reconcile the requested close against server-side closing deals and the
+// residual live volume. Position absence alone is not proof of full closure.
+bool V29_ReconcilePositionCloseVolume(const ulong identifier,
+                                      const string symbol,
+                                      const ulong magic_number,
+                                      const ENUM_POSITION_TYPE original_type,
+                                      const double volume_before,
+                                      const double volume_remaining,
+                                      const long audit_start_msc,
+                                      string &reason)
+{
+   reason="";
+   const double step=SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP);
+   const double tolerance=MathMax(step>0.0 ? step*0.5 : 0.0,1e-8);
+   if(identifier==0 || symbol=="" || magic_number==0 ||
+      volume_before<=0.0 || volume_remaining<0.0 ||
+      volume_remaining>volume_before+tolerance || audit_start_msc<=0)
+   {
+      reason="Invalid close-volume reconciliation inputs";
+      return false;
+   }
+
+   if(!HistorySelectByPosition(identifier))
+   {
+      reason="Position deal history is unavailable for close-volume reconciliation";
+      return false;
+   }
+
+   const ENUM_DEAL_TYPE closing_type=(original_type==POSITION_TYPE_BUY ?
+      DEAL_TYPE_SELL : DEAL_TYPE_BUY);
+   double observed_closed_volume=0.0;
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      const ulong deal=HistoryDealGetTicket(i);
+      if(deal==0)
+      {
+         reason="A deal ticket could not be read during close-volume reconciliation";
+         return false;
+      }
+      if((ulong)HistoryDealGetInteger(deal,DEAL_POSITION_ID)!=identifier ||
+         HistoryDealGetString(deal,DEAL_SYMBOL)!=symbol ||
+         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=magic_number ||
+         (long)HistoryDealGetInteger(deal,DEAL_TIME_MSC)<audit_start_msc ||
+         (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE)!=closing_type)
+         continue;
+
+      const ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)
+         HistoryDealGetInteger(deal,DEAL_ENTRY);
+      if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY)
+         continue;
+
+      const double deal_volume=HistoryDealGetDouble(deal,DEAL_VOLUME);
+      if(deal_volume<=0.0)
+      {
+         reason="A closing deal has an invalid volume";
+         return false;
+      }
+      observed_closed_volume+=deal_volume;
+   }
+
+   const double expected_closed_volume=MathMax(0.0,
+      volume_before-volume_remaining);
+   if(MathAbs(observed_closed_volume-expected_closed_volume)>tolerance)
+   {
+      reason=StringFormat(
+         "Close-volume mismatch: expected_closed=%.8f observed_deals=%.8f remaining=%.8f tolerance=%.8f",
+         expected_closed_volume,observed_closed_volume,volume_remaining,tolerance);
+      return false;
+   }
+
+   reason=StringFormat(
+      "Close volume reconciled: before=%.8f closed=%.8f remaining=%.8f",
+      volume_before,observed_closed_volume,volume_remaining);
+   return true;
+}
+
 // Select a filling policy supported by this symbol.
 bool V28_SelectFillingPolicy(const string symbol,
                              ENUM_ORDER_TYPE_FILLING &filling)
@@ -516,6 +592,14 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    if(position_identifier==0)
    {
       outcome.reason="Filled position identifier is unavailable for safe emergency-close verification";
+      outcome.block_new_entries=true;
+      return false;
+   }
+   const double initial_volume=PositionGetDouble(POSITION_VOLUME);
+   const long close_audit_start_msc=(long)TimeCurrent()*1000;
+   if(initial_volume<=0.0 || close_audit_start_msc<=0)
+   {
+      outcome.reason="Initial position volume or server-time reference unavailable for emergency-close reconciliation";
       outcome.block_new_entries=true;
       return false;
    }
@@ -615,9 +699,18 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    }
    if(!position_still_live)
    {
+      string close_audit_reason;
+      if(!V29_ReconcilePositionCloseVolume(position_identifier,symbol,
+            magic_number,position_type,initial_volume,0.0,
+            close_audit_start_msc,close_audit_reason))
+      {
+         outcome.reason="Position disappeared but server close volume is not reconciled: "+close_audit_reason;
+         outcome.block_new_entries=true;
+         return false;
+      }
       outcome.emergency_close_confirmed=true;
       outcome.block_new_entries=false;
-      outcome.reason="Position absence confirmed by full identifier inventory scan after protection attempt";
+      outcome.reason="Position closure and full deal volume reconciled: "+close_audit_reason;
       return true;
    }
    if(!PositionSelectByTicket(live_ticket))
@@ -628,6 +721,15 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    }
 
    const double volume=PositionGetDouble(POSITION_VOLUME);
+   string partial_close_audit_reason;
+   if(!V29_ReconcilePositionCloseVolume(position_identifier,symbol,
+         magic_number,position_type,initial_volume,volume,
+         close_audit_start_msc,partial_close_audit_reason))
+   {
+      outcome.reason="Residual position volume is not reconciled after emergency-close attempt: "+partial_close_audit_reason;
+      outcome.block_new_entries=true;
+      return false;
+   }
    const ENUM_POSITION_TYPE live_type=(ENUM_POSITION_TYPE)
       PositionGetInteger(POSITION_TYPE);
    MqlTick tick;
@@ -1205,6 +1307,12 @@ bool V28_ForceClosePosition(const ulong position_ticket,
    const double volume=PositionGetDouble(POSITION_VOLUME);
    const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
       PositionGetInteger(POSITION_TYPE);
+   const long close_audit_start_msc=(long)TimeCurrent()*1000;
+   if(close_audit_start_msc<=0)
+   {
+      reason="Server-time reference unavailable for emergency-close reconciliation";
+      return false;
+   }
    MqlTick tick;
    ENUM_ORDER_TYPE_FILLING filling;
    if(volume<=0.0 || !SymbolInfoTick(symbol,tick) ||
@@ -1242,15 +1350,34 @@ bool V28_ForceClosePosition(const ulong position_ticket,
       reason="Risk-overrun emergency close result uncertain: live inventory scan failed";
       return false;
    }
-   if(!remains_live)
+   double remaining_volume=0.0;
+   if(remains_live)
    {
-      reason="Risk-overrun position absence confirmed by full identifier inventory scan";
+      if(live_ticket==0 || !PositionSelectByTicket(live_ticket))
+      {
+         reason="Risk-overrun close inventory found a position that cannot be selected";
+         return false;
+      }
+      remaining_volume=PositionGetDouble(POSITION_VOLUME);
+   }
+   string close_audit_reason;
+   if(!V29_ReconcilePositionCloseVolume(position_identifier,symbol,
+         magic_number,type,volume,remaining_volume,
+         close_audit_start_msc,close_audit_reason))
+   {
+      reason="Risk-overrun close volume is not reconciled: "+close_audit_reason;
+      return false;
+   }
+   if(!remains_live && remaining_volume<=0.0)
+   {
+      reason="Risk-overrun position fully closed and deal volume reconciled: "+close_audit_reason;
       return true;
    }
 
    reason=StringFormat(
-      "Risk-overrun emergency close not confirmed; sent=%s retcode=%u error=%d",
-      (sent ? "true" : "false"),result.retcode,GetLastError());
+      "Risk-overrun emergency close incomplete; remaining=%.8f sent=%s retcode=%u error=%d | %s",
+      remaining_volume,(sent ? "true" : "false"),result.retcode,
+      GetLastError(),close_audit_reason);
    return false;
 }
 
