@@ -530,7 +530,7 @@ enum V29_M30RetestToleranceMode
 
 input string InpSymbol="EURUSDm";
 input bool   InpEnableNewEntries=true;
-input double InpRiskPercent=20.00; // Reference sizing target; not an individual hard ceiling
+input double InpRiskPercent=20.00; // Hard maximum risk per position; recalculated from current equity
 input double InpAggregateRiskCapPercent=60.00; // Fixed maximum aggregate EA risk across all open positions
 input int    InpMaxOpenPositions=3; // Maximum three concurrent EA positions
 // EURUSDm spread tiers (5-digit quotes): 10 points = 1.0 pip.
