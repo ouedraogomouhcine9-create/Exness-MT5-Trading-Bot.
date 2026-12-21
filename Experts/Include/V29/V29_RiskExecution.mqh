@@ -1403,9 +1403,26 @@ bool V28_SendProtectedMarketOrder(const string symbol,
 
    if(execution.live_position_count<=0)
    {
+      // A reliable server fill can already be closed by SL/TP/manual action
+      // before the immediate position scan. A completed fill is not uncertain
+      // merely because no live position remains; a partial server remainder is.
+      if(execution.filled_volume>0.0 && !partial_remainder_pending)
+      {
+         intent.state=V29_INTENT_FILLED;
+         if(!V29_SaveExecutionIntent(intent))
+         {
+            outcome.reason="Confirmed fill has no live position, but FILLED state could not be persisted";
+            outcome.block_new_entries=true;
+            return false;
+         }
+         outcome.emergency_close_confirmed=true;
+         outcome.reason="Server-confirmed fill already closed; no live position or pending remainder remains";
+         outcome.block_new_entries=false;
+         return false;
+      }
       intent.state=V29_INTENT_UNCERTAIN;
       V29_SaveExecutionIntent(intent);
-      outcome.reason="Fill reported but no live position can be reconciled";
+      outcome.reason="Fill reported but no live position can be reconciled while execution remains incomplete";
       outcome.block_new_entries=true;
       return false;
    }
@@ -1528,7 +1545,12 @@ bool V28_SendProtectedMarketOrder(const string symbol,
          return false;
       }
       outcome.block_new_entries=!all_closed;
-      intent.state=(all_closed ? V29_INTENT_REJECTED : V29_INTENT_UNCERTAIN);
+      // The server already confirmed a positive fill. Closing every
+      // resulting position for risk/protection reasons does not turn that
+      // historical execution into a rejection.
+      intent.state=(all_closed && execution.filled_volume>0.0 &&
+                    !partial_remainder_pending ?
+                       V29_INTENT_FILLED : V29_INTENT_UNCERTAIN);
       V29_SaveExecutionIntent(intent);
       outcome.reason=StringFormat(
          "Aggregate risk of positions from this order exceeds its single risk budget (%.2f / %.2f). %s",
