@@ -783,11 +783,33 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
       outcome.reason="Emergency-close result is uncertain: full position inventory could not be verified";
       return false;
    }
-   if(!remains_live)
+   double remaining_volume=0.0;
+   if(remains_live)
+   {
+      if(live_ticket==0 || !PositionSelectByTicket(live_ticket))
+      {
+         outcome.block_new_entries=true;
+         outcome.reason="Emergency-close inventory found a live position that cannot be selected for volume reconciliation";
+         return false;
+      }
+      remaining_volume=PositionGetDouble(POSITION_VOLUME);
+   }
+
+   string post_close_audit_reason;
+   if(!V29_ReconcilePositionCloseVolume(position_identifier,symbol,
+         magic_number,position_type,initial_volume,remaining_volume,
+         close_audit_start_msc,post_close_audit_reason))
+   {
+      outcome.block_new_entries=true;
+      outcome.reason="Emergency-close result is not reconciled against server deals and residual volume: "+post_close_audit_reason;
+      return false;
+   }
+
+   if(!remains_live && remaining_volume<=0.0)
    {
       outcome.emergency_close_confirmed=true;
       outcome.block_new_entries=false;
-      outcome.reason="Unprotected position absence confirmed by full identifier inventory scan";
+      outcome.reason="Emergency closure confirmed by full inventory scan and reconciled server deal volume: "+post_close_audit_reason;
       return true;
    }
 
