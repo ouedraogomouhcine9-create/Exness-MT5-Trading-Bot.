@@ -426,6 +426,46 @@ struct V28_TradeExecutionResult
    string reason;
 };
 
+// Re-scan the complete live-position inventory by stable identifier after a
+// close request. A single failed PositionSelectByTicket is not sufficient
+// evidence that the server-side position has disappeared.
+bool V29_FindLivePositionByIdentifier(const ulong identifier,
+                                      const string symbol,
+                                      const ulong magic_number,
+                                      ulong &ticket_out,
+                                      bool &scan_reliable)
+{
+   ticket_out=0;
+   scan_reliable=true;
+   if(identifier==0 || symbol=="" || magic_number==0)
+   {
+      scan_reliable=false;
+      return false;
+   }
+
+   const int total=PositionsTotal();
+   for(int i=0;i<total;i++)
+   {
+      const ulong ticket=PositionGetTicket(i);
+      if(ticket==0)
+      {
+         scan_reliable=false;
+         return false;
+      }
+      if((ulong)PositionGetInteger(POSITION_IDENTIFIER)!=identifier)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL)!=symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC)!=magic_number)
+      {
+         scan_reliable=false;
+         return false;
+      }
+      ticket_out=ticket;
+      return true;
+   }
+   return false;
+}
+
 // Select a filling policy supported by this symbol.
 bool V28_SelectFillingPolicy(const string symbol,
                              ENUM_ORDER_TYPE_FILLING &filling)
@@ -472,6 +512,13 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
       return false;
    }
 
+   const ulong position_identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   if(position_identifier==0)
+   {
+      outcome.reason="Filled position identifier is unavailable for safe emergency-close verification";
+      outcome.block_new_entries=true;
+      return false;
+   }
    const ENUM_POSITION_TYPE position_type=(ENUM_POSITION_TYPE)
       PositionGetInteger(POSITION_TYPE);
    const double current_tp=PositionGetDouble(POSITION_TP);
@@ -556,12 +603,28 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    }
 
    // Emergency close: never leave an unprotected position intentionally.
-   if(!PositionSelectByTicket(position_ticket))
+   ulong live_ticket=0;
+   bool live_scan_reliable=true;
+   const bool position_still_live=V29_FindLivePositionByIdentifier(
+      position_identifier,symbol,magic_number,live_ticket,live_scan_reliable);
+   if(!live_scan_reliable)
+   {
+      outcome.reason="Could not reliably rescan the position inventory after protection attempt";
+      outcome.block_new_entries=true;
+      return false;
+   }
+   if(!position_still_live)
    {
       outcome.emergency_close_confirmed=true;
       outcome.block_new_entries=false;
-      outcome.reason="Position no longer exists after protection attempt";
+      outcome.reason="Position absence confirmed by full identifier inventory scan after protection attempt";
       return true;
+   }
+   if(!PositionSelectByTicket(live_ticket))
+   {
+      outcome.reason="Position was found in inventory but could not be selected for emergency close";
+      outcome.block_new_entries=true;
+      return false;
    }
 
    const double volume=PositionGetDouble(POSITION_VOLUME);
@@ -601,19 +664,30 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    const bool close_sent=OrderSend(close_request,close_result);
    outcome.retcode=close_result.retcode;
 
-   // Re-read actual account state. A successful send is not enough.
-   if(!PositionSelectByTicket(position_ticket))
+   // Re-read the full live inventory by stable identifier. A successful
+   // send, or one failed ticket selection, is not enough to confirm closure.
+   live_ticket=0;
+   live_scan_reliable=true;
+   const bool remains_live=V29_FindLivePositionByIdentifier(
+      position_identifier,symbol,magic_number,live_ticket,live_scan_reliable);
+   if(!live_scan_reliable)
+   {
+      outcome.block_new_entries=true;
+      outcome.reason="Emergency-close result is uncertain: full position inventory could not be verified";
+      return false;
+   }
+   if(!remains_live)
    {
       outcome.emergency_close_confirmed=true;
       outcome.block_new_entries=false;
-      outcome.reason="Unprotected position emergency-closed and absence verified";
+      outcome.reason="Unprotected position absence confirmed by full identifier inventory scan";
       return true;
    }
 
    double remaining_sl=0.0;
-   if(V28_CheckPositionProtection(position_ticket,symbol,magic_number,
+   if(V28_CheckPositionProtection(live_ticket,symbol,magic_number,
                                   remaining_sl) &&
-      PositionSelectByTicket(position_ticket))
+      PositionSelectByTicket(live_ticket))
    {
       const double remaining_entry=PositionGetDouble(POSITION_PRICE_OPEN);
       const bool remaining_sl_meets_intended=
@@ -1122,6 +1196,12 @@ bool V28_ForceClosePosition(const ulong position_ticket,
       return false;
    }
 
+   const ulong position_identifier=(ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   if(position_identifier==0)
+   {
+      reason="Position identifier unavailable for emergency-close verification";
+      return false;
+   }
    const double volume=PositionGetDouble(POSITION_VOLUME);
    const ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)
       PositionGetInteger(POSITION_TYPE);
@@ -1153,9 +1233,18 @@ bool V28_ForceClosePosition(const ulong position_ticket,
 
    ResetLastError();
    const bool sent=OrderSend(request,result);
-   if(!PositionSelectByTicket(position_ticket))
+   ulong live_ticket=0;
+   bool scan_reliable=true;
+   const bool remains_live=V29_FindLivePositionByIdentifier(
+      position_identifier,symbol,magic_number,live_ticket,scan_reliable);
+   if(!scan_reliable)
    {
-      reason="Risk-overrun position closed; absence verified";
+      reason="Risk-overrun emergency close result uncertain: live inventory scan failed";
+      return false;
+   }
+   if(!remains_live)
+   {
+      reason="Risk-overrun position absence confirmed by full identifier inventory scan";
       return true;
    }
 
