@@ -1628,12 +1628,14 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       outcome.position_tickets[0] : 0);
    outcome.protection_confirmed=(outcome.position_count>0);
 
-   // The risk budget belongs to the submitted order as a whole. Several
-   // hedging positions from partial deals share that one budget; it is not
-   // multiplied by the number of deals/positions.
-   if(outcome.position_count<=0 ||
-      execution_actual_risk>max_risk_money+
-         V29_RiskMoneyTolerance(max_risk_money))
+   // max_risk_money is the normal sizing reference, not an individual
+   // hard cap. A broker-minimum lot may exceed it when the aggregate V29
+   // ceiling still permits the exposure. The caller checks the complete
+   // account inventory against aggregate_cap_percent and max positions.
+   PrintFormat("V29 PER-ORDER RISK INFO | actual=%.2f | sizing_reference=%.2f | aggregate_limit=%.2f%% | no individual hard-cap rejection",
+      execution_actual_risk,max_risk_money,aggregate_cap_percent);
+
+   if(outcome.position_count<=0)
    {
       bool all_closed=true;
       string close_reasons="";
@@ -1670,7 +1672,7 @@ bool V28_SendProtectedMarketOrder(const string symbol,
          return false;
       }
       outcome.reason=StringFormat(
-         "Aggregate risk of positions from this order exceeds its single risk budget (%.2f / %.2f). %s",
+         "Server fill confirmed but no live protected position remains after protection/close processing (measured order risk=%.2f; sizing reference=%.2f). %s",
          execution_actual_risk,max_risk_money,close_reasons);
       return false;
    }
