@@ -1551,7 +1551,12 @@ bool V28_SendProtectedMarketOrder(const string symbol,
       intent.state=(all_closed && execution.filled_volume>0.0 &&
                     !partial_remainder_pending ?
                        V29_INTENT_FILLED : V29_INTENT_UNCERTAIN);
-      V29_SaveExecutionIntent(intent);
+      if(!V29_SaveExecutionIntent(intent))
+      {
+         outcome.block_new_entries=true;
+         outcome.reason="Emergency-close outcome is known, but execution intent could not be persisted; reconciliation required";
+         return false;
+      }
       outcome.reason=StringFormat(
          "Aggregate risk of positions from this order exceeds its single risk budget (%.2f / %.2f). %s",
          execution_actual_risk,max_risk_money,close_reasons);
