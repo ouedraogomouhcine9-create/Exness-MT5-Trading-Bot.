@@ -398,22 +398,54 @@ bool V28_ReconcileOrder(const ulong order_ticket,
 
    if(snapshot.order_found)
    {
+      const double volume_step=SymbolInfoDouble(
+         expected_symbol,SYMBOL_VOLUME_STEP);
+      const double volume_tolerance=MathMax(volume_step*0.5,0.0000001);
+
       if(snapshot.server_order_state==ORDER_STATE_REJECTED)
       {
+         // A rejected state cannot erase positive execution evidence.
+         // If deals exist, wait for the server order/deal history to settle.
+         if(filled>volume_tolerance)
+         {
+            snapshot.state=V28_EXEC_UNKNOWN;
+            snapshot.reason="Rejected order state conflicts with positive executed deal volume";
+            return false;
+         }
          snapshot.state=V28_EXEC_REJECTED;
          snapshot.reliable=true;
-         snapshot.reason="Server confirms order rejected";
+         snapshot.reason="Server confirms order rejected with no executed volume";
          return true;
       }
 
       if(snapshot.server_order_state==ORDER_STATE_CANCELED ||
          snapshot.server_order_state==ORDER_STATE_EXPIRED)
       {
-         snapshot.state=(filled>0.0 ? V28_EXEC_PARTIAL : V28_EXEC_CANCELLED);
-         snapshot.reliable=true;
-         snapshot.reason=(filled>0.0 ?
-            "Order ended after a partial fill" :
-            "Server confirms order cancelled or expired");
+         // For historical canceled/expired orders, ORDER_VOLUME_CURRENT is
+         // not a reliable live remainder: MQL5 documents it as equal to the
+         // initial volume outside ORDER_STATE_PARTIAL. The order is terminal,
+         // so its unfilled balance is canceled, not still pending.
+         if(filled>snapshot.requested_volume+volume_tolerance)
+         {
+            snapshot.state=V28_EXEC_UNKNOWN;
+            snapshot.reason="Canceled/expired order has executed deal volume greater than its recorded requested volume";
+            return false;
+         }
+         if(filled>volume_tolerance)
+         {
+            snapshot.state=(filled>=snapshot.requested_volume-volume_tolerance ?
+               V28_EXEC_FILLED : V28_EXEC_PARTIAL);
+            snapshot.reliable=true;
+            snapshot.reason=(snapshot.state==V28_EXEC_FILLED ?
+               "Canceled/expired order has a fully matched executed volume; no remainder remains active" :
+               "Order ended after a confirmed partial fill; unfilled remainder is terminally canceled");
+         }
+         else
+         {
+            snapshot.state=V28_EXEC_CANCELLED;
+            snapshot.reliable=true;
+            snapshot.reason="Server confirms order cancelled or expired with no executed volume";
+         }
          return true;
       }
 
@@ -423,9 +455,20 @@ bool V28_ReconcileOrder(const ulong order_ticket,
          snapshot.server_order_state==ORDER_STATE_REQUEST_MODIFY ||
          snapshot.server_order_state==ORDER_STATE_REQUEST_CANCEL)
       {
-         snapshot.state=(filled>0.0 ? V28_EXEC_PARTIAL : V28_EXEC_PENDING);
+         // A live non-PARTIAL order must have no entry deals yet and its
+         // remaining volume must still equal the requested volume. If either
+         // differs, the server snapshot is transitional/inconsistent.
+         if(filled>volume_tolerance ||
+            MathAbs(snapshot.remaining_volume-snapshot.requested_volume)>
+               volume_tolerance)
+         {
+            snapshot.state=V28_EXEC_UNKNOWN;
+            snapshot.reason="Active non-partial order conflicts with executed, remaining or requested volume";
+            return false;
+         }
+         snapshot.state=V28_EXEC_PENDING;
          snapshot.reliable=true;
-         snapshot.reason="Order remains active or pending";
+         snapshot.reason="Order remains active with zero executed volume and full requested volume remaining";
          return true;
       }
 
