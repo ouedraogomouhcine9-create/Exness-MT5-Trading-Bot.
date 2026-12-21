@@ -1168,35 +1168,6 @@ bool V28_GetNewsDecision(const int lead_minutes,
    return true;
 }
 
-bool V28_ApplySpreadDanger(const string symbol,
-                              const double spread_ceiling,
-                              V28_NewsDecision &decision,
-                              string &reason)
-{
-   MqlTick tick;
-   const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
-   if(point<=0.0 || !SymbolInfoTick(symbol,tick) ||
-      tick.bid<=0.0 || tick.ask<=0.0 || tick.ask<tick.bid)
-      return true; // The normal market validator reports unavailable quotes.
-
-   const double spread_points=(tick.ask-tick.bid)/point;
-   if(spread_points<=spread_ceiling)
-      return true;
-
-   reason=StringFormat(
-      "SPREAD WARNING: %.1f points exceeds advisory %.1f-point reference; "
-      "recheck quote, slippage, margin, SL distance and actual R:R",
-      spread_points,spread_ceiling);
-   static string last_spread_warning="";
-   if(reason!=last_spread_warning)
-   {
-      Print("V29 "+reason);
-      last_spread_warning=reason;
-   }
-   return true;
-}
-
-
 struct V28_FVGZone
 {
    bool found;
