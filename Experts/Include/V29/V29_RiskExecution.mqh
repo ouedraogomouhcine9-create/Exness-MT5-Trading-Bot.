@@ -339,8 +339,6 @@ bool V28_CalculateRiskVolume(const string symbol,
       const double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
       const double stop_points=(point>0.0 ?
          MathAbs(entry_price-stop_loss)/point : 0.0);
-      const double minimum_required_equity=(risk_percent>0.0 ?
-         minimum_volume_risk/(risk_percent/100.0) : 0.0);
       const bool exceeds_position_budget=
          minimum_volume_risk>decision.trade_risk_budget+
             V29_RiskMoneyTolerance(decision.trade_risk_budget);
