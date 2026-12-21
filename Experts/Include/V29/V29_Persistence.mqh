@@ -1169,6 +1169,24 @@ bool V29_ReconcilePendingIntentUnlocked(const int direction)
       return false;
    }
 
+   const bool active_order_state=
+      (snapshot.server_order_state==ORDER_STATE_STARTED ||
+       snapshot.server_order_state==ORDER_STATE_PLACED ||
+       snapshot.server_order_state==ORDER_STATE_PARTIAL ||
+       snapshot.server_order_state==ORDER_STATE_REQUEST_ADD ||
+       snapshot.server_order_state==ORDER_STATE_REQUEST_MODIFY ||
+       snapshot.server_order_state==ORDER_STATE_REQUEST_CANCEL);
+   const double request_volume_tolerance=MathMax(
+      SymbolInfoDouble(InpSymbol,SYMBOL_VOLUME_STEP)*0.5,0.0000001);
+   if(active_order_state &&
+      MathAbs(snapshot.requested_volume-intent.volume)>
+         request_volume_tolerance)
+   {
+      g_v29_unresolved_intent=true;
+      V28_BlockNewEntries("Execution or account state uncertain: active server requested volume conflicts with the durable V29 execution intent");
+      return false;
+   }
+
    const bool partial_remainder_pending=
       (snapshot.state==V28_EXEC_PARTIAL &&
        snapshot.server_order_state==ORDER_STATE_PARTIAL &&
