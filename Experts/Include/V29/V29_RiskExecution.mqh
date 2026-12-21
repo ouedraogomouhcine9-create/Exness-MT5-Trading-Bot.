@@ -647,7 +647,7 @@ bool V28_ProtectOrEmergencyClose(const ulong position_ticket,
    ZeroMemory(close_result);
 
    close_request.action=TRADE_ACTION_DEAL;
-   close_request.position=position_ticket;
+   close_request.position=live_ticket;
    close_request.symbol=symbol;
    close_request.magic=magic_number;
    close_request.volume=volume;
